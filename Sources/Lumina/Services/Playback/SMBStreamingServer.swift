@@ -526,6 +526,10 @@ final class SMBStreamingServer {
         return Double(total) / 1.5
     }
 
+    func recordExternalTransferBytes(_ count: Int) {
+        recordTransferredBytes(count)
+    }
+
     private func recordTransferredBytes(_ count: Int) {
         guard count > 0 else { return }
         let now = Date()

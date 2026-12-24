@@ -1750,16 +1750,17 @@
   .console-pill-btn:hover { background: rgba(255,255,255,0.16); }
   .console-bar { height: 4px; border-radius: 999px; background: rgba(255,255,255,0.1); overflow: hidden; }
   .console-bar-fill { height: 100%; border-radius: 999px; background: rgba(56, 189, 248, 0.85); transition: width 0.25s ease; }
-  .console-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+  .console-metrics { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
   .console-metric {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    padding: 7px 8px;
+    padding: 7px 9px;
     border-radius: 8px;
     background: rgba(255,255,255,0.045);
   }
-  .console-v { font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.92); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .console-v { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: rgba(255,255,255,0.92); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .console-v.hl { color: #38bdf8; }
   .console-sec-head {
     display: flex;
     align-items: center;

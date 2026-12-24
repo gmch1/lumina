@@ -42,11 +42,11 @@ struct ConsolePopoverView: View {
                 }
             }
 
-            // Section 1: Runtime & Memory Telemetry
+            // Section 1: Memory & Network Runtime
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("应用内存占用")
+                        Text("内存占用")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Text(resources?.appMemoryFormatted ?? "—")
@@ -58,13 +58,13 @@ struct ConsolePopoverView: View {
                         taskCenter.trimMemoryCaches(isPrivate: library.isPrivateMode)
                         refreshResources()
                         withAnimation(.easeOut(duration: 0.15)) {
-                            trimFeedback = "已释放内存缓存"
+                            trimFeedback = "已释放缓存"
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                             withAnimation(.easeOut(duration: 0.2)) { trimFeedback = nil }
                         }
                     } label: {
-                        Text("释放内存")
+                        Text("释放缓存")
                             .font(.caption.weight(.medium))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
@@ -88,10 +88,11 @@ struct ConsolePopoverView: View {
                     }
                     .frame(height: 4)
 
-                    HStack(spacing: 8) {
-                        metricChip(label: "转码", value: "\(res.activeTranscodes)")
-                        metricChip(label: "SMB 复用", value: "\(res.pooledSMBHandles)")
-                        metricChip(label: "电源", value: res.powerLabel)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                        metricChip(label: "网络速率", value: res.networkSpeedFormatted, highlight: res.networkBytesPerSec >= 1024)
+                        metricChip(label: "硬件转码", value: res.transcodeLabel, highlight: res.activeTranscodes > 0)
+                        metricChip(label: "网页服务", value: res.webServiceLabel, highlight: res.webServerRunning)
+                        metricChip(label: "电源策略", value: res.powerLabel, highlight: false)
                     }
                 }
             }
@@ -107,7 +108,7 @@ struct ConsolePopoverView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     if !activeTasks.isEmpty {
-                        Button("全部取消") {
+                        Button("取消") {
                             taskCenter.cancelActiveTasks(isPrivate: library.isPrivateMode)
                         }
                         .buttonStyle(.plain)
@@ -115,7 +116,7 @@ struct ConsolePopoverView: View {
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.orange)
                     } else if !finishedTasks.isEmpty {
-                        Button("清空记录") {
+                        Button("清空") {
                             taskCenter.clearCompletedHistory(isPrivate: library.isPrivateMode)
                         }
                         .buttonStyle(.plain)
@@ -129,7 +130,7 @@ struct ConsolePopoverView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle")
                             .foregroundStyle(.white.opacity(0.35))
-                        Text("当前无后台任务")
+                        Text("当前无运行任务")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -156,7 +157,7 @@ struct ConsolePopoverView: View {
                 Button {
                     library.rescanAll()
                 } label: {
-                    Label("增量刷新", systemImage: "arrow.clockwise")
+                    Label("刷新", systemImage: "arrow.clockwise")
                         .font(.caption.weight(.medium))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
@@ -200,19 +201,19 @@ struct ConsolePopoverView: View {
         resources = taskCenter.sampleResources(isPrivate: library.isPrivateMode)
     }
 
-    private func metricChip(label: String, value: String) -> some View {
+    private func metricChip(label: String, value: String, highlight: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
             Text(value)
                 .font(.caption2.monospacedDigit().weight(.semibold))
-                .foregroundStyle(.white.opacity(0.9))
+                .foregroundStyle(highlight ? Color.cyan : .white.opacity(0.9))
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
         .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 

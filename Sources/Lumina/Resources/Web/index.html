@@ -82,7 +82,7 @@
         </svg>
         <span>锁定退出</span>
       </button>
-      <button class="icon-btn console-trigger-btn" id="consoleBtn" type="button" title="控制台：内存状态与任务队列">
+      <button class="icon-btn console-trigger-btn" id="consoleBtn" type="button" title="控制台：内存、网络与任务队列">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
         </svg>
@@ -426,16 +426,17 @@
   <div class="console-box">
     <div class="console-mem-row">
       <div>
-        <div class="console-k">Mac 端应用内存</div>
+        <div class="console-k">内存占用</div>
         <div class="console-mem-val" id="consoleMemVal">—</div>
       </div>
-      <button class="console-pill-btn" id="consoleTrimBtn" type="button">释放内存</button>
+      <button class="console-pill-btn" id="consoleTrimBtn" type="button">释放缓存</button>
     </div>
     <div class="console-bar"><div class="console-bar-fill" id="consoleMemBar" style="width:12%"></div></div>
     <div class="console-metrics">
-      <div class="console-metric"><span class="console-k">转码</span><span class="console-v" id="consoleTranscodes">0</span></div>
-      <div class="console-metric"><span class="console-k">SMB 复用</span><span class="console-v" id="consoleSMB">0</span></div>
-      <div class="console-metric"><span class="console-k">电源</span><span class="console-v" id="consolePower">—</span></div>
+      <div class="console-metric"><span class="console-k">网络速率</span><span class="console-v" id="consoleNetwork">空闲</span></div>
+      <div class="console-metric"><span class="console-k">硬件转码</span><span class="console-v" id="consoleTranscodes">空闲</span></div>
+      <div class="console-metric"><span class="console-k">网页服务</span><span class="console-v" id="consoleWebSvc">—</span></div>
+      <div class="console-metric"><span class="console-k">电源策略</span><span class="console-v" id="consolePower">—</span></div>
     </div>
   </div>
   <div class="console-sec-head">
@@ -443,7 +444,7 @@
     <button class="console-link-btn" id="consoleTaskActionBtn" type="button" style="display:none;"></button>
   </div>
   <div class="console-task-list" id="consoleTaskList">
-    <div class="console-empty">当前无后台任务</div>
+    <div class="console-empty">当前无运行任务</div>
   </div>
 </div>
 

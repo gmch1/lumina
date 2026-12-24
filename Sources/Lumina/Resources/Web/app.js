@@ -964,14 +964,21 @@
     $('consoleMemVal').textContent = data.memory?.appFormatted || '—';
     const pct = Math.min(100, Math.max(4, ((data.memory?.appBytes || 0) / (1024 * 1024 * 1024)) * 100));
     $('consoleMemBar').style.width = `${pct.toFixed(1)}%`;
-    $('consoleTranscodes').textContent = String(data.runtime?.activeTranscodes ?? 0);
-    $('consoleSMB').textContent = String(data.runtime?.pooledSMBHandles ?? 0);
+    const netEl = $('consoleNetwork');
+    netEl.textContent = data.runtime?.networkFormatted || '空闲';
+    netEl.classList.toggle('hl', (data.runtime?.networkBytesPerSec || 0) >= 1024);
+    const tcEl = $('consoleTranscodes');
+    tcEl.textContent = data.runtime?.transcodeLabel || '空闲';
+    tcEl.classList.toggle('hl', (data.runtime?.activeTranscodes || 0) > 0);
+    const wsEl = $('consoleWebSvc');
+    wsEl.textContent = data.runtime?.webServiceLabel || '—';
+    wsEl.classList.toggle('hl', !!data.runtime?.webServerRunning);
     $('consolePower').textContent = data.runtime?.powerLabel || '—';
 
     const actionBtn = $('consoleTaskActionBtn');
     if (data.hasActiveTasks) {
       actionBtn.style.display = 'inline';
-      actionBtn.textContent = '全部取消';
+      actionBtn.textContent = '取消';
       actionBtn.classList.remove('muted');
       actionBtn.onclick = async () => {
         const ep = state.isPrivate ? '/api/private/tasks/cancel' : '/api/tasks/cancel';
@@ -980,7 +987,7 @@
       };
     } else if (tasks.length) {
       actionBtn.style.display = 'inline';
-      actionBtn.textContent = '清空记录';
+      actionBtn.textContent = '清空';
       actionBtn.classList.add('muted');
       actionBtn.onclick = async () => {
         const ep = state.isPrivate ? '/api/private/tasks/clear' : '/api/tasks/clear';
@@ -993,7 +1000,7 @@
 
     const listEl = $('consoleTaskList');
     if (!tasks.length) {
-      listEl.innerHTML = '<div class="console-empty">当前无后台任务</div>';
+      listEl.innerHTML = '<div class="console-empty">当前无运行任务</div>';
     } else {
       listEl.innerHTML = tasks.map(t => {
         const bar = (t.isActive && typeof t.progress === 'number')
@@ -1031,7 +1038,7 @@
     try {
       const res = await fetch(ep, { method: 'POST', headers: apiHeaders() });
       if (!res.ok) throw new Error();
-      showToast('已释放内存缓存');
+      showToast('已释放缓存');
       refreshConsole(false);
     } catch {
       showToast('释放失败', true);

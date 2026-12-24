@@ -921,7 +921,12 @@ final class RemoteWebServer: ObservableObject {
                     "systemFormatted": res.systemMemoryFormatted
                 ],
                 "runtime": [
+                    "networkBytesPerSec": res.networkBytesPerSec,
+                    "networkFormatted": res.networkSpeedFormatted,
                     "activeTranscodes": res.activeTranscodes,
+                    "transcodeLabel": res.transcodeLabel,
+                    "webServiceLabel": res.webServiceLabel,
+                    "webServerRunning": res.webServerRunning,
                     "pooledSMBHandles": res.pooledSMBHandles,
                     "activeSeekExtracts": res.activeSeekExtracts,
                     "powerLabel": res.powerLabel,
@@ -1960,6 +1965,7 @@ final class RemoteWebServer: ObservableObject {
             connection.cancel()
             return
         }
+        SMBStreamingServer.shared.recordExternalTransferBytes(chunk.count)
         let nextOffset = offset + Int64(chunk.count)
         connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
             if error != nil || cancelled.isSet {
@@ -2129,6 +2135,7 @@ final class RemoteWebServer: ObservableObject {
             connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
             return
         }
+        SMBStreamingServer.shared.recordExternalTransferBytes(chunk.count)
         connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
             if error != nil || cancelled.isSet {
                 cleanup()

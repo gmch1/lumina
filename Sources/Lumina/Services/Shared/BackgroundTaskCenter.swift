@@ -82,6 +82,7 @@ struct LuminaTaskRecord: Identifiable, Hashable {
 struct SystemResourceSnapshot {
     let appMemoryBytes: UInt64
     let systemTotalMemoryBytes: UInt64
+    let networkBytesPerSec: Double
     let activeTranscodes: Int
     let pooledSMBHandles: Int
     let activeSeekExtracts: Int
@@ -99,10 +100,26 @@ struct SystemResourceSnapshot {
         ByteCountFormatter.string(fromByteCount: Int64(systemTotalMemoryBytes), countStyle: .memory)
     }
 
+    var networkSpeedFormatted: String {
+        if networkBytesPerSec < 1024 { return "空闲" }
+        if networkBytesPerSec >= 1024 * 1024 {
+            return String(format: "%.1f MB/s", networkBytesPerSec / (1024 * 1024))
+        }
+        return String(format: "%.0f KB/s", networkBytesPerSec / 1024)
+    }
+
+    var transcodeLabel: String {
+        activeTranscodes > 0 ? "\(activeTranscodes) 路运行中" : "空闲"
+    }
+
+    var webServiceLabel: String {
+        webServerRunning ? ":\(webServerPort)" : "未开启"
+    }
+
     var powerLabel: String {
-        if isLowPowerMode { return "低电量模式" }
-        if !isOnACPower { return "电池供电" }
-        return isPreventingSleep ? "插电 · 防休眠" : "插电供电"
+        if isLowPowerMode { return "低电量" }
+        if !isOnACPower { return "电池" }
+        return isPreventingSleep ? "插电 · 防休眠" : "插电"
     }
 }
 
@@ -288,6 +305,7 @@ final class BackgroundTaskCenter: ObservableObject {
         return SystemResourceSnapshot(
             appMemoryBytes: Self.currentAppFootprintBytes(),
             systemTotalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            networkBytesPerSec: SMBStreamingServer.shared.currentTransferBytesPerSec(),
             activeTranscodes: totalTranscodes,
             pooledSMBHandles: SMBStreamingServer.shared.pooledSMBHandleCount(),
             activeSeekExtracts: SeekThumbnailService.shared.activeExtractionCount(),

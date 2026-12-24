@@ -489,7 +489,7 @@ struct MainContentView: View {
             }
             .buttonStyle(.plain)
             .pointingHandCursor()
-            .help("控制台：内存状态与任务队列")
+            .help("控制台：内存、网络与任务队列")
             .popover(isPresented: $showConsolePopover, arrowEdge: .bottom) {
                 ConsolePopoverView()
                     .environmentObject(library)
