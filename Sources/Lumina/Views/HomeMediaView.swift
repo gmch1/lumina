@@ -9,10 +9,11 @@ struct HomeMediaView: View {
 
     enum BrowseMode: String, CaseIterable {
         case timeline = "时间轴"
-        case albums = "相册文件夹"
+        case folders = "文件夹"
     }
 
     @State private var browseMode: BrowseMode = .timeline
+    @State private var currentFolderPath: String = ""
 
     private var homeItems: [MediaItem] {
         library.homeMediaItems(for: sourceId)
@@ -25,15 +26,54 @@ struct HomeMediaView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                HStack {
+                HStack(spacing: 12) {
+                    if browseMode == .folders && !currentFolderPath.isEmpty {
+                        Button {
+                            let parent = (currentFolderPath as NSString).deletingLastPathComponent
+                            currentFolderPath = (parent == "." || parent == "/") ? "" : parent
+                        } label: {
+                            Label("上一级", systemImage: "chevron.left")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(.white.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Text(currentFolderPath)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
                     Spacer()
+
                     Picker("", selection: $browseMode) {
                         ForEach(BrowseMode.allCases, id: \.self) { m in
                             Text(m.rawValue).tag(m)
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 200)
+                    .frame(width: 170)
+
+                    Button {
+                        if let srcId = sourceId, let src = library.sources.first(where: { $0.id == srcId }) {
+                            library.scrapeSource(src, forceRefresh: false)
+                        } else {
+                            for src in library.sources where src.contentType == .homeMedia {
+                                library.scrapeSource(src, forceRefresh: false)
+                            }
+                        }
+                    } label: {
+                        Label("一键刮削", systemImage: "sparkles")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(.white.opacity(0.12), in: Capsule())
+                            .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .help("从视频画面与照片 EXIF 提取本地封面与信息（不联网）")
                 }
                 .padding(.horizontal, 28)
 
@@ -55,8 +95,22 @@ struct HomeMediaView: View {
                         mediaSection(title: section.key, items: section.items)
                     }
                 } else {
-                    ForEach(groupedByAlbum, id: \.key) { section in
-                        mediaSection(title: section.key, items: section.items)
+                    let listing = MediaFolderListing.build(items: homeItems, currentPath: currentFolderPath)
+                    if !listing.folders.isEmpty {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 220, maximum: 280), spacing: 16)],
+                            spacing: 20
+                        ) {
+                            ForEach(listing.folders) { folder in
+                                FolderCardView(folder: folder) {
+                                    currentFolderPath = folder.path
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                    }
+                    if !listing.files.isEmpty {
+                        mediaSection(title: currentFolderPath.isEmpty ? "根目录文件" : (currentFolderPath as NSString).lastPathComponent, items: listing.files)
                     }
                 }
             }

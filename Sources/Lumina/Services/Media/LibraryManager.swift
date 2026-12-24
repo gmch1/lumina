@@ -456,11 +456,50 @@ final class LibraryManager: ObservableObject {
     }
 
     func forceRescrapeSource(_ source: MediaSource) {
-        activeDatabase.resetProbeCache(sourceId: source.id)
-        reloadFromDatabase()
+        scrapeSource(source, forceRefresh: true)
+    }
+
+    /// One-click scrape for a single library: scans new/changed files, parses offline metadata
+    /// (zero online lookups for Home Media), and extracts video frames / photo EXIF & thumbnails.
+    func scrapeSource(_ source: MediaSource, forceRefresh: Bool = false) {
+        if forceRefresh {
+            activeDatabase.resetProbeCache(sourceId: source.id)
+            if isPrivateMode {
+                PrivateThumbnailCache.shared.clear()
+            } else {
+                ThumbnailMemoryCache.shared.clear()
+            }
+            reloadFromDatabase()
+        }
         Task {
             await scanSource(source)
         }
+    }
+
+    /// Global one-click scrape across all libraries in the current space.
+    func scrapeAll(forceRefresh: Bool = false) {
+        if forceRefresh {
+            for src in sources {
+                activeDatabase.resetProbeCache(sourceId: src.id)
+            }
+            if isPrivateMode {
+                PrivateThumbnailCache.shared.clear()
+            } else {
+                ThumbnailMemoryCache.shared.clear()
+            }
+            reloadFromDatabase()
+        }
+        Task {
+            for src in sources {
+                await scanSource(src)
+            }
+        }
+    }
+
+    /// Returns the cover thumbnail of the first media file (with a thumbnail) in the given library.
+    func representativeThumbnailPath(for sourceId: UUID) -> String? {
+        let list = items(for: sourceId)
+        return list.first(where: { $0.thumbnailPath != nil })?.thumbnailPath
     }
 
     func rescanAll() {

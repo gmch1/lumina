@@ -464,6 +464,27 @@ struct MainContentView: View {
             .keyboardShortcut(",", modifiers: .command)
 
             Button {
+                library.scrapeAll(forceRefresh: false)
+            } label: {
+                Image(systemName: "sparkles")
+                    .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
+                    .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .help("一键刮削：扫描并提取全部视频封面与媒体信息（右键可强制重刮）")
+            .disabled(library.sources.isEmpty || library.isScanning)
+            .contextMenu {
+                Button("一键刮削（增量补全封面与信息）", systemImage: "sparkles") {
+                    library.scrapeAll(forceRefresh: false)
+                }
+                Button("强制重新刮削全部封面", systemImage: "arrow.triangle.2.circlepath") {
+                    library.scrapeAll(forceRefresh: true)
+                }
+            }
+
+            Button {
                 library.rescanAll()
             } label: {
                 Image(systemName: "arrow.clockwise")
@@ -525,6 +546,7 @@ struct MainContentView: View {
                 HomeView(
                     onAddSource: { showAddSourceSheet = true },
                     onOpenHomeMedia: { selection = .homeMedia },
+                    onOpenSource: { selection = .source($0.id) },
                     onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
                     onInspect: { inspectedItem = $0 },
                     onOpenSeries: { selectedSeries = $0 }
@@ -550,23 +572,29 @@ struct MainContentView: View {
                 mediaGrid(title: "全部视频", items: library.recentlyAddedItems)
 
             case .source(let srcId):
-                let src = library.sources.first(where: { $0.id == srcId })
-                if src?.contentType == .homeMedia {
-                    HomeMediaView(
-                        sourceId: srcId,
-                        onPlayVideo: { startPlayback($0, fromStart: false) },
-                        onOpenPhoto: { photo, all in
-                            let idx = all.firstIndex(where: { $0.id == photo.id }) ?? 0
-                            activePhotoLightbox = (all, idx)
-                        }
-                    )
+                if let src = library.sources.first(where: { $0.id == srcId }) {
+                    if src.contentType == .homeMedia {
+                        HomeMediaView(
+                            sourceId: srcId,
+                            onPlayVideo: { startPlayback($0, fromStart: false) },
+                            onOpenPhoto: { photo, all in
+                                let idx = all.firstIndex(where: { $0.id == photo.id }) ?? 0
+                                activePhotoLightbox = (all, idx)
+                            }
+                        )
+                    } else {
+                        LibrarySourceView(
+                            source: src,
+                            onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
+                            onInspect: { inspectedItem = $0 },
+                            onOpenPhoto: { photo, all in
+                                let idx = all.firstIndex(where: { $0.id == photo.id }) ?? 0
+                                activePhotoLightbox = (all, idx)
+                            }
+                        )
+                    }
                 } else {
-                    let srcItems = library.items(for: srcId)
-                    mediaGrid(
-                        title: src?.name ?? "媒体库",
-                        subtitle: src?.displaySubtitle,
-                        items: srcItems
-                    )
+                    emptySectionView(message: "未找到该媒体库")
                 }
             }
         }

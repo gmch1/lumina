@@ -1,0 +1,456 @@
+import SwiftUI
+
+/// Represents a virtual subfolder derived from indexed `MediaItem.relativePath` entries.
+/// Uses the first sorted media file's thumbnail inside this folder (recursively) as its cover image.
+struct MediaFolderEntry: Identifiable, Hashable {
+    let path: String
+    let name: String
+    let itemCount: Int
+    let subfolderCount: Int
+    let coverThumbnailPath: String?
+
+    var id: String { path }
+}
+
+struct MediaFolderListing {
+    let folders: [MediaFolderEntry]
+    let files: [MediaItem]
+
+    static func build(items: [MediaItem], currentPath: String) -> MediaFolderListing {
+        let prefix = currentPath.isEmpty ? "" : (currentPath.hasSuffix("/") ? currentPath : "\(currentPath)/")
+        let sortedItems = items.sorted {
+            $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending
+        }
+
+        var folderItemsMap: [String: [MediaItem]] = [:]
+        var folderSubdirsMap: [String: Set<String>] = [:]
+        var directFiles: [MediaItem] = []
+
+        for item in sortedItems {
+            let normPath = item.relativePath
+                .replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !prefix.isEmpty {
+                guard normPath.hasPrefix(prefix) else { continue }
+            }
+            let remainder = prefix.isEmpty ? normPath : String(normPath.dropFirst(prefix.count))
+            let parts = remainder.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            guard !parts.isEmpty else { continue }
+
+            if parts.count == 1 {
+                directFiles.append(item)
+            } else {
+                let childName = parts[0]
+                let childPath = prefix.isEmpty ? childName : "\(prefix)\(childName)"
+                folderItemsMap[childPath, default: []].append(item)
+                if parts.count > 2 {
+                    folderSubdirsMap[childPath, default: []].insert(parts[1])
+                }
+            }
+        }
+
+        let folders: [MediaFolderEntry] = folderItemsMap.keys
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .map { folderPath in
+                let list = folderItemsMap[folderPath] ?? []
+                let name = (folderPath as NSString).lastPathComponent
+                let firstCover = list.first(where: { $0.thumbnailPath != nil })?.thumbnailPath
+                return MediaFolderEntry(
+                    path: folderPath,
+                    name: name,
+                    itemCount: list.count,
+                    subfolderCount: folderSubdirsMap[folderPath]?.count ?? 0,
+                    coverThumbnailPath: firstCover
+                )
+            }
+
+        return MediaFolderListing(folders: folders, files: directFiles)
+    }
+}
+
+/// 16:9 widescreen folder card whose cover is automatically rendered from its first media file.
+struct FolderCardView: View {
+    let folder: MediaFolderEntry
+    let onOpen: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(spacing: 0) {
+                // Subtle stacked folder tab edge
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(.white.opacity(isHovered ? 0.20 : 0.11))
+                    .frame(height: 5)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, -1)
+
+                ZStack {
+                    if let cover = folder.coverThumbnailPath {
+                        LocalThumbnailImage(path: cover)
+                    } else {
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.16, green: 0.19, blue: 0.27),
+                                Color(red: 0.09, green: 0.11, blue: 0.16)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        .overlay {
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 32, weight: .light))
+                                .foregroundStyle(.white.opacity(0.28))
+                        }
+                    }
+
+                    LinearGradient(
+                        colors: [.black.opacity(0.18), .clear, .black.opacity(0.72)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+
+                    VStack {
+                        HStack {
+                            HStack(spacing: 4) {
+                                Image(systemName: "folder.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("文件夹")
+                                    .font(LuminaUI.Font.micro)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(.black.opacity(0.58), in: Capsule())
+                            .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.6))
+
+                            Spacer()
+
+                            Text("\(folder.itemCount) 项")
+                                .font(LuminaUI.Font.micro.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(.black.opacity(0.62), in: Capsule())
+                        }
+                        .padding(9)
+
+                        Spacer()
+                    }
+                }
+                .aspectRatio(16 / 9, contentMode: .fill)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous)
+                        .stroke(isHovered ? Color.white.opacity(0.55) : Color.white.opacity(0.14), lineWidth: isHovered ? 1.5 : 0.8)
+                )
+                .shadow(color: .black.opacity(isHovered ? 0.55 : 0.28), radius: isHovered ? 16 : 8, y: isHovered ? 8 : 4)
+            }
+            .scaleEffect(isHovered ? 1.03 : 1.0)
+            .animation(.spring(response: 0.25, dampingFraction: 0.82), value: isHovered)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(folder.name)
+                    .font(LuminaUI.Font.cardTitle)
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(1)
+                Text(folder.subfolderCount > 0 ? "\(folder.subfolderCount) 个子文件夹 · \(folder.itemCount) 个文件" : "共 \(folder.itemCount) 个文件")
+                    .font(LuminaUI.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 2)
+        }
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onTapGesture { onOpen() }
+    }
+}
+
+/// Jellyfin-style "My Media" widescreen category card for each configured media library on the Home page.
+struct LibraryCategoryCardView: View {
+    let source: MediaSource
+    let itemCount: Int
+    let coverPath: String?
+    let onOpen: () -> Void
+    @State private var isHovered = false
+
+    private var accentColor: Color {
+        switch source.contentType {
+        case .movies: return .cyan
+        case .shows: return .indigo
+        case .homeMedia: return .green
+        case .mixed: return .blue
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            if let coverPath {
+                LocalThumbnailImage(path: coverPath)
+            } else {
+                LinearGradient(
+                    colors: [accentColor.opacity(0.32), Color(red: 0.09, green: 0.11, blue: 0.16)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+
+            LinearGradient(
+                stops: [
+                    .init(color: .black.opacity(0.22), location: 0.0),
+                    .init(color: .black.opacity(0.45), location: 0.5),
+                    .init(color: .black.opacity(0.88), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text(source.contentType.label)
+                        .font(LuminaUI.Font.micro)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(accentColor.opacity(0.75), in: Capsule())
+
+                    Spacer()
+
+                    Text(source.kind.shortBadge)
+                        .font(LuminaUI.Font.micro)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(.black.opacity(0.55), in: Capsule())
+                }
+
+                Spacer()
+
+                Text(source.name)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                Text("\(itemCount) 项内容")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.72))
+                    .padding(.top, 2)
+            }
+            .padding(14)
+        }
+        .frame(width: 248, height: 138)
+        .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous)
+                .stroke(isHovered ? Color.white.opacity(0.55) : Color.white.opacity(0.14), lineWidth: isHovered ? 1.5 : 0.8)
+        )
+        .shadow(color: .black.opacity(isHovered ? 0.55 : 0.28), radius: isHovered ? 16 : 8, y: isHovered ? 8 : 4)
+        .scaleEffect(isHovered ? 1.03 : 1.0)
+        .animation(.spring(response: 0.25, dampingFraction: 0.82), value: isHovered)
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onTapGesture { onOpen() }
+    }
+}
+
+/// Dedicated per-library browser supporting Flat view, Hierarchical Folder view (first file as folder cover),
+/// and direct one-click scraping.
+struct LibrarySourceView: View {
+    @EnvironmentObject private var library: LibraryManager
+    let source: MediaSource
+    let onPlay: (MediaItem, Bool) -> Void
+    let onInspect: (MediaItem) -> Void
+    let onOpenPhoto: (MediaItem, [MediaItem]) -> Void
+
+    enum ViewMode: String, CaseIterable {
+        case all = "全部"
+        case folders = "文件夹"
+    }
+
+    @State private var viewMode: ViewMode = .all
+    @State private var currentFolderPath: String = ""
+
+    private var sourceItems: [MediaItem] {
+        library.items(for: source.id)
+    }
+
+    private var allPhotos: [MediaItem] {
+        sourceItems.filter { $0.mediaKind == .photo }
+    }
+
+    private var breadcrumbs: [(title: String, path: String)] {
+        var list: [(String, String)] = [(source.name, "")]
+        let segs = currentFolderPath.split(separator: "/").map(String.init)
+        var acc = ""
+        for seg in segs {
+            acc = acc.isEmpty ? seg : "\(acc)/\(seg)"
+            list.append((seg, acc))
+        }
+        return list
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                // Header toolbar: metadata + View switcher + One-Click Scrape
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text(source.contentType.label)
+                                .font(LuminaUI.Font.micro)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(.white.opacity(0.14), in: Capsule())
+                            Text("\(sourceItems.count) 项")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if !source.displaySubtitle.isEmpty {
+                            Text(source.displaySubtitle)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer()
+
+                    Picker("", selection: $viewMode) {
+                        ForEach(ViewMode.allCases, id: \.self) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 156)
+
+                    Button {
+                        library.scrapeSource(source, forceRefresh: false)
+                    } label: {
+                        Label("一键刮削", systemImage: "sparkles")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(.white.opacity(0.12), in: Capsule())
+                            .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .help("扫描新文件并解析视频封面、分辨率与照片 EXIF（右键可强制重刮全部封面）")
+                    .contextMenu {
+                        Button("一键刮削（仅补全缺失封面与元数据）", systemImage: "sparkles") {
+                            library.scrapeSource(source, forceRefresh: false)
+                        }
+                        Button("强制重新刮削全部封面", systemImage: "arrow.triangle.2.circlepath") {
+                            library.scrapeSource(source, forceRefresh: true)
+                        }
+                    }
+                }
+                .padding(.horizontal, 28)
+
+                if sourceItems.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "folder")
+                            .font(.system(size: LuminaUI.Icon.empty, weight: .light))
+                            .foregroundStyle(.white.opacity(0.3))
+                        Text("该媒体库为空")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 110)
+                } else if viewMode == .folders {
+                    // Breadcrumbs
+                    if !currentFolderPath.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(Array(breadcrumbs.enumerated()), id: \.offset) { idx, crumb in
+                                if idx > 0 {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Button {
+                                    currentFolderPath = crumb.path
+                                } label: {
+                                    Text(crumb.title)
+                                        .font(.caption.weight(idx == breadcrumbs.count - 1 ? .semibold : .regular))
+                                        .foregroundStyle(idx == breadcrumbs.count - 1 ? .white : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                    }
+
+                    let listing = MediaFolderListing.build(items: sourceItems, currentPath: currentFolderPath)
+
+                    if !listing.folders.isEmpty {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
+                            spacing: 24
+                        ) {
+                            ForEach(listing.folders) { folder in
+                                FolderCardView(folder: folder) {
+                                    currentFolderPath = folder.path
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                    }
+
+                    if !listing.files.isEmpty {
+                        if !listing.folders.isEmpty {
+                            Text("文件 (\(listing.files.count))")
+                                .font(LuminaUI.Font.sectionTitle)
+                                .padding(.horizontal, 28)
+                                .padding(.top, 6)
+                        }
+                        itemsGrid(listing.files)
+                    }
+                } else {
+                    itemsGrid(sourceItems)
+                }
+            }
+            .padding(.top, 12)
+            .padding(.bottom, 48)
+        }
+        .luminaOverlayScrollbar()
+        .onChange(of: source.id) { _, _ in
+            currentFolderPath = ""
+        }
+    }
+
+    private func itemsGrid(_ list: [MediaItem]) -> some View {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
+            spacing: 24
+        ) {
+            ForEach(list) { item in
+                if item.mediaKind == .photo {
+                    VStack(alignment: .leading, spacing: 6) {
+                        LocalThumbnailImage(path: item.thumbnailPath)
+                            .aspectRatio(16 / 9, contentMode: .fill)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous).stroke(.white.opacity(0.12), lineWidth: 0.8))
+                        Text(item.title)
+                            .font(LuminaUI.Font.cardTitle)
+                            .foregroundStyle(.white.opacity(0.95))
+                            .lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { onOpenPhoto(item, allPhotos) }
+                } else {
+                    MediaCardView(
+                        item: item,
+                        onPlay: { onPlay(item, false) },
+                        onInspect: { onInspect(item) },
+                        onPlayFromStart: { onPlay(item, true) },
+                        onToggleWatched: { library.toggleWatched(item: item) }
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 28)
+    }
+}

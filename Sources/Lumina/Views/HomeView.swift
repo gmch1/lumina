@@ -5,6 +5,7 @@ struct HomeView: View {
 
     let onAddSource: () -> Void
     let onOpenHomeMedia: () -> Void
+    let onOpenSource: (MediaSource) -> Void
     let onPlay: (MediaItem, Bool) -> Void
     let onInspect: (MediaItem) -> Void
     let onOpenSeries: (SeriesGroup) -> Void
@@ -20,6 +21,10 @@ struct HomeView: View {
                     if let hero = library.heroItem {
                         heroBanner(for: hero)
                             .padding(.horizontal, 28)
+                    }
+
+                    if !library.sources.isEmpty {
+                        myMediaShelf
                     }
 
                     if !library.continueWatchingItems.isEmpty {
@@ -167,6 +172,39 @@ struct HomeView: View {
                 .stroke(.white.opacity(0.14), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.55), radius: 26, y: 12)
+    }
+
+    // MARK: - My Media (Multi-Library Category Shelf)
+
+    private var myMediaShelf: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("我的媒体")
+                    .font(LuminaUI.Font.sectionTitle)
+                    .foregroundStyle(.white.opacity(0.95))
+                Text("\(library.sources.count)")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.4))
+                Spacer()
+            }
+            .padding(.horizontal, 28)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 16) {
+                    ForEach(library.sources) { src in
+                        LibraryCategoryCardView(
+                            source: src,
+                            itemCount: library.items(for: src.id).count,
+                            coverPath: library.representativeThumbnailPath(for: src.id)
+                        ) {
+                            onOpenSource(src)
+                        }
+                    }
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 4)
+            }
+        }
     }
 
     // MARK: - Horizontal Shelves

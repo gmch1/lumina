@@ -837,7 +837,7 @@ final class RemoteWebServer: ObservableObject {
         let isPriv = context.isPrivate
 
         if method == "GET" && segments == ["library"] {
-            let etag = "\"lib-\(isPriv ? "p" : "n")-\(snap.dataVersion)\""
+            let etag = "\"lib-v2-\(isPriv ? "p" : "n")-\(snap.dataVersion)\""
             if !isPriv && ifNoneMatch == etag {
                 sendNotModified(connection, etag: etag, cacheControl: "no-cache")
                 return
@@ -865,8 +865,28 @@ final class RemoteWebServer: ObservableObject {
                 library.rescanAll()
             } else {
                 let allSources = db.fetchSources()
-                for src in allSources {
-                    await scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv)
+                Task {
+                    for src in allSources {
+                        await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: false)
+                    }
+                }
+            }
+            sendJSON(connection, status: "200 OK", payload: ["ok": true])
+            return
+        }
+
+        // POST /scrape — Global one-click scrape (scans files + extracts video/photo covers & metadata locally)
+        if method == "POST" && segments == ["scrape"] {
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let force = (json["force"] as? Bool) ?? false
+            if let library, library.isPrivateMode == isPriv {
+                library.scrapeAll(forceRefresh: force)
+            } else {
+                let allSources = db.fetchSources()
+                Task {
+                    for src in allSources {
+                        await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: force)
+                    }
                 }
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
@@ -879,17 +899,19 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        // POST /sources/:id/scan — Rescan a specific source
-        if method == "POST" && segments.count == 3 && segments[0] == "sources" && segments[2] == "scan" {
+        // POST /sources/:id/scan or /sources/:id/scrape — Rescan or one-click scrape a specific source
+        if method == "POST" && segments.count == 3 && segments[0] == "sources" && (segments[2] == "scan" || segments[2] == "scrape") {
             guard let sourceId = UUID(uuidString: segments[1]),
                   let src = snap.sourcesById[sourceId] else {
                 sendJSON(connection, status: "404 Not Found", payload: ["error": "未找到该媒体库"])
                 return
             }
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let force = (segments[2] == "scrape") ? ((json["force"] as? Bool) ?? false) : false
             if let library, library.isPrivateMode == isPriv {
-                Task { await library.scanSource(src) }
+                library.scrapeSource(src, forceRefresh: force)
             } else {
-                Task { await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv) }
+                Task { await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: force) }
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
@@ -1505,7 +1527,11 @@ final class RemoteWebServer: ObservableObject {
         }
     }
 
-    private func scanAndProbeHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool) async {
+    private func scanAndProbeHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool, forceRefresh: Bool = false) async {
+        if forceRefresh {
+            db.resetProbeCache(sourceId: source.id)
+            if isPriv { cachedPrivateSnapshot = nil } else { cachedNormalSnapshot = nil }
+        }
         guard let access = buildRemoteAccess(for: source, isPrivate: isPriv) else { return }
         if let scanned = try? await LibraryManager.scanItems(for: source, access: access) {
             var updated = source
@@ -1575,6 +1601,7 @@ final class RemoteWebServer: ObservableObject {
                 "sourceId": item.sourceId.uuidString,
                 "sourceName": src?.name ?? "",
                 "sourceKind": src?.kind.shortBadge ?? "",
+                "relativePath": item.relativePath,
                 "title": item.title,
                 "mediaKind": item.mediaKind.rawValue,
                 "duration": item.duration,
@@ -1613,13 +1640,20 @@ final class RemoteWebServer: ObservableObject {
         }
 
         let serializedSources: [[String: Any]] = snap.sources.map { src in
-            [
+            let srcItems = snap.items(for: src.id)
+            let coverItem = srcItems.first(where: { $0.thumbnailPath != nil })
+            let videoCount = srcItems.filter { $0.mediaKind != .photo }.count
+            let photoCount = srcItems.filter { $0.mediaKind == .photo }.count
+            return [
                 "id": src.id.uuidString,
                 "name": src.name,
                 "kind": src.kind.shortBadge,
                 "contentType": src.contentType.rawValue,
                 "contentTypeLabel": src.contentType.label,
-                "itemCount": snap.items(for: src.id).count
+                "itemCount": srcItems.count,
+                "videoCount": videoCount,
+                "photoCount": photoCount,
+                "thumbUrl": coverItem.map { thumbURL(for: $0.id) } ?? ""
             ]
         }
 

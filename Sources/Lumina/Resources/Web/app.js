@@ -8,6 +8,10 @@
     privateToken: sessionStorage.getItem(PRIVATE_TOKEN_KEY) || '',
     nav: 'home',
     sourceId: null,
+    sourceViewMode: 'all', // 'all' | 'folders'
+    sourceFolderPath: '',
+    homeMediaViewMode: 'all', // 'all' | 'folders'
+    homeMediaFolderPath: '',
     selectedSeries: null,
     selectedSeason: 1,
     search: '',
@@ -322,6 +326,7 @@
       node.onclick = () => {
         state.nav = 'source';
         state.sourceId = node.dataset.sourceId;
+        state.sourceFolderPath = '';
         state.selectedSeries = null;
         state.search = '';
         $('searchInput').value = '';
@@ -338,6 +343,122 @@
       n.classList.toggle('active', n.dataset.nav === state.nav);
     });
     renderSourceSidebar();
+  }
+
+  function libraryCategoryCardHTML(src) {
+    return `
+      <div class="lib-card" data-open-source="${src.id}">
+        ${src.thumbUrl ? `<img src="${src.thumbUrl}" loading="lazy" alt="" />` : ''}
+        <div class="lib-card-grad"></div>
+        <div class="lib-card-inner">
+          <div class="lib-card-top">
+            <span class="lib-cat-pill ${esc(src.contentType)}">${esc(src.contentTypeLabel || '媒体库')}</span>
+            <span class="dur-pill">${esc(src.kind)}</span>
+          </div>
+          <div>
+            <div class="lib-card-title">${esc(src.name)}</div>
+            <div class="lib-card-sub">${src.itemCount || 0} 项内容</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function buildFolderListing(items, currentPath) {
+    const prefix = currentPath ? (currentPath.endsWith('/') ? currentPath : currentPath + '/') : '';
+    const sorted = [...items].sort((a, b) => (a.relativePath || a.title || '').localeCompare(b.relativePath || b.title || '', undefined, { numeric: true }));
+    const folderMap = new Map();
+    const subdirMap = new Map();
+    const files = [];
+
+    for (const item of sorted) {
+      const norm = String(item.relativePath || item.title || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (prefix && !norm.startsWith(prefix)) continue;
+      const rem = prefix ? norm.slice(prefix.length) : norm;
+      const parts = rem.split('/').filter(Boolean);
+      if (!parts.length) continue;
+      if (parts.length === 1) {
+        files.push(item);
+      } else {
+        const childName = parts[0];
+        const childPath = prefix ? `${prefix}${childName}` : childName;
+        if (!folderMap.has(childPath)) folderMap.set(childPath, []);
+        folderMap.get(childPath).push(item);
+        if (parts.length > 2) {
+          if (!subdirMap.has(childPath)) subdirMap.set(childPath, new Set());
+          subdirMap.get(childPath).add(parts[1]);
+        }
+      }
+    }
+
+    const folders = [...folderMap.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map(path => {
+      const list = folderMap.get(path) || [];
+      const firstCover = list.find(i => i.thumbUrl)?.thumbUrl || '';
+      const segs = path.split('/');
+      return {
+        path,
+        name: segs[segs.length - 1],
+        itemCount: list.length,
+        subfolderCount: subdirMap.get(path)?.size || 0,
+        coverUrl: firstCover
+      };
+    });
+    return { folders, files };
+  }
+
+  function folderCardHTML(folder, scope) {
+    const sub = folder.subfolderCount > 0 ? `${folder.subfolderCount} 个子文件夹 · ${folder.itemCount} 个文件` : `共 ${folder.itemCount} 个文件`;
+    return `
+      <div class="card" data-folder-path="${esc(folder.path)}" data-folder-scope="${scope}">
+        <div class="folder-tab-edge"></div>
+        <div class="card-thumb ${folder.coverUrl ? '' : 'img-ready'}">
+          ${folder.coverUrl ? `<img src="${folder.coverUrl}" loading="lazy" alt="" onload="this.classList.add('loaded');this.parentElement.classList.add('img-ready')" onerror="this.parentElement.classList.add('img-ready')" />` : ''}
+          <div class="card-vignette"></div>
+          <div class="card-top">
+            <span class="folder-badge">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>
+              文件夹
+            </span>
+            <span class="dur-pill">${folder.itemCount} 项</span>
+          </div>
+        </div>
+        <div class="card-title">${esc(folder.name)}</div>
+        <div class="card-sub">${esc(sub)}</div>
+      </div>
+    `;
+  }
+
+  function breadcrumbsHTML(rootLabel, currentPath, scope) {
+    const segs = currentPath ? currentPath.split('/').filter(Boolean) : [];
+    const crumbs = [{ label: rootLabel, path: '' }];
+    let acc = '';
+    for (const s of segs) {
+      acc = acc ? `${acc}/${s}` : s;
+      crumbs.push({ label: s, path: acc });
+    }
+    return crumbs.map((c, idx) => {
+      const isLast = idx === crumbs.length - 1;
+      const sep = idx > 0 ? `<span style="color:var(--muted);">›</span>` : '';
+      return `${sep}<button class="crumb-btn ${isLast ? 'current' : ''}" type="button" data-crumb-path="${esc(c.path)}" data-crumb-scope="${scope}">${esc(c.label)}</button>`;
+    }).join('');
+  }
+
+  async function triggerScrape(sourceId = null, force = false) {
+    const prefix = state.isPrivate ? '/api/private' : '/api';
+    const url = sourceId ? `${prefix}/sources/${sourceId}/scrape` : `${prefix}/scrape`;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ force })
+      });
+      if (!res.ok) throw new Error();
+      showToast('已开始一键刮削，封面与媒体信息将在后台自动更新');
+      setTimeout(() => loadAll(false), 1800);
+      setTimeout(() => loadAll(false), 5000);
+    } catch {
+      showToast('刮削请求失败，请检查 Mac 服务', true);
+    }
   }
 
   function mediaCardHTML(item) {
@@ -471,6 +592,9 @@
           </div>
         `;
       }
+      if (lib.sources?.length) {
+        html += `<div class="section"><div class="section-head"><h2>我的媒体</h2><span class="section-count">${lib.sources.length}</span></div><div class="shelf">${lib.sources.map(libraryCategoryCardHTML).join('')}</div></div>`;
+      }
       if (lib.continueWatching?.length) {
         html += `<div class="section"><div class="section-head"><h2>继续观看</h2><span class="section-count">${lib.continueWatching.length}</span></div><div class="shelf">${lib.continueWatching.map(mediaCardHTML).join('')}</div></div>`;
       }
@@ -509,14 +633,67 @@
     } else if (state.nav === 'homeMedia') {
       $('pageTitle').textContent = '家庭视频与照片';
       const list = lib.homeMedia || [];
-      container.innerHTML = list.length ? `<div class="grid">${list.map(mediaCardHTML).join('')}</div>` : `<div class="empty">暂无家庭视频或照片</div>`;
+      const mode = state.homeMediaViewMode;
+      const toolbar = `
+        <div class="sub-toolbar">
+          <div class="breadcrumbs">${mode === 'folders' ? breadcrumbsHTML('全部家庭媒体', state.homeMediaFolderPath, 'homeMedia') : `<span style="color:var(--muted);font-size:12.5px;">共 ${list.length} 项（本地解析，不联网查询）</span>`}</div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <div class="view-seg">
+              <button class="view-seg-btn ${mode === 'all' ? 'active' : ''}" data-hm-mode="all" type="button">全部</button>
+              <button class="view-seg-btn ${mode === 'folders' ? 'active' : ''}" data-hm-mode="folders" type="button">文件夹</button>
+            </div>
+            <button class="scrape-pill-btn" id="pageScrapeBtn" type="button">✦ 一键刮削</button>
+          </div>
+        </div>`;
+      if (!list.length) {
+        container.innerHTML = toolbar + `<div class="empty">暂无家庭视频或照片</div>`;
+      } else if (mode === 'folders') {
+        const listing = buildFolderListing(list, state.homeMediaFolderPath);
+        const foldersHtml = listing.folders.length ? `<div class="grid" style="margin-bottom:${listing.files.length ? '24px' : '0'}">${listing.folders.map(f => folderCardHTML(f, 'homeMedia')).join('')}</div>` : '';
+        const filesHtml = listing.files.length ? `<div class="grid">${listing.files.map(mediaCardHTML).join('')}</div>` : '';
+        container.innerHTML = toolbar + (foldersHtml + filesHtml || `<div class="empty">该目录为空</div>`);
+      } else {
+        container.innerHTML = toolbar + `<div class="grid">${list.map(mediaCardHTML).join('')}</div>`;
+      }
       bindCards(container);
+      container.querySelectorAll('[data-hm-mode]').forEach(b => {
+        b.onclick = () => { state.homeMediaViewMode = b.dataset.hmMode; renderMain(); };
+      });
+      const psBtn = $('pageScrapeBtn');
+      if (psBtn) psBtn.onclick = () => triggerScrape(null, false);
     } else if (state.nav === 'source') {
       const src = (lib.sources || []).find(s => s.id === state.sourceId);
-      $('pageTitle').textContent = src ? `${src.name} (${src.kind})` : '媒体库';
+      $('pageTitle').textContent = src ? `${src.name}` : '媒体库';
       const list = (lib.allItems || []).filter(i => i.sourceId === state.sourceId);
-      container.innerHTML = list.length ? `<div class="grid">${list.map(mediaCardHTML).join('')}</div>` : `<div class="empty">该媒体库为空</div>`;
+      const mode = state.sourceViewMode;
+      const metaSummary = src ? `${esc(src.contentTypeLabel || '')} · ${esc(src.kind)} · 共 ${list.length} 项` : '';
+      const toolbar = `
+        <div class="sub-toolbar">
+          <div class="breadcrumbs">${mode === 'folders' ? breadcrumbsHTML(src?.name || '根目录', state.sourceFolderPath, 'source') : `<span style="color:var(--muted);font-size:12.5px;">${metaSummary}</span>`}</div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <div class="view-seg">
+              <button class="view-seg-btn ${mode === 'all' ? 'active' : ''}" data-src-mode="all" type="button">全部</button>
+              <button class="view-seg-btn ${mode === 'folders' ? 'active' : ''}" data-src-mode="folders" type="button">文件夹</button>
+            </div>
+            <button class="scrape-pill-btn" id="pageScrapeBtn" type="button">✦ 一键刮削</button>
+          </div>
+        </div>`;
+      if (!list.length) {
+        container.innerHTML = toolbar + `<div class="empty">该媒体库为空</div>`;
+      } else if (mode === 'folders') {
+        const listing = buildFolderListing(list, state.sourceFolderPath);
+        const foldersHtml = listing.folders.length ? `<div class="grid" style="margin-bottom:${listing.files.length ? '24px' : '0'}">${listing.folders.map(f => folderCardHTML(f, 'source')).join('')}</div>` : '';
+        const filesHtml = listing.files.length ? `<div class="grid">${listing.files.map(mediaCardHTML).join('')}</div>` : '';
+        container.innerHTML = toolbar + (foldersHtml + filesHtml || `<div class="empty">该目录为空</div>`);
+      } else {
+        container.innerHTML = toolbar + `<div class="grid">${list.map(mediaCardHTML).join('')}</div>`;
+      }
       bindCards(container);
+      container.querySelectorAll('[data-src-mode]').forEach(b => {
+        b.onclick = () => { state.sourceViewMode = b.dataset.srcMode; renderMain(); };
+      });
+      const psBtn = $('pageScrapeBtn');
+      if (psBtn && src) psBtn.onclick = () => triggerScrape(src.id, false);
     }
   }
 
@@ -617,6 +794,12 @@
     menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
   }
+
+  $('smScrapeBtn').onclick = () => {
+    const src = sourceMenuTarget;
+    closeSourceMenu();
+    if (src) triggerScrape(src.id, false);
+  };
 
   $('smRescanBtn').onclick = async () => {
     const src = sourceMenuTarget;
@@ -972,6 +1155,37 @@
         } else {
           openPlayer(item, fromZero);
         }
+      };
+    });
+    root.querySelectorAll('[data-open-source]').forEach(el => {
+      el.onclick = () => {
+        state.nav = 'source';
+        state.sourceId = el.dataset.openSource;
+        state.sourceFolderPath = '';
+        state.selectedSeries = null;
+        pushRoute(buildCurrentBrowsePath());
+        updateNavHighlight();
+        renderMain();
+      };
+    });
+    root.querySelectorAll('[data-folder-path]').forEach(el => {
+      el.onclick = () => {
+        if (el.dataset.folderScope === 'homeMedia') {
+          state.homeMediaFolderPath = el.dataset.folderPath;
+        } else {
+          state.sourceFolderPath = el.dataset.folderPath;
+        }
+        renderMain();
+      };
+    });
+    root.querySelectorAll('[data-crumb-path]').forEach(el => {
+      el.onclick = () => {
+        if (el.dataset.crumbScope === 'homeMedia') {
+          state.homeMediaFolderPath = el.dataset.crumbPath;
+        } else {
+          state.sourceFolderPath = el.dataset.crumbPath;
+        }
+        renderMain();
       };
     });
     root.querySelectorAll('[data-series-id]').forEach(el => {
@@ -1565,6 +1779,7 @@
     state.search = e.target.value;
     renderMain();
   };
+  $('scrapeBtn').onclick = () => triggerScrape(null, false);
   $('refreshBtn').onclick = async () => {
     try {
       const endpoint = state.isPrivate ? '/api/private/scan' : '/api/scan';

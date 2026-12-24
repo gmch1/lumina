@@ -538,11 +538,164 @@
   }
   .shelf::-webkit-scrollbar { display: none; }
   .shelf .card { width: 278px; flex-shrink: 0; }
+  .shelf .lib-card { width: 244px; flex-shrink: 0; }
   .grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
     gap: 22px 18px;
   }
+
+  /* My Media Library Category Card */
+  .lib-card {
+    position: relative;
+    height: 136px;
+    border-radius: var(--radius);
+    overflow: hidden;
+    cursor: pointer;
+    background: linear-gradient(135deg, #1a2438, #0f1320);
+    border: 1px solid var(--border);
+    box-shadow: 0 8px 22px rgba(0,0,0,0.34);
+    transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+  }
+  .lib-card:hover {
+    transform: translateY(-3px);
+    border-color: var(--border-hover);
+    box-shadow: 0 14px 32px rgba(0,0,0,0.52);
+  }
+  .lib-card img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .lib-card-grad {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(to bottom, rgba(0,0,0,0.22) 0%, rgba(0,0,0,0.48) 50%, rgba(0,0,0,0.88) 100%);
+  }
+  .lib-card-inner {
+    position: relative;
+    z-index: 2;
+    height: 100%;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .lib-card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+  }
+  .lib-cat-pill {
+    font-size: var(--fs-micro);
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: var(--r-pill);
+    background: rgba(14,165,233,0.75);
+    color: #fff;
+  }
+  .lib-cat-pill.homeMedia { background: rgba(34,197,94,0.75); }
+  .lib-cat-pill.shows { background: rgba(99,102,241,0.78); }
+  .lib-cat-pill.movies { background: rgba(6,182,212,0.78); }
+  .lib-card-title {
+    font-size: 15px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .lib-card-sub {
+    font-size: 11.5px;
+    color: rgba(255,255,255,0.72);
+    margin-top: 2px;
+  }
+
+  /* Folder Card (First-file cover + stacked tab edge) */
+  .folder-tab-edge {
+    height: 5px;
+    margin: 0 14px -1px;
+    border-radius: 4px 4px 0 0;
+    background: rgba(255,255,255,0.12);
+    transition: background 0.18s ease;
+  }
+  .card:hover .folder-tab-edge { background: rgba(255,255,255,0.22); }
+  .folder-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--fs-micro);
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: var(--r-pill);
+    background: rgba(0,0,0,0.60);
+    border: 1px solid rgba(255,255,255,0.18);
+    color: #fff;
+  }
+
+  /* Library & Folder Sub-Toolbar */
+  .sub-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+  .breadcrumbs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+  }
+  .crumb-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 5px;
+    font-size: 12.5px;
+  }
+  .crumb-btn:hover { color: #fff; background: rgba(255,255,255,0.08); }
+  .crumb-btn.current { color: #fff; font-weight: 600; cursor: default; }
+  .view-seg {
+    display: inline-flex;
+    padding: 3px;
+    background: rgba(255,255,255,0.07);
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 99px;
+    gap: 2px;
+  }
+  .view-seg-btn {
+    border: none;
+    background: transparent;
+    color: rgba(255,255,255,0.72);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 12px;
+    border-radius: 99px;
+    cursor: pointer;
+  }
+  .view-seg-btn.active { background: rgba(255,255,255,0.2); color: #fff; }
+  .scrape-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid rgba(255,255,255,0.16);
+    background: rgba(255,255,255,0.10);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 99px;
+    cursor: pointer;
+  }
+  .scrape-pill-btn:hover { background: rgba(255,255,255,0.18); }
 
   /* Widescreen 16:9 Media Card */
   .card {
@@ -1230,6 +1383,7 @@
     .section-head h2 { font-size: 16px; }
     .section-count { font-size: 12px; }
     .shelf .card { width: 164px; }
+    .shelf .lib-card { width: 186px; height: 112px; }
     .grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 14px 10px;

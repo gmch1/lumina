@@ -96,4 +96,42 @@ final class SubtitleAndLibraryTypeTests: XCTestCase {
         XCTAssertNotNil(hash)
         XCTAssertEqual(hash?.count, 16)
     }
+
+    func testFolderListingUsesFirstFileThumbnailAsFolderCover() {
+        let srcId = UUID()
+        func makeItem(_ relPath: String, thumb: String?) -> MediaItem {
+            MediaItem(
+                id: UUID(), sourceId: srcId, relativePath: relPath,
+                fileName: (relPath as NSString).lastPathComponent,
+                fileSize: 100, modifiedAt: Date(), title: (relPath as NSString).lastPathComponent,
+                secondaryTitle: nil, year: nil, mediaKind: .movie,
+                seriesName: nil, seriesKey: nil, seasonNumber: nil, episodeNumber: nil,
+                qualityTags: [], duration: 60, width: 1920, height: 1080,
+                videoCodec: "H.264", audioCodec: "AAC", frameRate: 24, hdrType: nil,
+                thumbnailPath: thumb, probeStatus: .done, playbackPosition: 0,
+                isWatched: false, lastPlayedAt: nil, addedAt: Date()
+            )
+        }
+
+        let items = [
+            makeItem("root_clip.mp4", thumb: "/tmp/root.jpg"),
+            makeItem("2025旅行/01_东京.mp4", thumb: "/tmp/tokyo_first.jpg"),
+            makeItem("2025旅行/02_大阪.mp4", thumb: "/tmp/osaka_second.jpg"),
+            makeItem("2025旅行/美食/拉面.mp4", thumb: "/tmp/ramen.jpg")
+        ]
+
+        let rootListing = MediaFolderListing.build(items: items, currentPath: "")
+        XCTAssertEqual(rootListing.files.count, 1)
+        XCTAssertEqual(rootListing.folders.count, 1)
+        XCTAssertEqual(rootListing.folders[0].name, "2025旅行")
+        XCTAssertEqual(rootListing.folders[0].itemCount, 3)
+        XCTAssertEqual(rootListing.folders[0].subfolderCount, 1)
+        XCTAssertEqual(rootListing.folders[0].coverThumbnailPath, "/tmp/tokyo_first.jpg")
+
+        let nestedListing = MediaFolderListing.build(items: items, currentPath: "2025旅行")
+        XCTAssertEqual(nestedListing.files.count, 2)
+        XCTAssertEqual(nestedListing.folders.count, 1)
+        XCTAssertEqual(nestedListing.folders[0].name, "美食")
+        XCTAssertEqual(nestedListing.folders[0].coverThumbnailPath, "/tmp/ramen.jpg")
+    }
 }
