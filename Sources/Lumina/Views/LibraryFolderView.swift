@@ -230,7 +230,8 @@ struct FolderCardView: View {
                         .foregroundStyle(Color.orange.opacity(0.85))
                         .lineLimit(1)
                 } else if let single = folder.singleItem {
-                    Text([single.year.map(String.init), single.resolutionBadge, single.videoCodec, "点击直接播放"].compactMap { $0 }.joined(separator: " · "))
+                    let meta = [single.year.map(String.init), single.resolutionBadge, single.videoCodec].compactMap { $0 }.joined(separator: " · ")
+                    Text(meta.isEmpty ? single.formattedFileSize : meta)
                         .font(LuminaUI.Font.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -258,14 +259,14 @@ struct FolderCardView: View {
             }
         }
         .confirmationDialog("该视频可能尚未下载完成", isPresented: $confirmPlayIncomplete) {
-            Button("仍要尝试播放") {
+            Button("继续播放") {
                 if let single = folder.singleItem {
                     onPlaySingleItem?(single)
                 }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("检测到该文件仍在下载中或存在未写入数据块，播放可能中断或无法打开。下载完成后点刷新即可自动生成封面。")
+            Text("该文件可能尚未下载完成，播放容易中断。下载完成后刷新即可。")
         }
     }
 }
@@ -448,12 +449,12 @@ struct LibrarySourceView: View {
                     }
                     .buttonStyle(.plain)
                     .pointingHandCursor()
-                    .help("扫描新文件并解析视频封面、分辨率与照片 EXIF（右键可强制重刮全部封面）")
+                    .help("一键刮削（右键强制重刮）")
                     .contextMenu {
-                        Button("一键刮削（仅补全缺失封面与元数据）", systemImage: "sparkles") {
+                        Button("增量刮削", systemImage: "sparkles") {
                             library.scrapeSource(source, forceRefresh: false)
                         }
-                        Button("强制重新刮削全部封面", systemImage: "arrow.triangle.2.circlepath") {
+                        Button("强制全部重刮", systemImage: "arrow.triangle.2.circlepath") {
                             library.scrapeSource(source, forceRefresh: true)
                         }
                     }

@@ -106,8 +106,31 @@ final class VaultAndMigrationTests: XCTestCase {
             playedAt: Date()
         )
 
-        // Simulate incremental rescan with unchanged file size & mtime
+        // Attach a saved subtitle to verify rescans never trigger ON DELETE CASCADE
+        let subFile = DatabaseManager.shared.subtitlesCacheDirectory
+            .appendingPathComponent("unit-test-\(inserted.id.uuidString).srt")
+        try? Data("1\n00:00:01,000 --> 00:00:02,000\nHello\n".utf8).write(to: subFile)
+        defer { try? FileManager.default.removeItem(at: subFile) }
+        DatabaseManager.shared.saveSubtitle(SavedSubtitle(
+            id: UUID(),
+            itemId: inserted.id,
+            fileName: "test.srt",
+            localPath: subFile.path,
+            language: "ZH",
+            provider: "local",
+            createdAt: Date()
+        ))
+
+        // Simulate incremental rescan with unchanged file size & mtime -> MUST perform ZERO SQLite writes!
+        let versionBeforeUnchangedRescan = DatabaseManager.shared.currentDataVersion()
         DatabaseManager.shared.upsertScannedItems(sourceId: sourceId, items: [initialItem])
+        let versionAfterUnchangedRescan = DatabaseManager.shared.currentDataVersion()
+        XCTAssertEqual(
+            versionAfterUnchangedRescan,
+            versionBeforeUnchangedRescan,
+            "Unchanged incremental rescan must skip SQLite writes to avoid SSD write amplification"
+        )
+
         guard let afterRescan = DatabaseManager.shared.fetchAllItems().first(where: { $0.sourceId == sourceId }) else {
             XCTFail("Expected item to survive incremental rescan")
             return
@@ -118,6 +141,17 @@ final class VaultAndMigrationTests: XCTestCase {
         XCTAssertEqual(afterRescan.thumbnailPath, dummyThumb.path)
         XCTAssertEqual(afterRescan.duration, 5400, accuracy: 0.1)
         XCTAssertEqual(afterRescan.playbackPosition, 1234.5, accuracy: 0.1, "Encrypted watch progress must survive incremental rescan")
+        XCTAssertEqual(DatabaseManager.shared.fetchSavedSubtitles(itemId: inserted.id).count, 1, "Saved subtitles must survive unchanged rescan")
+
+        // Simulate modified file size rescan -> ON CONFLICT DO UPDATE must STILL preserve saved_subtitles!
+        var modifiedItem = initialItem
+        modifiedItem.fileSize = 123_456_999
+        DatabaseManager.shared.upsertScannedItems(sourceId: sourceId, items: [modifiedItem])
+        XCTAssertEqual(
+            DatabaseManager.shared.fetchSavedSubtitles(itemId: inserted.id).count,
+            1,
+            "Updating an existing item via ON CONFLICT DO UPDATE must NOT cascade-delete saved_subtitles"
+        )
     }
 
     func testOrphanThumbnailDetectionAndPruning() {

@@ -75,7 +75,7 @@ struct HomeMediaView: View {
                     }
                     .buttonStyle(.plain)
                     .pointingHandCursor()
-                    .help("从视频画面与照片 EXIF 提取本地封面与信息（不联网）")
+                    .help("本地刮削封面与拍摄信息")
                 }
                 .padding(.horizontal, 28)
 
@@ -86,7 +86,7 @@ struct HomeMediaView: View {
                             .foregroundStyle(.white.opacity(0.32))
                         Text("暂无家庭视频或照片")
                             .font(.headline)
-                        Text("添加媒体库时选择「家庭视频与照片」即可在此浏览")
+                        Text("添加「家庭视频与照片」媒体库后在此显示")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -152,19 +152,6 @@ struct HomeMediaView: View {
             buckets[label, default: []].append(item)
         }
         return order.map { SectionGroup(key: $0, items: buckets[$0] ?? []) }
-    }
-
-    private var groupedByAlbum: [SectionGroup] {
-        var buckets: [String: [MediaItem]] = [:]
-        for item in homeItems {
-            let folder = (item.relativePath as NSString).deletingLastPathComponent
-            let label = folder.isEmpty ? "根目录" : folder
-            buckets[label, default: []].append(item)
-        }
-        return buckets.keys.sorted().map { key in
-            let sorted = (buckets[key] ?? []).sorted { ($0.capturedAt ?? $0.modifiedAt) > ($1.capturedAt ?? $1.modifiedAt) }
-            return SectionGroup(key: key, items: sorted)
-        }
     }
 
     private func mediaSection(title: String, items: [MediaItem]) -> some View {

@@ -456,7 +456,7 @@
       subText = `共 ${folder.itemCount} 个文件 · ${folder.downloadingCount} 个下载中`;
       subStyle = 'style="color:#f59e0b;"';
     } else if (single) {
-      subText = [single.year, single.resolutionBadge, single.videoCodec, '点击直接播放'].filter(Boolean).join(' · ');
+      subText = [single.year, single.resolutionBadge, single.videoCodec].filter(Boolean).join(' · ') || single.formattedFileSize || '';
     } else {
       subText = folder.subfolderCount > 0 ? `${folder.subfolderCount} 个子文件夹 · ${folder.itemCount} 个文件` : `共 ${folder.itemCount} 个文件`;
     }
@@ -501,7 +501,7 @@
         body: JSON.stringify({ force })
       });
       if (!res.ok) throw new Error();
-      showToast('已开始一键刮削，封面与媒体信息将在后台自动更新');
+      showToast('已开始刮削');
       setTimeout(() => loadAll(false), 1800);
       setTimeout(() => loadAll(false), 5000);
     } catch {
@@ -752,7 +752,7 @@
       const mode = state.homeMediaViewMode;
       const toolbar = `
         <div class="sub-toolbar">
-          <div class="breadcrumbs">${mode === 'folders' ? breadcrumbsHTML('全部家庭媒体', state.homeMediaFolderPath, 'homeMedia') : `<span style="color:var(--muted);font-size:12.5px;">共 ${list.length} 项（本地解析，不联网查询）</span>`}</div>
+          <div class="breadcrumbs">${mode === 'folders' ? breadcrumbsHTML('全部家庭媒体', state.homeMediaFolderPath, 'homeMedia') : `<span style="color:var(--muted);font-size:12.5px;">共 ${list.length} 项</span>`}</div>
           <div style="display:flex;align-items:center;gap:8px;">
             <div class="view-seg">
               <button class="view-seg-btn ${mode !== 'folders' ? 'active' : ''}" data-hm-mode="flat" type="button">平铺</button>
@@ -1010,17 +1010,17 @@
       $('asShareWrap').style.display = needShare ? 'block' : 'none';
       if (k === 'smb') {
         $('asShareLabel').textContent = '共享名（必填）';
-        $('asShare').placeholder = '仅填共享根名，如 download';
+        $('asShare').placeholder = '如 download';
         $('asSubpathLabel').textContent = '子目录（可选）';
-        $('asSubpath').placeholder = '留空访问根目录，如 Movies';
+        $('asSubpath').placeholder = '可选，如 Movies';
       } else if (k === 'nfs') {
-        $('asShareLabel').textContent = '导出路径（必填，以 / 开头）';
-        $('asShare').placeholder = '如 /volume1/video 或 /fs/1000/nfs';
+        $('asShareLabel').textContent = '导出路径（必填）';
+        $('asShare').placeholder = '如 /volume1/video';
         $('asSubpathLabel').textContent = '子目录（可选）';
-        $('asSubpath').placeholder = '留空访问导出根目录';
+        $('asSubpath').placeholder = '可选';
       } else {
         $('asSubpathLabel').textContent = '远程目录（可选）';
-        $('asSubpath').placeholder = '留空访问根目录，如 /download';
+        $('asSubpath').placeholder = '可选，如 /download';
       }
 
       const showTls = (k === 'webdav' || k === 'ftps');
@@ -1028,8 +1028,8 @@
       $('asHttpsWrap').style.display = (k === 'webdav') ? 'inline-flex' : 'none';
       $('asInsecureWrap').style.display = (k === 'ftps' || $('asUseTls').checked) ? 'inline-flex' : 'none';
       $('asAuthRow').style.display = (k === 'nfs') ? 'none' : 'flex';
-      $('asUsername').placeholder = (k === 'smb') ? 'NAS 账号（留空尝试访客）' : '账号（留空则匿名）';
-      $('asPassword').placeholder = (k === 'smb') ? '输入密码（访客可留空）' : '输入密码';
+      $('asUsername').placeholder = (k === 'smb') ? '留空则访客登录' : '留空则匿名';
+      $('asPassword').placeholder = '输入密码';
     }
     updateAddSourcePreview();
   }
@@ -1277,7 +1277,7 @@
         if (item.mediaKind === 'photo') {
           openPhotoLightbox(item);
         } else {
-          if (item.isDownloading && !confirm('该视频似乎尚未下载完成，播放可能中断或无法打开，仍要尝试播放吗？')) {
+          if (item.isDownloading && !confirm('该视频尚未下载完成，仍要播放吗？')) {
             return;
           }
           openPlayer(item, fromZero);

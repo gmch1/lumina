@@ -301,6 +301,8 @@ final class MPVPlayerController: ObservableObject {
     private let uiStateLock = NSLock()
     private var _isHUDVisible: Bool = true
     private var _isStatsHUDVisible: Bool = false
+    private var _latestTimePos: Double = 0
+    private var _lastPublishedTimePos: Double = -1
 
     /// Controls adaptive mpv property polling so hidden HUD/stats avoids waking CPU & SwiftUI 2×/sec.
     func updateHUDVisibility(hudVisible: Bool, statsVisible: Bool) {
@@ -308,19 +310,29 @@ final class MPVPlayerController: ObservableObject {
         let becameVisible = (!_isHUDVisible && hudVisible) || (!_isStatsHUDVisible && statsVisible)
         _isHUDVisible = hudVisible
         _isStatsHUDVisible = statsVisible
+        let syncedTime = _latestTimePos
+        if becameVisible { _lastPublishedTimePos = syncedTime }
         uiStateLock.unlock()
         if becameVisible {
+            DispatchQueue.main.async { [weak self] in
+                if let self, syncedTime > 0 { self.currentTime = syncedTime }
+            }
             refreshStatsAndSaveProgress(forceImmediate: true)
         }
     }
 
     /// Flushes playback position immediately on pause/seek/sleep while keeping periodic saves low-frequency (25s).
     func flushPlaybackProgressIfNeeded(minDelta: Double = 2.0) {
+        uiStateLock.lock()
+        let exactPos = _latestTimePos
+        uiStateLock.unlock()
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.duration > 5, self.currentTime > 1 else { return }
-            if abs(self.currentTime - self.lastSavedTime) >= minDelta {
-                self.lastSavedTime = self.currentTime
-                self.progressSaveCallback?(self.currentTime, self.duration)
+            guard let self else { return }
+            let pos = max(self.currentTime, exactPos)
+            guard self.duration > 5, pos > 1 else { return }
+            if abs(pos - self.lastSavedTime) >= minDelta {
+                self.lastSavedTime = pos
+                self.progressSaveCallback?(pos, self.duration)
             }
         }
     }
@@ -530,6 +542,10 @@ final class MPVPlayerController: ObservableObject {
         self.isTranscodedStream = isTranscoded
         self.timelineBaseOffset = isTranscoded ? max(0, startPosition) : 0
         self.knownTotalDuration = knownDuration
+        uiStateLock.lock()
+        _latestTimePos = max(0, startPosition)
+        _lastPublishedTimePos = max(0, startPosition)
+        uiStateLock.unlock()
 
         // For direct streams, seek cleanly AFTER MPV_EVENT_FILE_LOADED (much more reliable than pre-load `start`)
         let seekAfterLoad = isTranscoded ? 0 : (startPosition > 3 ? startPosition : 0)
@@ -657,6 +673,10 @@ final class MPVPlayerController: ObservableObject {
 
     func seek(to seconds: Double) {
         let clamped = max(0, duration > 0 ? min(seconds, duration) : seconds)
+        uiStateLock.lock()
+        _latestTimePos = clamped
+        _lastPublishedTimePos = clamped
+        uiStateLock.unlock()
         DispatchQueue.main.async {
             self.currentTime = clamped
             if self.duration > 5 && abs(clamped - self.lastSavedTime) >= 4 {
@@ -768,8 +788,11 @@ final class MPVPlayerController: ObservableObject {
             self?.statsTimer = nil
         }
 
-        if currentTime > 2 && duration > 5 {
-            progressSaveCallback?(currentTime, duration)
+        uiStateLock.lock()
+        let finalPos = max(currentTime, _latestTimePos)
+        uiStateLock.unlock()
+        if finalPos > 2 && duration > 5 {
+            progressSaveCallback?(finalPos, duration)
         }
         releaseSleepAssertion()
 
@@ -893,7 +916,19 @@ final class MPVPlayerController: ObservableObject {
         case "time-pos":
             if prop.format == MPV_FORMAT_DOUBLE, let val = prop.data?.assumingMemoryBound(to: Double.self).pointee {
                 let effective = timelineBaseOffset + val
-                DispatchQueue.main.async { self.currentTime = effective }
+                // Throttle @Published currentTime updates (4 Hz when HUD visible, 1 Hz when hidden)
+                // to avoid forcing 24-60 Hz full SwiftUI body redraws during immersed video playback!
+                uiStateLock.lock()
+                _latestTimePos = effective
+                let minStep: Double = _isHUDVisible ? 0.25 : 1.0
+                let shouldPublish = abs(effective - _lastPublishedTimePos) >= minStep
+                if shouldPublish {
+                    _lastPublishedTimePos = effective
+                }
+                uiStateLock.unlock()
+                if shouldPublish {
+                    DispatchQueue.main.async { self.currentTime = effective }
+                }
             }
         case "duration":
             if prop.format == MPV_FORMAT_DOUBLE, let val = prop.data?.assumingMemoryBound(to: Double.self).pointee {

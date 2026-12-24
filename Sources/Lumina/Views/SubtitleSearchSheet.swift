@@ -37,6 +37,7 @@ struct SubtitleSearchSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
             }
             .padding(.horizontal, 22)
             .padding(.top, 20)
@@ -76,7 +77,7 @@ struct SubtitleSearchSheet: View {
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("支持 OpenSubtitles / 伪射手（在偏好设置中配置 Key）")
+                        Text("在偏好设置中配置 OpenSubtitles / 伪射手 Key")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -219,7 +220,7 @@ struct SubtitleSearchSheet: View {
                 )
                 results = found
                 if found.isEmpty {
-                    statusMessage = "未找到匹配的在线字幕，可以尝试精简关键词（例如只输入中文片名或英文名）"
+                    statusMessage = "未找到匹配字幕，请尝试精简关键词"
                 }
             } catch {
                 errorMessage = error.localizedDescription

@@ -92,6 +92,7 @@ final class DatabaseManager {
         execute("PRAGMA busy_timeout = 5000;")
         execute("PRAGMA journal_mode = WAL;")
         execute("PRAGMA synchronous = NORMAL;")
+        execute("PRAGMA temp_store = MEMORY;")
         execute("PRAGMA foreign_keys = ON;")
         runMigrations()
     }
@@ -444,6 +445,19 @@ final class DatabaseManager {
         queue.sync { saveSourceUnsafe(source) }
     }
 
+    /// Lightweight timestamp-only update on scan completion (avoids re-encrypting credentials & rewriting bookmark BLOB).
+    func updateSourceLastScannedAt(id: UUID, date: Date = Date()) {
+        queue.sync {
+            let sql = "UPDATE media_sources SET last_scanned_at = ? WHERE id = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_double(stmt, 1, date.timeIntervalSince1970)
+            bindText(stmt, 2, id.uuidString)
+            sqlite3_step(stmt)
+        }
+    }
+
     private func saveSourceUnsafe(_ source: MediaSource) {
         let sql = """
         INSERT INTO media_sources (
@@ -791,6 +805,27 @@ final class DatabaseManager {
                     let keepProbe = !isMarkedDownloading && unchanged && old.probeStatus == .done && thumbStillExists && old.thumbnailVersion >= AppVersions.thumbnailVersion
                     let nextStatus: ProbeStatus = isMarkedDownloading ? .downloading : (keepProbe ? .done : .pending)
 
+                    // Zero-write fast path: skip SQLite UPDATE entirely when file fingerprint, probe cache,
+                    // and parsed metadata are all identical (eliminates scan SSD write amplification!).
+                    let metadataIdentical = unchanged
+                        && old.fileFingerprint == fp
+                        && old.scraperVersion == AppVersions.scraperVersion
+                        && old.probeStatus == nextStatus
+                        && (keepProbe || (isMarkedDownloading && old.probeStatus == .downloading))
+                        && old.fileName == item.fileName
+                        && old.title == item.title
+                        && old.secondaryTitle == item.secondaryTitle
+                        && old.year == item.year
+                        && old.mediaKind == item.mediaKind
+                        && old.seriesName == item.seriesName
+                        && old.seriesKey == item.seriesKey
+                        && old.seasonNumber == item.seasonNumber
+                        && old.episodeNumber == item.episodeNumber
+                        && old.qualityTags == item.qualityTags
+                    if metadataIdentical {
+                        continue
+                    }
+
                     item = MediaItem(
                         id: old.id,
                         sourceId: item.sourceId,
@@ -1015,8 +1050,10 @@ final class DatabaseManager {
     }
 
     private func saveItemUnsafe(_ item: MediaItem) {
+        // Use ON CONFLICT(id) DO UPDATE instead of INSERT OR REPLACE so SQLite updates in-place
+        // without DELETE+INSERT index churn or triggering ON DELETE CASCADE on saved_subtitles!
         let sql = """
-        INSERT OR REPLACE INTO media_items (
+        INSERT INTO media_items (
             id, source_id, relative_path, file_name, file_size, modified_at,
             title, secondary_title, year, media_kind, series_name, series_key,
             season_number, episode_number, quality_tags,
@@ -1025,7 +1062,43 @@ final class DatabaseManager {
             playback_position, is_watched, last_played_at, added_at,
             scraper_version, thumbnail_version, file_fingerprint, encrypted_playback,
             needs_timeline_fix, timeline_issue, captured_at, camera_model
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            source_id = excluded.source_id,
+            relative_path = excluded.relative_path,
+            file_name = excluded.file_name,
+            file_size = excluded.file_size,
+            modified_at = excluded.modified_at,
+            title = excluded.title,
+            secondary_title = excluded.secondary_title,
+            year = excluded.year,
+            media_kind = excluded.media_kind,
+            series_name = excluded.series_name,
+            series_key = excluded.series_key,
+            season_number = excluded.season_number,
+            episode_number = excluded.episode_number,
+            quality_tags = excluded.quality_tags,
+            duration = excluded.duration,
+            width = excluded.width,
+            height = excluded.height,
+            video_codec = excluded.video_codec,
+            audio_codec = excluded.audio_codec,
+            frame_rate = excluded.frame_rate,
+            hdr_type = excluded.hdr_type,
+            thumbnail_path = excluded.thumbnail_path,
+            probe_status = excluded.probe_status,
+            playback_position = excluded.playback_position,
+            is_watched = excluded.is_watched,
+            last_played_at = excluded.last_played_at,
+            added_at = excluded.added_at,
+            scraper_version = excluded.scraper_version,
+            thumbnail_version = excluded.thumbnail_version,
+            file_fingerprint = excluded.file_fingerprint,
+            encrypted_playback = excluded.encrypted_playback,
+            needs_timeline_fix = excluded.needs_timeline_fix,
+            timeline_issue = excluded.timeline_issue,
+            captured_at = excluded.captured_at,
+            camera_model = excluded.camera_model;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }

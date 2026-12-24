@@ -161,33 +161,33 @@ struct SettingsSheet: View {
             assrtToken = SubtitleService.assrtToken
         }
         .confirmationDialog("确定清空全部封面缓存？", isPresented: $confirmClearThumbnails) {
-            Button("清空并在后台重新抽帧", role: .destructive) {
+            Button("清空并重新生成", role: .destructive) {
                 StorageManager.clearAllThumbnails(database: library.activeDatabase)
                 library.reloadFromDatabase()
                 library.startBackgroundProbing()
                 refreshStats()
-                feedbackMessage = "已清空全部封面缓存，正在后台按需重新生成"
+                feedbackMessage = "已清空封面缓存，后台重新生成中"
             }
             Button("取消", role: .cancel) {}
         }
         .confirmationDialog(library.isPrivateMode ? "确定清除隐私空间的观看进度？" : "选择要清理的观看进度范围", isPresented: $confirmClearHistory) {
             if library.isPrivateMode {
-                Button("一键清理隐私观看进度", role: .destructive) {
+                Button("清理隐私观看进度", role: .destructive) {
                     library.clearActivePlaybackHistory(includeLockedPrivate: false)
                     refreshStats()
-                    feedbackMessage = "已一键清理隐私空间全部观看进度"
+                    feedbackMessage = "已清理隐私空间观看进度"
                 }
             } else {
-                Button("仅清理普通空间观看进度", role: .destructive) {
+                Button("仅清理普通空间", role: .destructive) {
                     library.clearActivePlaybackHistory(includeLockedPrivate: false)
                     refreshStats()
-                    feedbackMessage = "已清除普通空间全部观看进度"
+                    feedbackMessage = "已清理普通空间观看进度"
                 }
                 if PrivateSpaceManager.shared.isConfigured {
-                    Button("同时清理全部空间进度（含隐私空间，无需解锁）", role: .destructive) {
+                    Button("清理全部空间（含隐私空间）", role: .destructive) {
                         library.clearActivePlaybackHistory(includeLockedPrivate: true)
                         refreshStats()
-                        feedbackMessage = "已一键清理普通空间与隐私空间的全部观看进度"
+                        feedbackMessage = "已清理全部空间观看进度"
                     }
                 }
             }
@@ -248,7 +248,7 @@ struct SettingsSheet: View {
                                 }
                             }
                         }
-                        Text("允许同局域网设备通过浏览器直接观影（仅 IPv4）")
+                        Text("局域网内浏览器访问（仅 IPv4）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -272,7 +272,7 @@ struct SettingsSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("插电时阻止系统休眠")
                             .font(.callout.weight(.medium))
-                        Text("使用电池、低电量或合盖睡眠时自动恢复休眠并停止转码")
+                        Text("电池、低电量或合盖时自动停止并恢复休眠")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -368,15 +368,12 @@ struct SettingsSheet: View {
                             HStack(spacing: 16) {
                                 LANQRCodeView(text: primaryURL, size: 96)
                                 VStack(alignment: .leading, spacing: 6) {
-                                    Text("手机 / 平板扫码即看")
+                                    Text("手机 / 平板扫码打开")
                                         .font(.callout.weight(.semibold))
                                     Text(primaryURL)
                                         .font(.caption.monospaced().weight(.semibold))
                                         .foregroundStyle(.cyan)
                                         .textSelection(.enabled)
-                                    Text("确保设备与当前 Mac 在同一局域网下")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
                                     HStack(spacing: 8) {
                                         Button("复制地址") {
                                             NSPasteboard.general.clearContents()

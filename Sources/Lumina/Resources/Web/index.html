@@ -134,7 +134,7 @@
     <div class="autoplay-gate" id="autoplayGate">
       <button class="autoplay-play-btn" id="autoplayPlayBtn" type="button">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8A1 1 0 0 0 7 5.2z"/></svg>
-        <span>点击开始播放</span>
+        <span>开始播放</span>
       </button>
     </div>
 
@@ -312,13 +312,13 @@
         <div class="as-sec-title">Mac 主机本地目录</div>
         <label class="as-label">文件夹绝对路径（必填）</label>
         <input class="as-input" id="asLocalPath" type="text" placeholder="例如：/Users/用户名/Movies 或 /Volumes/外接硬盘/电影" />
-        <div class="as-hint">填写运行 Lumina 的这台 Mac 上的文件夹路径</div>
+        <div class="as-hint">Mac 上的文件夹绝对路径</div>
       </div>
 
       <!-- Remote Protocol Fields -->
       <div class="as-section" id="asRemoteSection">
         <div class="as-sec-title">连接地址与认证</div>
-        <label class="as-label">快速粘贴完整地址（可选，自动拆分下方字段）</label>
+        <label class="as-label">快速粘贴地址（可选）</label>
         <input class="as-input" id="asQuickUrl" type="text" placeholder="例如：smb://192.168.1.100/download" />
 
         <div class="as-row-2">
@@ -335,11 +335,11 @@
         <div class="as-row-2" id="asShareSubRow">
           <div style="flex:1;" id="asShareWrap">
             <label class="as-label" id="asShareLabel">共享名（必填）</label>
-            <input class="as-input" id="asShare" type="text" placeholder="仅填共享根名，如 download" />
+            <input class="as-input" id="asShare" type="text" placeholder="如 download" />
           </div>
           <div style="flex:1;">
             <label class="as-label" id="asSubpathLabel">子目录（可选）</label>
-            <input class="as-input" id="asSubpath" type="text" placeholder="留空访问根目录，如 Movies" />
+            <input class="as-input" id="asSubpath" type="text" placeholder="可选，如 Movies" />
           </div>
         </div>
 
@@ -362,11 +362,11 @@
         <div class="as-row-2" id="asAuthRow">
           <div style="flex:1;">
             <label class="as-label">用户名</label>
-            <input class="as-input" id="asUsername" type="text" placeholder="NAS 账号（留空尝试访客）" autocomplete="off" />
+            <input class="as-input" id="asUsername" type="text" placeholder="留空则访客登录" autocomplete="off" />
           </div>
           <div style="flex:1;">
             <label class="as-label">密码</label>
-            <input class="as-input" id="asPassword" type="password" placeholder="输入密码（访客可留空）" autocomplete="new-password" />
+            <input class="as-input" id="asPassword" type="password" placeholder="输入密码" autocomplete="new-password" />
           </div>
         </div>
       </div>
@@ -381,7 +381,7 @@
           <button class="proto-tab" data-ctype="homeMedia" type="button">家庭视频与照片</button>
         </div>
         <label class="as-label" style="margin-top:10px;">显示名称（可选）</label>
-        <input class="as-input" id="asDisplayName" type="text" placeholder="留空则自动命名，如 客厅 NAS" />
+        <input class="as-input" id="asDisplayName" type="text" placeholder="例如：客厅 NAS" />
       </div>
     </div>
 

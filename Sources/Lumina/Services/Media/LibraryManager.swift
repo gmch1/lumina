@@ -10,6 +10,19 @@ final class LibraryManager: ObservableObject {
     @Published var errorBanner: String?
     @Published private(set) var isPrivateMode = false
 
+    // Cached derived shelves rebuilt only when `sources` or `items` mutate (O(1) SwiftUI reads!)
+    private(set) var cinemaItems: [MediaItem] = []
+    private(set) var homeMediaItems: [MediaItem] = []
+    private(set) var continueWatchingItems: [MediaItem] = []
+    private(set) var recentlyAddedItems: [MediaItem] = []
+    private(set) var movieItems: [MediaItem] = []
+    private(set) var seriesGroups: [SeriesGroup] = []
+    private(set) var heroItem: MediaItem? = nil
+    private var sourcesById: [UUID: MediaSource] = [:]
+    private var itemsBySourceId: [UUID: [MediaItem]] = [:]
+    private var homeItemsBySourceId: [UUID: [MediaItem]] = [:]
+    private var coverPathBySourceId: [UUID: String] = [:]
+
     private var probeTask: Task<Void, Never>?
     private var activeSecurityScopedURLs: [UUID: URL] = [:]
     private var privateDatabase: DatabaseManager?
@@ -27,9 +40,9 @@ final class LibraryManager: ObservableObject {
         _ = DatabaseManager.shared.upgradeOutdatedScraperMetadata()
         reloadFromDatabase()
         restoreLocalBookmarks()
-        // Silently prune orphan thumbnails in the background without blocking startup
+        // Silently prune orphan thumbnails in the background without blocking startup (zero disk writes if clean)
         Task.detached(priority: .background) {
-            StorageManager.pruneOrphansAndOptimize(clearSubtitles: false)
+            StorageManager.pruneOrphansAndOptimize(clearSubtitles: false, compactIfClean: false)
         }
         // Only probes items that are still pending or missing a cached thumbnail
         startBackgroundProbing()
@@ -102,59 +115,57 @@ final class LibraryManager: ObservableObject {
     func reloadFromDatabase() {
         sources = activeDatabase.fetchSources()
         items = activeDatabase.fetchAllItems()
+        rebuildDerivedShelves()
     }
 
-    // MARK: - Computed Shelves (Apple TV Layout)
+    // MARK: - Cached Derived Shelves (Rebuilt only on data change, O(1) reads in SwiftUI)
 
-    private var homeMediaSourceIds: Set<UUID> {
-        Set(sources.filter { $0.contentType == .homeMedia }.map(\.id))
-    }
+    private func rebuildDerivedShelves() {
+        let srcMap = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0) })
+        let homeIds = Set(sources.filter { $0.contentType == .homeMedia }.map(\.id))
 
-    /// Cinema items (Movies, TV Shows, Mixed) — strictly excludes Home Videos & Photos.
-    var cinemaItems: [MediaItem] {
-        let homeIds = homeMediaSourceIds
-        return items.filter { !homeIds.contains($0.sourceId) && $0.mediaKind != .photo }
-    }
+        var cinema: [MediaItem] = []
+        var homeAll: [MediaItem] = []
+        var bySource: [UUID: [MediaItem]] = [:]
 
-    /// Private Home Videos & Photos — strictly isolated from cinema scraping & online lookups.
-    var homeMediaItems: [MediaItem] {
-        homeMediaItems(for: nil)
-    }
-
-    func homeMediaItems(for sourceId: UUID?) -> [MediaItem] {
-        let homeIds = homeMediaSourceIds
-        return items
-            .filter { item in
-                if let sourceId {
-                    return item.sourceId == sourceId
-                }
-                return homeIds.contains(item.sourceId) || item.mediaKind == .photo
+        for item in items {
+            bySource[item.sourceId, default: []].append(item)
+            if homeIds.contains(item.sourceId) || item.mediaKind == .photo {
+                homeAll.append(item)
+            } else {
+                cinema.append(item)
             }
-            .sorted { ($0.capturedAt ?? $0.modifiedAt) > ($1.capturedAt ?? $1.modifiedAt) }
-    }
+        }
 
-    var continueWatchingItems: [MediaItem] {
-        cinemaItems
-            .filter { $0.isInProgress }
+        var sortedBySource: [UUID: [MediaItem]] = [:]
+        var homeBySource: [UUID: [MediaItem]] = [:]
+        var coverBySource: [UUID: String] = [:]
+        for (sid, list) in bySource {
+            let sortedPath = list.sorted { $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending }
+            sortedBySource[sid] = sortedPath
+            if let cover = sortedPath.first(where: { $0.thumbnailPath != nil && !$0.isIncompleteDownload })?.thumbnailPath
+                ?? sortedPath.first(where: { $0.thumbnailPath != nil })?.thumbnailPath {
+                coverBySource[sid] = cover
+            }
+            if homeIds.contains(sid) {
+                homeBySource[sid] = list.sorted { ($0.capturedAt ?? $0.modifiedAt) > ($1.capturedAt ?? $1.modifiedAt) }
+            }
+        }
+
+        let sortedHome = homeAll.sorted { ($0.capturedAt ?? $0.modifiedAt) > ($1.capturedAt ?? $1.modifiedAt) }
+        let sortedRecent = cinema.sorted { $0.modifiedAt > $1.modifiedAt }
+        let sortedCW = cinema
+            .filter(\.isInProgress)
             .sorted { ($0.lastPlayedAt ?? .distantPast) > ($1.lastPlayedAt ?? .distantPast) }
-    }
-
-    var recentlyAddedItems: [MediaItem] {
-        cinemaItems.sorted { $0.modifiedAt > $1.modifiedAt }
-    }
-
-    var movieItems: [MediaItem] {
-        cinemaItems
+        let sortedMovies = cinema
             .filter { $0.mediaKind != .episode }
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-    }
 
-    var seriesGroups: [SeriesGroup] {
-        let episodes = cinemaItems.filter { $0.mediaKind == .episode }
+        let episodes = cinema.filter { $0.mediaKind == .episode }
         let grouped = Dictionary(grouping: episodes) { item in
             item.seriesKey ?? item.seriesName?.lowercased() ?? item.title.lowercased()
         }
-        return grouped.compactMap { key, eps -> SeriesGroup? in
+        let sortedSeries: [SeriesGroup] = grouped.compactMap { key, eps -> SeriesGroup? in
             guard let first = eps.first else { return nil }
             let sortedEps = eps.sorted {
                 ($0.seasonNumber ?? 1, $0.episodeNumber ?? 0, $0.fileName) <
@@ -163,32 +174,44 @@ final class LibraryManager: ObservableObject {
             let title = eps.compactMap(\.seriesName).first ?? first.title
             let secondary = eps.compactMap(\.secondaryTitle).first
             let year = eps.compactMap(\.year).first
-            return SeriesGroup(
-                id: key,
-                title: title,
-                secondaryTitle: secondary,
-                year: year,
-                episodes: sortedEps
-            )
+            return SeriesGroup(id: key, title: title, secondaryTitle: secondary, year: year, episodes: sortedEps)
         }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+
+        let hero: MediaItem?
+        if let cw = sortedCW.first(where: { !$0.isIncompleteDownload }) {
+            hero = cw
+        } else if let withThumb = sortedRecent.first(where: { $0.thumbnailPath != nil && !$0.isIncompleteDownload }) {
+            hero = withThumb
+        } else {
+            hero = sortedRecent.first(where: { !$0.isIncompleteDownload }) ?? sortedRecent.first
+        }
+
+        self.sourcesById = srcMap
+        self.itemsBySourceId = sortedBySource
+        self.homeItemsBySourceId = homeBySource
+        self.coverPathBySourceId = coverBySource
+        self.cinemaItems = cinema
+        self.homeMediaItems = sortedHome
+        self.continueWatchingItems = sortedCW
+        self.recentlyAddedItems = sortedRecent
+        self.movieItems = sortedMovies
+        self.seriesGroups = sortedSeries
+        self.heroItem = hero
     }
 
-    var heroItem: MediaItem? {
-        if let cw = continueWatchingItems.first(where: { !$0.isIncompleteDownload }) { return cw }
-        if let withThumb = recentlyAddedItems.first(where: { $0.thumbnailPath != nil && !$0.isIncompleteDownload }) {
-            return withThumb
-        }
-        return recentlyAddedItems.first(where: { !$0.isIncompleteDownload }) ?? recentlyAddedItems.first
+    func homeMediaItems(for sourceId: UUID?) -> [MediaItem] {
+        guard let sourceId else { return homeMediaItems }
+        if let cached = homeItemsBySourceId[sourceId] { return cached }
+        return (itemsBySourceId[sourceId] ?? [])
+            .sorted { ($0.capturedAt ?? $0.modifiedAt) > ($1.capturedAt ?? $1.modifiedAt) }
     }
 
     func items(for sourceId: UUID) -> [MediaItem] {
-        items
-            .filter { $0.sourceId == sourceId }
-            .sorted { $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending }
+        itemsBySourceId[sourceId] ?? []
     }
 
     func source(for item: MediaItem) -> MediaSource? {
-        sources.first(where: { $0.id == item.sourceId })
+        sourcesById[item.sourceId]
     }
 
     // MARK: - Source Management
@@ -498,8 +521,7 @@ final class LibraryManager: ObservableObject {
 
     /// Returns the cover thumbnail of the first media file (with a thumbnail) in the given library.
     func representativeThumbnailPath(for sourceId: UUID) -> String? {
-        let list = items(for: sourceId)
-        return list.first(where: { $0.thumbnailPath != nil })?.thumbnailPath
+        coverPathBySourceId[sourceId]
     }
 
     func rescanAll() {
@@ -533,9 +555,7 @@ final class LibraryManager: ObservableObject {
                 return
             }
 
-            var updatedSource = source
-            updatedSource.lastScannedAt = Date()
-            targetDB.saveSource(updatedSource)
+            targetDB.updateSourceLastScannedAt(id: source.id, date: Date())
             targetDB.upsertScannedItems(sourceId: source.id, items: scannedItems)
 
             reloadFromDatabase()
@@ -640,28 +660,40 @@ final class LibraryManager: ObservableObject {
 
     func startBackgroundProbing() {
         probeTask?.cancel()
-        let pending = items.filter { item in
-            if item.probeStatus == .downloading { return false }
-            let thumbExists = item.thumbnailPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
-            return item.probeStatus == .pending
-                || item.thumbnailVersion < AppVersions.thumbnailVersion
-                || (item.probeStatus == .done && !thumbExists)
-        }
-        guard !pending.isEmpty else { return }
-
-        // Pre-resolve inputs & remote access for MP4 box-level timeline check & photo EXIF
-        let workItems: [(MediaItem, String, RemoteSourceAccess?)] = pending.compactMap { item in
-            guard let input = mediaInputString(for: item) else { return nil }
-            let access = source(for: item).flatMap { remoteAccess(for: $0) }
-            return (item, input, access)
-        }
-        guard !workItems.isEmpty else { return }
+        let snapshotItems = items
+        guard !snapshotItems.isEmpty else { return }
 
         let targetDB = activeDatabase
         let capturedPrivate = isPrivateMode
 
         probeTask = Task { [weak self] in
             guard let self else { return }
+            // Check thumbnail existence off MainActor to avoid synchronous disk stat() on UI thread
+            let pending: [MediaItem] = await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                return snapshotItems.filter { item in
+                    if item.probeStatus == .downloading { return false }
+                    if item.probeStatus == .pending || item.thumbnailVersion < AppVersions.thumbnailVersion {
+                        return true
+                    }
+                    if item.probeStatus == .done {
+                        let thumbExists = item.thumbnailPath.map { fm.fileExists(atPath: $0) } ?? false
+                        return !thumbExists
+                    }
+                    return false
+                }
+            }.value
+
+            guard !Task.isCancelled, self.isPrivateMode == capturedPrivate, !pending.isEmpty else { return }
+
+            // Pre-resolve inputs & remote access for MP4 box-level timeline check & photo EXIF
+            let workItems: [(MediaItem, String, RemoteSourceAccess?)] = pending.compactMap { item in
+                guard let input = self.mediaInputString(for: item) else { return nil }
+                let access = self.source(for: item).flatMap { self.remoteAccess(for: $0) }
+                return (item, input, access)
+            }
+            guard !workItems.isEmpty else { return }
+
             let total = workItems.count
             let maxConcurrency = 3
             var completed = 0
@@ -722,6 +754,7 @@ final class LibraryManager: ObservableObject {
                     self.statusBanner = "正在解析媒体与生成封面 (\(completed)/\(total))：\(item.title)"
 
                     if let result = probeResult {
+                        let status: ProbeStatus = result.isIncompleteDownload ? .downloading : .done
                         targetDB.updateProbeResult(
                             itemId: item.id,
                             duration: result.duration,
@@ -732,12 +765,30 @@ final class LibraryManager: ObservableObject {
                             frameRate: result.frameRate,
                             hdrType: result.hdrType,
                             thumbnailPath: result.thumbnailPath,
-                            status: result.isIncompleteDownload ? .downloading : .done,
+                            status: status,
                             needsTimelineFix: result.needsTimelineFix,
                             timelineIssue: result.timelineIssue,
                             capturedAt: result.capturedAt,
                             cameraModel: result.cameraModel
                         )
+                        // O(1) in-place update instead of O(N) full SQLite reload + AES decryption!
+                        if let idx = self.items.firstIndex(where: { $0.id == item.id }) {
+                            self.items[idx].duration = result.duration
+                            self.items[idx].width = result.width
+                            self.items[idx].height = result.height
+                            self.items[idx].videoCodec = result.videoCodec
+                            self.items[idx].audioCodec = result.audioCodec
+                            self.items[idx].frameRate = result.frameRate
+                            self.items[idx].hdrType = result.hdrType
+                            self.items[idx].thumbnailPath = result.thumbnailPath
+                            self.items[idx].probeStatus = status
+                            self.items[idx].thumbnailVersion = (status == .done) ? AppVersions.thumbnailVersion : 0
+                            self.items[idx].needsTimelineFix = result.needsTimelineFix
+                            self.items[idx].timelineIssue = result.timelineIssue
+                            self.items[idx].capturedAt = result.capturedAt
+                            self.items[idx].cameraModel = result.cameraModel
+                            self.rebuildDerivedShelves()
+                        }
                     } else {
                         targetDB.updateProbeResult(
                             itemId: item.id,
@@ -751,8 +802,11 @@ final class LibraryManager: ObservableObject {
                             thumbnailPath: item.thumbnailPath,
                             status: .failed
                         )
+                        if let idx = self.items.firstIndex(where: { $0.id == item.id }) {
+                            self.items[idx].probeStatus = .failed
+                            self.rebuildDerivedShelves()
+                        }
                     }
-                    self.reloadFromDatabase()
                     enqueueNext()
                 }
             }
@@ -939,6 +993,7 @@ final class LibraryManager: ObservableObject {
             if duration > 1 { items[idx].duration = duration }
             items[idx].isWatched = watched
             items[idx].lastPlayedAt = Date()
+            rebuildDerivedShelves()
         }
     }
 
@@ -947,6 +1002,7 @@ final class LibraryManager: ObservableObject {
         if let idx = items.firstIndex(where: { $0.id == itemId }) {
             items[idx].needsTimelineFix = needsFix
             items[idx].timelineIssue = issue
+            rebuildDerivedShelves()
         }
     }
 
@@ -957,6 +1013,7 @@ final class LibraryManager: ObservableObject {
             if let duration, duration > 1 { items[idx].duration = duration }
             items[idx].isWatched = isWatched
             items[idx].lastPlayedAt = playedAt
+            rebuildDerivedShelves()
         }
     }
 

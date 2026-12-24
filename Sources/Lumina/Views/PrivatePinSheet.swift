@@ -65,6 +65,7 @@ struct PrivatePinSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
             }
 
             VStack(spacing: 10) {
@@ -153,6 +154,7 @@ struct PrivatePinSheet: View {
                             .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
                     .disabled(digits.isEmpty || isBusy || cooldownRemaining > 0)
                 }
             }
@@ -163,6 +165,7 @@ struct PrivatePinSheet: View {
                     confirmReset = true
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .padding(.top, 4)
@@ -211,6 +214,7 @@ struct PrivatePinSheet: View {
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(.white.opacity(0.1), lineWidth: 0.7))
         }
         .buttonStyle(.plain)
+        .pointingHandCursor()
         .disabled(isBusy || cooldownRemaining > 0)
     }
 

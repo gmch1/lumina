@@ -271,10 +271,10 @@ struct MediaCardView: View {
             }
         }
         .confirmationDialog("该视频可能尚未下载完成", isPresented: $confirmPlayIncomplete) {
-            Button("仍要尝试播放") { onPlay() }
+            Button("继续播放") { onPlay() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("检测到该文件仍在下载中或存在未写入数据块，播放可能中断或无法打开。下载完成后点刷新即可自动生成封面。")
+            Text("该文件可能尚未下载完成，播放容易中断。下载完成后刷新即可。")
         }
         .contextMenu {
             Button(item.isInProgress ? "继续播放" : "立即播放", systemImage: "play.fill", action: onPlay)
@@ -295,7 +295,6 @@ struct SeriesCardView: View {
     let series: SeriesGroup
     let onOpen: () -> Void
     @State private var isHovered = false
-    @State private var confirmPlayIncomplete = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

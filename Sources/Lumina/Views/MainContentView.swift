@@ -355,7 +355,7 @@ struct MainContentView: View {
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
-                .help("局域网网页访问运行中 (IPv4 :\(String(remoteServer.activePort)))，点击扫码或复制地址")
+                .help("扫码或复制局域网访问地址")
                 .popover(isPresented: $showWebQRPopover, arrowEdge: .bottom) {
                     VStack(spacing: 12) {
                         if let primary = remoteServer.lanAddresses.first {
@@ -486,13 +486,13 @@ struct MainContentView: View {
             }
             .buttonStyle(.plain)
             .pointingHandCursor()
-            .help("一键刮削：扫描并提取全部视频封面与媒体信息（右键可强制重刮）")
+            .help("一键刮削（右键强制重刮）")
             .disabled(library.sources.isEmpty || library.isScanning)
             .contextMenu {
-                Button("一键刮削（增量补全封面与信息）", systemImage: "sparkles") {
+                Button("增量刮削", systemImage: "sparkles") {
                     library.scrapeAll(forceRefresh: false)
                 }
-                Button("强制重新刮削全部封面", systemImage: "arrow.triangle.2.circlepath") {
+                Button("强制全部重刮", systemImage: "arrow.triangle.2.circlepath") {
                     library.scrapeAll(forceRefresh: true)
                 }
             }
@@ -687,6 +687,7 @@ struct MainContentView: View {
                                             .lineLimit(1)
                                     }
                                     .contentShape(Rectangle())
+                                    .pointingHandCursor()
                                     .onTapGesture {
                                         activePhotoLightbox = (photos, idx)
                                     }
@@ -703,47 +704,11 @@ struct MainContentView: View {
         .luminaOverlayScrollbar()
     }
 
-    private func mediaGrid(title: String, subtitle: String? = nil, items: [MediaItem]) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 28)
-                }
-
-                if items.isEmpty {
-                    emptySectionView(message: "当前分类下还没有视频文件")
-                } else {
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
-                        spacing: 24
-                    ) {
-                        ForEach(items) { item in
-                            MediaCardView(
-                                item: item,
-                                onPlay: { startPlayback(item, fromStart: false) },
-                                onInspect: { inspectedItem = item },
-                                onPlayFromStart: { startPlayback(item, fromStart: true) },
-                                onToggleWatched: { library.toggleWatched(item: item) }
-                            )
-                        }
-                    }
-                    .padding(.horizontal, 28)
-                }
-            }
-            .padding(.top, 12)
-            .padding(.bottom, 40)
-        }
-        .luminaOverlayScrollbar()
-    }
-
     private func showsGrid(groups: [SeriesGroup]) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if groups.isEmpty {
-                    emptySectionView(message: "还没有识别到剧集（包含 S01E01 / EP01 / 第1集 等命名的文件会自动聚合）")
+                    emptySectionView(message: "暂无剧集")
                 } else {
                     LazyVGrid(
                         columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],

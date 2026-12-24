@@ -135,6 +135,8 @@ final class RemoteWebServer: ObservableObject {
     private var webPrivateDatabase: DatabaseManager?
     private var cachedNormalSnapshot: (version: Int64, snap: NormalLibrarySnapshot)?
     private var cachedPrivateSnapshot: (version: Int64, snap: NormalLibrarySnapshot)?
+    private var cachedNormalLibraryJSON: (version: Int64, data: Data)?
+    private var cachedPrivateLibraryJSON: (version: Int64, token: String, data: Data)?
 
     nonisolated private static let cssETag: String = makeStaticETag(RemoteWebUI.appCSSData)
     nonisolated private static let jsETag: String = makeStaticETag(RemoteWebUI.appJSData)
@@ -325,6 +327,7 @@ final class RemoteWebServer: ObservableObject {
         SeekThumbnailService.shared.purgePrivateCache()
         SubtitleService.purgePrivateCache()
         cachedPrivateSnapshot = nil
+        cachedPrivateLibraryJSON = nil
         webPrivateDatabase?.close()
         webPrivateDatabase = nil
         if !(library?.isPrivateMode ?? false) {
@@ -640,6 +643,16 @@ final class RemoteWebServer: ObservableObject {
 
     /// Always reads strictly from Normal Space (`DatabaseManager.shared`), NEVER touching Private Space.
     /// Uses SQLite `currentDataVersion()` to serve O(1) RAM snapshots without full-table scans or AES re-decryption!
+    private func invalidateSnapshotCache(isPrivate isPriv: Bool) {
+        if isPriv {
+            cachedPrivateSnapshot = nil
+            cachedPrivateLibraryJSON = nil
+        } else {
+            cachedNormalSnapshot = nil
+            cachedNormalLibraryJSON = nil
+        }
+    }
+
     private func normalSnapshot() -> NormalLibrarySnapshot {
         let db = DatabaseManager.shared
         let ver = db.currentDataVersion()
@@ -842,8 +855,21 @@ final class RemoteWebServer: ObservableObject {
                 sendNotModified(connection, etag: etag, cacheControl: "no-cache")
                 return
             }
-            let payload = buildLibraryPayload(snap: snap, privateToken: context.privateToken)
-            let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{}".utf8)
+            let data: Data
+            if !isPriv, let cached = cachedNormalLibraryJSON, cached.version == snap.dataVersion {
+                data = cached.data
+            } else if isPriv, let tok = context.privateToken, let cached = cachedPrivateLibraryJSON,
+                      cached.version == snap.dataVersion && cached.token == tok {
+                data = cached.data
+            } else {
+                let payload = buildLibraryPayload(snap: snap, privateToken: context.privateToken)
+                data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{}".utf8)
+                if isPriv, let tok = context.privateToken {
+                    cachedPrivateLibraryJSON = (snap.dataVersion, tok, data)
+                } else if !isPriv {
+                    cachedNormalLibraryJSON = (snap.dataVersion, data)
+                }
+            }
             let hdrs = isPriv ? "Cache-Control: no-store, private\r\n" : "Cache-Control: no-cache\r\nETag: \(etag)\r\n"
             sendData(connection, status: "200 OK", contentType: "application/json; charset=utf-8", data: data, extraHeaders: hdrs)
             return
@@ -851,7 +877,7 @@ final class RemoteWebServer: ObservableObject {
 
         if method == "POST" && segments == ["clear-progress"] {
             StorageManager.clearPlaybackHistory(database: db)
-            if isPriv { cachedPrivateSnapshot = nil } else { cachedNormalSnapshot = nil }
+            invalidateSnapshotCache(isPrivate: isPriv)
             if let library, library.isPrivateMode == isPriv {
                 library.reloadFromDatabase()
             }
@@ -945,7 +971,7 @@ final class RemoteWebServer: ObservableObject {
                     ThumbnailMemoryCache.shared.clear()
                 }
             }
-            if isPriv { cachedPrivateSnapshot = nil } else { cachedNormalSnapshot = nil }
+            invalidateSnapshotCache(isPrivate: isPriv)
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
         }
@@ -1313,7 +1339,7 @@ final class RemoteWebServer: ObservableObject {
                 privateTranscoderRegistry.terminateAll()
                 SeekThumbnailService.shared.purgePrivateCache()
                 SubtitleService.purgePrivateCache()
-                cachedPrivateSnapshot = nil
+                invalidateSnapshotCache(isPrivate: true)
                 webPrivateDatabase?.close()
                 webPrivateDatabase = nil
                 if !(library?.isPrivateMode ?? false) {
@@ -1507,7 +1533,7 @@ final class RemoteWebServer: ObservableObject {
 
             let scannedItems = try await LibraryManager.scanItems(for: savedSource, access: access)
             db.upsertScannedItems(sourceId: savedSource.id, items: scannedItems)
-            if isPriv { cachedPrivateSnapshot = nil } else { cachedNormalSnapshot = nil }
+            invalidateSnapshotCache(isPrivate: isPriv)
 
             if let library, library.isPrivateMode == isPriv {
                 library.reloadFromDatabase()
@@ -1530,16 +1556,14 @@ final class RemoteWebServer: ObservableObject {
     private func scanAndProbeHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool, forceRefresh: Bool = false) async {
         if forceRefresh {
             db.resetProbeCache(sourceId: source.id)
-            if isPriv { cachedPrivateSnapshot = nil } else { cachedNormalSnapshot = nil }
+            invalidateSnapshotCache(isPrivate: isPriv)
         }
         guard let access = buildRemoteAccess(for: source, isPrivate: isPriv) else { return }
         if let scanned = try? await LibraryManager.scanItems(for: source, access: access) {
-            var updated = source
-            updated.lastScannedAt = Date()
-            db.saveSource(updated)
+            db.updateSourceLastScannedAt(id: source.id, date: Date())
             db.upsertScannedItems(sourceId: source.id, items: scanned)
-            if isPriv { cachedPrivateSnapshot = nil } else { cachedNormalSnapshot = nil }
-            await probePendingHeadless(source: updated, database: db, isPrivate: isPriv)
+            invalidateSnapshotCache(isPrivate: isPriv)
+            await probePendingHeadless(source: source, database: db, isPrivate: isPriv)
         }
     }
 
@@ -1576,7 +1600,7 @@ final class RemoteWebServer: ObservableObject {
                     needsTimelineFix: result.needsTimelineFix, timelineIssue: result.timelineIssue,
                     capturedAt: result.capturedAt, cameraModel: result.cameraModel
                 )
-                if isPriv { cachedPrivateSnapshot = nil } else { cachedNormalSnapshot = nil }
+                invalidateSnapshotCache(isPrivate: isPriv)
             }
         }
     }

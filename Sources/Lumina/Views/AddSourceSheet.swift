@@ -236,7 +236,7 @@ struct AddSourceSheet: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 TextField(
-                    selectedKind == .local ? "留空则使用文件夹名称" : "留空则自动命名，如 客厅 NAS（\(selectedKind.shortBadge)）",
+                    selectedKind == .local ? "默认使用文件夹名" : "例如：客厅 NAS",
                     text: $displayName
                 )
                 .textFieldStyle(.roundedBorder)
@@ -367,7 +367,7 @@ struct AddSourceSheet: View {
                     }
 
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("快速粘贴完整地址（可选，自动拆分下方字段）")
+                        Text("快速粘贴地址（可选）")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                         TextField(quickURLPlaceholder, text: $quickURL)
@@ -406,35 +406,35 @@ struct AddSourceSheet: View {
                                 Text("共享名（必填）")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                TextField("仅填共享根名，如 download", text: $shareOrExport)
+                                TextField("如 download", text: $shareOrExport)
                                     .textFieldStyle(.roundedBorder)
                             }
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("子目录（可选）")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                TextField("留空访问根目录，如 Movies", text: $subpath)
+                                TextField("可选，如 Movies", text: $subpath)
                                     .textFieldStyle(.roundedBorder)
                             }
                         }
                     } else if selectedKind == .nfs {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text("导出路径（必填，以 / 开头）")
+                                Text("导出路径（必填）")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                TextField("如 /volume1/video 或 /fs/1000/nfs", text: $shareOrExport)
+                                TextField("如 /volume1/video", text: $shareOrExport)
                                     .textFieldStyle(.roundedBorder)
                             }
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("子目录（可选）")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                TextField("留空访问导出根目录", text: $subpath)
+                                TextField("可选", text: $subpath)
                                     .textFieldStyle(.roundedBorder)
                             }
                         }
-                        Text("免挂载 NFS 需在 NAS 共享权限中开启 insecure 并放行本机 IP。")
+                        Text("需在 NAS 中开启 insecure 权限并放行本机 IP")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     } else {
@@ -442,7 +442,7 @@ struct AddSourceSheet: View {
                             Text("远程目录（可选）")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
-                            TextField("留空访问根目录，如 /download", text: $subpath)
+                            TextField("可选，如 /download", text: $subpath)
                                 .textFieldStyle(.roundedBorder)
                         }
                     }
@@ -492,7 +492,7 @@ struct AddSourceSheet: View {
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
                                 TextField(
-                                    selectedKind == .smb ? "NAS 账号（留空尝试访客）" : "账号（留空则匿名）",
+                                    selectedKind == .smb ? "留空则访客登录" : "留空则匿名",
                                     text: $username
                                 )
                                 .textFieldStyle(.roundedBorder)
@@ -502,7 +502,7 @@ struct AddSourceSheet: View {
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
                                 SecureField(
-                                    editingSource == nil ? "输入密码（访客/匿名可留空）" : "留空则保持原密码不变",
+                                    editingSource == nil ? "输入密码" : "留空保持不变",
                                     text: $password
                                 )
                                 .textFieldStyle(.roundedBorder)
@@ -609,7 +609,7 @@ struct AddSourceSheet: View {
                 VStack(spacing: 6) {
                     Text(contentType == .homeMedia ? "选择家庭视频与照片目录" : "选择本地文件夹")
                         .font(.title3.weight(.semibold))
-                    Text("支持本地磁盘与外接硬盘")
+                    Text("本地磁盘或外接硬盘")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }

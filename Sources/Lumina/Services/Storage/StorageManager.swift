@@ -84,7 +84,11 @@ enum StorageManager {
     /// Removes unreferenced orphan thumbnails and temporary cached sidecar subtitles, then compacts SQLite.
     /// Strictly preserves all active thumbnails, user-downloaded/imported subtitles (`saved_subtitles`), and watch history.
     @discardableResult
-    static func pruneOrphansAndOptimize(clearSubtitles: Bool = true, database db: DatabaseManager = .shared) -> (removedFiles: Int, freedBytes: Int64) {
+    static func pruneOrphansAndOptimize(
+        clearSubtitles: Bool = true,
+        compactIfClean: Bool = true,
+        database db: DatabaseManager = .shared
+    ) -> (removedFiles: Int, freedBytes: Int64) {
         let fm = FileManager.default
         let referencedThumbs = Set(db.allReferencedThumbnailPaths().map(canonicalPath))
         let savedSubPaths = Set(db.allSavedSubtitlePaths().map(canonicalPath))
@@ -135,7 +139,9 @@ enum StorageManager {
             }
         }
 
-        db.vacuumDatabase()
+        if removed > 0 || compactIfClean {
+            db.vacuumDatabase()
+        }
         return (removed, freed)
     }
 
