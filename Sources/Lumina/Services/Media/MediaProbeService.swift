@@ -18,23 +18,8 @@ struct MediaProbeResult {
 }
 
 enum MediaProbeService {
-    private static let ffprobePath: String = {
-        for candidate in ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"] {
-            if FileManager.default.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-        return "ffprobe"
-    }()
-
-    private static let ffmpegPath: String = {
-        for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
-            if FileManager.default.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-        return "ffmpeg"
-    }()
+    private static var ffprobePath: String { FFmpegLocator.ffprobePath }
+    private static var ffmpegPath: String { FFmpegLocator.ffmpegPath }
 
     /// Fast pre-play check for MP4/MOV/M4V items that haven't completed Stage-2 background probing yet.
     /// Returns `(false, nil)` in 0ms for non-MP4 files; checks `moov -> ctts` in ~10-40ms for MP4s.

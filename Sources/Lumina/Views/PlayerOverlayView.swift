@@ -77,7 +77,13 @@ struct PlayerOverlayView: View {
                     }
 
                     Button {
-                        copyStatsToClipboard()
+                        PlayerStatsHUD.copyDiagnostics(
+                            item: item,
+                            player: player,
+                            selectedQuality: selectedQuality,
+                            transcodeReason: transcodeReasonText
+                        )
+                        showOSD("已复制播放诊断信息")
                     } label: {
                         Label("复制播放诊断信息", systemImage: "doc.on.doc")
                     }
@@ -847,152 +853,19 @@ struct PlayerOverlayView: View {
     }
 
     private var statsPanel: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            // Header row with Copy & Close buttons (YouTube/Jellyfin style)
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(selectedQuality.isTranscoded ? Color.cyan : Color.green)
-                    .frame(width: 7, height: 7)
-                Text("播放统计信息")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
-                Spacer()
-                Button {
-                    copyStatsToClipboard()
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.75))
+        PlayerStatsHUD(
+            item: item,
+            sourceStreamDescription: library.source(for: item)?.kind.streamDescription ?? "本地直读",
+            player: player,
+            selectedQuality: selectedQuality,
+            transcodeReason: transcodeReasonText,
+            onCopyFeedback: { showOSD("已复制播放诊断信息") },
+            onClose: {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    showStats = false
                 }
-                .buttonStyle(.plain)
-                .help("复制诊断信息")
-
-                Button {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        showStats = false
-                    }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.75))
-                }
-                .buttonStyle(.plain)
-                .help("关闭 (I)")
             }
-
-            Divider().opacity(0.22)
-
-            // Playback mode & transcode status (Jellyfin Playback Info style)
-            statRow("播放模式", selectedQuality.isTranscoded ? "本地实时转码 (Transcode)" : "原画直解 (Direct Play)")
-            if selectedQuality.isTranscoded {
-                statRow("转码原因", transcodeReasonText)
-                statRow("转码管线", player.decodeMode == .software ? "libx264 (CPU) + AAC" : "VideoToolbox H.264 + AAC")
-                statRow("转码进度", "\(formatTime(max(player.transcodeUntil, player.bufferedUntil))) · \(player.transcodeSpeed.isEmpty ? "预热中" : player.transcodeSpeed)")
-                statRow("内存秒跳窗", "\(formatTime(player.bufferedFrom)) – \(formatTime(player.bufferedUntil)) (0写盘)")
-            }
-
-            Divider().opacity(0.14)
-
-            // Video & Audio technical telemetry
-            statRow("容器 / 来源", "\(player.stats.containerFormat) · \(library.source(for: item)?.kind.streamDescription ?? "本地直读")")
-            statRow("分辨率 / 帧率", "\(player.stats.resolution) @ \(player.stats.fps)")
-            statRow("视频编码", "\(player.stats.videoCodec) (\(player.stats.pixelFormat))")
-            statRow("解码引擎", "\(player.decodeMode.shortLabel) → \(player.stats.hwdecCurrent)")
-            statRow("视频码率 / 丢帧", "\(player.stats.videoBitrate) · 丢帧 \(player.stats.droppedFrames)")
-            statRow("音频流", "\(player.stats.audioCodec) · \(player.stats.audioChannels) · \(player.stats.audioSampleRate)")
-
-            Divider().opacity(0.14)
-
-            // Network & buffer + live sparkline
-            statRow("已缓冲位置", "\(formatTime(player.bufferedUntil)) (+\(String(format: "%.1f", player.stats.cacheSeconds))s)")
-            statRow("实时加载速度", formattedSpeed(player.cacheSpeedBytesPerSec) ?? "空闲")
-
-            if player.speedHistoryMBps.count >= 2 {
-                throughputSparkline(samples: player.speedHistoryMBps)
-                    .frame(height: 26)
-                    .padding(.top, 2)
-            }
-        }
-        .font(.system(size: 11, design: .monospaced))
-        .foregroundStyle(.white.opacity(0.9))
-        .padding(14)
-        .frame(width: 348, alignment: .leading)
-        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(.white.opacity(0.16), lineWidth: 0.8))
-        .shadow(color: .black.opacity(0.55), radius: 18, y: 8)
-    }
-
-    private func throughputSparkline(samples: [Double]) -> some View {
-        let peak = max(samples.max() ?? 1.0, 1.0)
-        return GeometryReader { geo in
-            let step = geo.size.width / CGFloat(max(1, samples.count - 1))
-            ZStack(alignment: .bottomLeading) {
-                Path { path in
-                    for (idx, val) in samples.enumerated() {
-                        let x = CGFloat(idx) * step
-                        let y = geo.size.height * (1.0 - CGFloat(min(val / peak, 1.0)))
-                        if idx == 0 {
-                            path.move(to: CGPoint(x: x, y: geo.size.height))
-                            path.addLine(to: CGPoint(x: x, y: y))
-                        } else {
-                            path.addLine(to: CGPoint(x: x, y: y))
-                        }
-                    }
-                    path.addLine(to: CGPoint(x: CGFloat(samples.count - 1) * step, y: geo.size.height))
-                    path.closeSubpath()
-                }
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            (selectedQuality.isTranscoded ? Color.cyan : Color.green).opacity(0.32),
-                            .clear
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-
-                Path { path in
-                    for (idx, val) in samples.enumerated() {
-                        let x = CGFloat(idx) * step
-                        let y = geo.size.height * (1.0 - CGFloat(min(val / peak, 1.0)))
-                        if idx == 0 {
-                            path.move(to: CGPoint(x: x, y: y))
-                        } else {
-                            path.addLine(to: CGPoint(x: x, y: y))
-                        }
-                    }
-                }
-                .stroke(selectedQuality.isTranscoded ? Color.cyan : Color.green, lineWidth: 1.4)
-            }
-        }
-    }
-
-    private func copyStatsToClipboard() {
-        let lines = [
-            "Lumina Playback Diagnostics",
-            "Title: \(item.title)",
-            "Mode: \(selectedQuality.isTranscoded ? "Transcode (\(selectedQuality.label))" : "Direct Play")",
-            "Reason: \(transcodeReasonText)",
-            "Container: \(player.stats.containerFormat)",
-            "Video: \(player.stats.resolution) @ \(player.stats.fps), \(player.stats.videoCodec) (\(player.stats.pixelFormat)), \(player.stats.videoBitrate)",
-            "Decoder: \(player.decodeMode.shortLabel) -> \(player.stats.hwdecCurrent), Dropped: \(player.stats.droppedFrames)",
-            "Audio: \(player.stats.audioCodec), \(player.stats.audioChannels), \(player.stats.audioSampleRate)",
-            "Buffer: +\(String(format: "%.1f", player.stats.cacheSeconds))s (until \(formatTime(player.bufferedUntil))), Speed: \(formattedSpeed(player.cacheSpeedBytesPerSec) ?? "0 KB/s")",
-            selectedQuality.isTranscoded ? "Transcode: until \(formatTime(player.transcodeUntil)) (\(player.transcodeSpeed))" : nil
-        ].compactMap { $0 }.joined(separator: "\n")
-
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(lines, forType: .string)
-        showOSD("已复制播放诊断信息")
-    }
-
-    private func statRow(_ k: String, _ v: String) -> some View {
-        HStack {
-            Text(k).foregroundStyle(.white.opacity(0.55))
-            Spacer()
-            Text(v).lineLimit(1)
-        }
+        )
     }
 
     private func hudIconPill(_ systemName: String) -> some View {
@@ -1202,41 +1075,18 @@ struct PlayerOverlayView: View {
     }
 
     private func upNextCard(nextEp: MediaItem, countdown: Int) -> some View {
-        HStack(spacing: 14) {
-            LocalThumbnailImage(path: nextEp.thumbnailPath)
-                .frame(width: 112, height: 64)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("即将播放下一集 · \(countdown)s")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.72))
-                Text(nextEp.title)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                HStack(spacing: 8) {
-                    Button("立即播放") {
-                        cancelUpNext()
-                        onPlayNext(nextEp)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-
-                    Button("取消") {
-                        upNextDismissed = true
-                        cancelUpNext()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .padding(.top, 2)
+        PlayerUpNextCard(
+            nextEpisode: nextEp,
+            countdown: countdown,
+            onPlayNow: {
+                cancelUpNext()
+                onPlayNext(nextEp)
+            },
+            onCancel: {
+                upNextDismissed = true
+                cancelUpNext()
             }
-        }
-        .padding(14)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.white.opacity(0.2), lineWidth: 1))
-        .shadow(color: .black.opacity(0.55), radius: 20, y: 8)
+        )
     }
 
     private func startUpNextCountdown() {
@@ -1442,18 +1292,10 @@ struct PlayerOverlayView: View {
     }
 
     private func formattedSpeed(_ bytesPerSec: Double) -> String? {
-        guard bytesPerSec >= 1024 else { return nil }
-        if bytesPerSec >= 1024 * 1024 {
-            return String(format: "%.1f MB/s", bytesPerSec / (1024 * 1024))
-        }
-        return String(format: "%.0f KB/s", bytesPerSec / 1024)
+        PlayerStatsHUD.formatSpeed(bytesPerSec)
     }
 
     private func formatTime(_ seconds: Double) -> String {
-        let total = Int(max(0, seconds))
-        let h = total / 3600
-        let m = (total % 3600) / 60
-        let s = total % 60
-        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+        TimeFormatHelper.format(seconds)
     }
 }

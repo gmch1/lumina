@@ -61,7 +61,7 @@ struct MediaDetailView: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "play.fill")
-                            Text(item.isInProgress ? "继续播放 (\(formatTime(item.playbackPosition)))" : "立即播放")
+                            Text(item.isInProgress ? "继续播放 (\(TimeFormatHelper.format(item.playbackPosition)))" : "立即播放")
                                 .fontWeight(.semibold)
                         }
                         .foregroundStyle(.black)
@@ -140,13 +140,5 @@ struct MediaDetailView: View {
                 .font(.callout.weight(.medium))
                 .foregroundStyle(.white.opacity(0.92))
         }
-    }
-
-    private func formatTime(_ seconds: Double) -> String {
-        let total = Int(max(0, seconds))
-        let h = total / 3600
-        let m = (total % 3600) / 60
-        let s = total % 60
-        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
 }

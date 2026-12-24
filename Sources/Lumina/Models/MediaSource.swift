@@ -124,6 +124,13 @@ struct MediaSource: Identifiable, Hashable, Codable {
     var createdAt: Date
     var lastScannedAt: Date?
 
+    // Protocol-agnostic semantic aliases (stored properties keep `smb*` names for SQLite Schema compatibility)
+    var remoteHost: String? { smbHost }
+    var remotePort: Int { smbPort }
+    var remoteShareOrExport: String? { smbShare }
+    var remoteSubpath: String { smbSubpath }
+    var remoteUsername: String? { smbUsername }
+
     init(
         id: UUID = UUID(),
         name: String,

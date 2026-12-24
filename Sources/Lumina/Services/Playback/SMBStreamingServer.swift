@@ -162,14 +162,7 @@ final class SMBStreamingServer {
     private let sessionToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     private(set) var port: UInt16 = 0
 
-    private static let ffmpegPath: String = {
-        for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
-            if FileManager.default.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-        return "ffmpeg"
-    }()
+    private static var ffmpegPath: String { FFmpegLocator.ffmpegPath }
 
     private init() {
         normalEdgeCache.totalCostLimit = 32 * 1024 * 1024   // 32 MB RAM cap (~14 files head+tail)
@@ -953,6 +946,127 @@ final class SMBStreamingServer {
         })
     }
 
+    // MARK: - Unified Chunked Range Streaming (WebDAV / NFS / Local)
+
+    private func serveChunkedRangeStream(
+        method: String,
+        fileName: String,
+        totalSize: Int64,
+        chunkSize: Int,
+        rangeHeader: String?,
+        connection: NWConnection,
+        queue: DispatchQueue,
+        readChunk: @escaping (UInt64, Int) -> Data?,
+        onClose: @escaping () -> Void
+    ) {
+        guard totalSize > 0 else {
+            onClose()
+            sendError(connection, status: "404 Not Found")
+            return
+        }
+        guard let (start, end, isPartial) = HTTPMediaHelper.parseByteRange(rangeHeader, totalSize: totalSize) else {
+            onClose()
+            let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
+            connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+
+        let contentLength = end - start + 1
+        var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+        header += "Content-Type: \(HTTPMediaHelper.videoMimeType(for: fileName))\r\n"
+        header += "Accept-Ranges: bytes\r\n"
+        header += "Content-Length: \(contentLength)\r\n"
+        if isPartial {
+            header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
+        }
+        header += "Connection: close\r\n\r\n"
+
+        if method == "HEAD" {
+            onClose()
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+
+        let cancelled = AtomicFlag()
+        let closed = AtomicFlag()
+        let closeOnce: () -> Void = {
+            if closed.claimOnce() { onClose() }
+        }
+        connection.stateUpdateHandler = { state in
+            if case .cancelled = state { cancelled.set(); closeOnce() }
+            if case .failed = state { cancelled.set(); closeOnce() }
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+            if isComplete || error != nil {
+                cancelled.set()
+                closeOnce()
+                connection.cancel()
+            }
+        }
+
+        connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
+            if error != nil || cancelled.isSet {
+                closeOnce()
+                connection.cancel()
+                return
+            }
+            self?.streamChunkedLoop(
+                connection: connection,
+                offset: UInt64(start),
+                endInclusive: UInt64(end),
+                chunkSize: UInt64(chunkSize),
+                cancelled: cancelled,
+                closeOnce: closeOnce,
+                readChunk: readChunk,
+                queue: queue
+            )
+        })
+    }
+
+    private func streamChunkedLoop(
+        connection: NWConnection,
+        offset: UInt64,
+        endInclusive: UInt64,
+        chunkSize: UInt64,
+        cancelled: AtomicFlag,
+        closeOnce: @escaping () -> Void,
+        readChunk: @escaping (UInt64, Int) -> Data?,
+        queue: DispatchQueue
+    ) {
+        if cancelled.isSet || offset > endInclusive {
+            closeOnce()
+            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+        let toRead = Int(min(chunkSize, endInclusive - offset + 1))
+        guard let chunk = readChunk(offset, toRead), !chunk.isEmpty, !cancelled.isSet else {
+            closeOnce()
+            connection.cancel()
+            return
+        }
+        recordTransferredBytes(chunk.count)
+        let nextOffset = offset + UInt64(chunk.count)
+        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            if error != nil || cancelled.isSet {
+                closeOnce()
+                connection.cancel()
+                return
+            }
+            queue.async {
+                self?.streamChunkedLoop(
+                    connection: connection,
+                    offset: nextOffset,
+                    endInclusive: endInclusive,
+                    chunkSize: chunkSize,
+                    cancelled: cancelled,
+                    closeOnce: closeOnce,
+                    readChunk: readChunk,
+                    queue: queue
+                )
+            }
+        })
+    }
+
     // MARK: - Direct WebDAV Range Streaming
 
     private func serveWebDAVDirectStream(
@@ -971,116 +1085,21 @@ final class SMBStreamingServer {
                 relativePath: relativePath,
                 knownFileSize: knownFileSize > 0 ? knownFileSize : nil
             )
-            let totalSize = handle.fileSize
-            guard totalSize > 0 else {
-                handle.close()
-                sendError(connection, status: "404 Not Found")
-                return
-            }
-            guard let (start, end, isPartial) = parseRange(rangeHeader, totalSize: totalSize) else {
-                handle.close()
-                let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
-                connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
-                return
-            }
-
-            let contentLength = end - start + 1
-            var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
-            header += "Content-Type: \(mimeType(for: fileName))\r\n"
-            header += "Accept-Ranges: bytes\r\n"
-            header += "Content-Length: \(contentLength)\r\n"
-            if isPartial {
-                header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
-            }
-            header += "Connection: close\r\n\r\n"
-
-            if method == "HEAD" {
-                handle.close()
-                connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
-                return
-            }
-
-            let cancelled = ManagedFlag()
-            connection.stateUpdateHandler = { state in
-                if case .cancelled = state { cancelled.set() }
-                if case .failed = state { cancelled.set() }
-            }
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
-                if isComplete || error != nil {
-                    cancelled.set()
-                    connection.cancel()
-                }
-            }
-
-            connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
-                if error != nil || cancelled.isSet {
-                    handle.close()
-                    connection.cancel()
-                    return
-                }
-                self?.streamWebDAVLoop(
-                    connection: connection,
-                    handle: handle,
-                    offset: UInt64(start),
-                    endInclusive: UInt64(end),
-                    cancelled: cancelled,
-                    queue: queue
-                )
-            })
+            serveChunkedRangeStream(
+                method: method,
+                fileName: fileName,
+                totalSize: handle.fileSize,
+                chunkSize: 1024 * 1024,
+                rangeHeader: rangeHeader,
+                connection: connection,
+                queue: queue,
+                readChunk: { offset, len in try? handle.pread(offset: offset, length: len) },
+                onClose: { handle.close() }
+            )
         } catch {
             print("[MediaBridge] WebDAV open failed for \(relativePath): \(error)")
             fflush(stdout)
             sendError(connection, status: "502 Bad Gateway")
-        }
-    }
-
-    private func streamWebDAVLoop(
-        connection: NWConnection,
-        handle: WebDAVReadHandle,
-        offset: UInt64,
-        endInclusive: UInt64,
-        cancelled: ManagedFlag,
-        queue: DispatchQueue
-    ) {
-        if cancelled.isSet || offset > endInclusive {
-            handle.close()
-            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
-            return
-        }
-
-        let chunkSize: UInt64 = 1024 * 1024 // 1MB chunks maximize HTTP/2 LAN throughput
-        let remaining = endInclusive - offset + 1
-        let toRead = Int(min(chunkSize, remaining))
-
-        do {
-            let chunk = try handle.pread(offset: offset, length: toRead)
-            if chunk.isEmpty || cancelled.isSet {
-                handle.close()
-                connection.cancel()
-                return
-            }
-            recordTransferredBytes(chunk.count)
-            let nextOffset = offset + UInt64(chunk.count)
-            connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
-                if error != nil || cancelled.isSet {
-                    handle.close()
-                    connection.cancel()
-                    return
-                }
-                queue.async {
-                    self?.streamWebDAVLoop(
-                        connection: connection,
-                        handle: handle,
-                        offset: nextOffset,
-                        endInclusive: endInclusive,
-                        cancelled: cancelled,
-                        queue: queue
-                    )
-                }
-            })
-        } catch {
-            handle.close()
-            connection.cancel()
         }
     }
 
@@ -1107,7 +1126,7 @@ final class SMBStreamingServer {
                 sendError(connection, status: "404 Not Found")
                 return
             }
-            guard let (start, end, isPartial) = parseRange(rangeHeader, totalSize: totalSize) else {
+            guard let (start, end, isPartial) = HTTPMediaHelper.parseByteRange(rangeHeader, totalSize: totalSize) else {
                 let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
                 connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
                 return
@@ -1115,7 +1134,7 @@ final class SMBStreamingServer {
 
             let contentLength = end - start + 1
             var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
-            header += "Content-Type: \(mimeType(for: fileName))\r\n"
+            header += "Content-Type: \(HTTPMediaHelper.videoMimeType(for: fileName))\r\n"
             header += "Accept-Ranges: bytes\r\n"
             header += "Content-Length: \(contentLength)\r\n"
             if isPartial {
@@ -1128,7 +1147,7 @@ final class SMBStreamingServer {
                 return
             }
 
-            let cancelled = ManagedFlag()
+            let cancelled = AtomicFlag()
             connection.stateUpdateHandler = { state in
                 if case .cancelled = state { cancelled.set() }
                 if case .failed = state { cancelled.set() }
@@ -1145,7 +1164,6 @@ final class SMBStreamingServer {
                     connection.cancel()
                     return
                 }
-                // Stream entire requested Range over a single continuous FTP/FTPS data socket with backpressure
                 DispatchQueue.global(qos: .userInitiated).async {
                     do {
                         try handle.streamRange(start: start, endInclusive: end) { chunk in
@@ -1196,116 +1214,21 @@ final class SMBStreamingServer {
     ) {
         do {
             let handle = try NFSReadHandle(config: config, relativePath: relativePath)
-            let totalSize = handle.fileSize
-            guard totalSize > 0 else {
-                handle.close()
-                sendError(connection, status: "404 Not Found")
-                return
-            }
-            guard let (start, end, isPartial) = parseRange(rangeHeader, totalSize: totalSize) else {
-                handle.close()
-                let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
-                connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
-                return
-            }
-
-            let contentLength = end - start + 1
-            var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
-            header += "Content-Type: \(mimeType(for: fileName))\r\n"
-            header += "Accept-Ranges: bytes\r\n"
-            header += "Content-Length: \(contentLength)\r\n"
-            if isPartial {
-                header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
-            }
-            header += "Connection: close\r\n\r\n"
-
-            if method == "HEAD" {
-                handle.close()
-                connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
-                return
-            }
-
-            let cancelled = ManagedFlag()
-            connection.stateUpdateHandler = { state in
-                if case .cancelled = state { cancelled.set() }
-                if case .failed = state { cancelled.set() }
-            }
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
-                if isComplete || error != nil {
-                    cancelled.set()
-                    connection.cancel()
-                }
-            }
-
-            connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
-                if error != nil || cancelled.isSet {
-                    handle.close()
-                    connection.cancel()
-                    return
-                }
-                self?.streamNFSLoop(
-                    connection: connection,
-                    handle: handle,
-                    offset: UInt64(start),
-                    endInclusive: UInt64(end),
-                    cancelled: cancelled,
-                    queue: queue
-                )
-            })
+            serveChunkedRangeStream(
+                method: method,
+                fileName: fileName,
+                totalSize: handle.fileSize,
+                chunkSize: 1024 * 1024,
+                rangeHeader: rangeHeader,
+                connection: connection,
+                queue: queue,
+                readChunk: { offset, len in try? handle.pread(offset: offset, length: len) },
+                onClose: { handle.close() }
+            )
         } catch {
             print("[MediaBridge] NFS open failed for \(relativePath): \(error)")
             fflush(stdout)
             sendError(connection, status: "502 Bad Gateway")
-        }
-    }
-
-    private func streamNFSLoop(
-        connection: NWConnection,
-        handle: NFSReadHandle,
-        offset: UInt64,
-        endInclusive: UInt64,
-        cancelled: ManagedFlag,
-        queue: DispatchQueue
-    ) {
-        if cancelled.isSet || offset > endInclusive {
-            handle.close()
-            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
-            return
-        }
-
-        let chunkSize: UInt64 = 512 * 1024
-        let remaining = endInclusive - offset + 1
-        let toRead = Int(min(chunkSize, remaining))
-
-        do {
-            let chunk = try handle.pread(offset: offset, length: toRead)
-            if chunk.isEmpty || cancelled.isSet {
-                handle.close()
-                connection.cancel()
-                return
-            }
-            recordTransferredBytes(chunk.count)
-            let nextOffset = offset + UInt64(chunk.count)
-            connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
-                if error != nil || cancelled.isSet {
-                    handle.close()
-                    connection.cancel()
-                    return
-                }
-                queue.async {
-                    self?.streamNFSLoop(
-                        connection: connection,
-                        handle: handle,
-                        offset: nextOffset,
-                        endInclusive: endInclusive,
-                        cancelled: cancelled,
-                        queue: queue
-                    )
-                }
-            })
-        } catch {
-            handle.close()
-            connection.cancel()
         }
     }
 
@@ -1326,77 +1249,20 @@ final class SMBStreamingServer {
             sendError(connection, status: "404 Not Found")
             return
         }
-
-        guard let (start, end, isPartial) = parseRange(rangeHeader, totalSize: totalSize) else {
-            try? fh.close()
-            let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
-            connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
-            return
-        }
-
-        let contentLength = end - start + 1
-        var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
-        header += "Content-Type: \(mimeType(for: fileName))\r\n"
-        header += "Accept-Ranges: bytes\r\n"
-        header += "Content-Length: \(contentLength)\r\n"
-        if isPartial {
-            header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
-        }
-        header += "Connection: close\r\n\r\n"
-
-        if method == "HEAD" {
-            try? fh.close()
-            connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
-            return
-        }
-
-        let cancelled = ManagedFlag()
-        connection.stateUpdateHandler = { state in
-            if case .cancelled = state { cancelled.set() }
-            if case .failed = state { cancelled.set() }
-        }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
-            if isComplete || error != nil {
-                cancelled.set()
-                connection.cancel()
-            }
-        }
-
-        try? fh.seek(toOffset: UInt64(start))
-        connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
-            if error != nil || cancelled.isSet {
-                try? fh.close()
-                connection.cancel()
-                return
-            }
-            self?.streamLocalLoop(connection: connection, fh: fh, remaining: contentLength, cancelled: cancelled, queue: queue)
-        })
-    }
-
-    private func streamLocalLoop(connection: NWConnection, fh: FileHandle, remaining: Int64, cancelled: ManagedFlag, queue: DispatchQueue) {
-        if cancelled.isSet || remaining <= 0 {
-            try? fh.close()
-            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
-            return
-        }
-        let toRead = Int(min(512 * 1024, remaining))
-        let chunk = (try? fh.read(upToCount: toRead)) ?? Data()
-        if chunk.isEmpty || cancelled.isSet {
-            try? fh.close()
-            connection.cancel()
-            return
-        }
-        let nextRem = remaining - Int64(chunk.count)
-        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
-            if error != nil || cancelled.isSet {
-                try? fh.close()
-                connection.cancel()
-                return
-            }
-            queue.async {
-                self?.streamLocalLoop(connection: connection, fh: fh, remaining: nextRem, cancelled: cancelled, queue: queue)
-            }
-        })
+        serveChunkedRangeStream(
+            method: method,
+            fileName: fileName,
+            totalSize: totalSize,
+            chunkSize: 1024 * 1024,
+            rangeHeader: rangeHeader,
+            connection: connection,
+            queue: queue,
+            readChunk: { offset, len in
+                try? fh.seek(toOffset: offset)
+                return try? fh.read(upToCount: len)
+            },
+            onClose: { try? fh.close() }
+        )
     }
 
     // MARK: - On-the-fly Bitrate / Compatibility Transcoding (MPEG-TS live stream)
@@ -1647,27 +1513,7 @@ final class SMBStreamingServer {
     // MARK: - Helpers
 
     private func parseRange(_ header: String?, totalSize: Int64) -> (Int64, Int64, Bool)? {
-        guard let header, header.lowercased().hasPrefix("bytes=") else {
-            return (0, totalSize - 1, false)
-        }
-        let spec = header.dropFirst(6).components(separatedBy: ",").first?.trimmingCharacters(in: .whitespaces) ?? ""
-        let parts = spec.components(separatedBy: "-")
-        guard parts.count == 2 else { return nil }
-
-        if parts[0].isEmpty, let suffix = Int64(parts[1]), suffix > 0 {
-            let start = max(0, totalSize - suffix)
-            return (start, totalSize - 1, true)
-        }
-        guard let start = Int64(parts[0]), start >= 0, start < totalSize else {
-            return nil
-        }
-        if parts[1].isEmpty {
-            return (start, totalSize - 1, true)
-        }
-        guard let end = Int64(parts[1]), end >= start else {
-            return nil
-        }
-        return (start, min(end, totalSize - 1), true)
+        HTTPMediaHelper.parseByteRange(header, totalSize: totalSize)
     }
 
     private func sendError(_ connection: NWConnection, status: String) {
@@ -1678,39 +1524,8 @@ final class SMBStreamingServer {
     }
 
     private func mimeType(for fileName: String) -> String {
-        switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {
-        case "mp4", "m4v": return "video/mp4"
-        case "mkv": return "video/x-matroska"
-        case "mov": return "video/quicktime"
-        case "webm": return "video/webm"
-        case "ts", "m2ts": return "video/mp2t"
-        case "avi": return "video/x-msvideo"
-        default: return "application/octet-stream"
-        }
+        HTTPMediaHelper.videoMimeType(for: fileName)
     }
 }
 
-private final class ManagedFlag {
-    private let lock = NSLock()
-    private var flag = false
-
-    var isSet: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return flag
-    }
-
-    func set() {
-        lock.lock()
-        flag = true
-        lock.unlock()
-    }
-
-    func claimOnce() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if flag { return false }
-        flag = true
-        return true
-    }
-}
+private typealias ManagedFlag = AtomicFlag

@@ -11,7 +11,9 @@ import IOKit
 /// - Copying files from ~/Library/Application Support/Lumina to another machine or static disk scanning
 ///   cannot decrypt stored credentials or encrypted playback metadata.
 /// - Zero macOS Login Keychain popups across local rebuilds.
-enum KeychainService {
+typealias KeychainService = CredentialVault
+
+enum CredentialVault {
     private struct VaultEnvelope: Codable {
         let version: Int
         let kdf: String

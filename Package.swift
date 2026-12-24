@@ -35,6 +35,9 @@ let package = Package(
             name: "Lumina",
             dependencies: ["CLibSMB2", "CLibMPV", "CLibNFS", "CLibCURL"],
             path: "Sources/Lumina",
+            resources: [
+                .copy("Resources/Web")
+            ],
             cSettings: [
                 .unsafeFlags(["-I\(smb2Include)", "-I/opt/homebrew/include"])
             ],

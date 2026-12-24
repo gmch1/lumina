@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lumina · 局域网影音中心</title>
+<link rel="stylesheet" href="/assets/app.css" />
+</head>
+<body>
+<div class="app" id="appRoot">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+      </div>
+      <div>
+        <div class="brand-title">Lumina</div>
+        <div class="brand-sub" id="serverHostSub"></div>
+      </div>
+    </div>
+
+    <div class="nav-section">浏览</div>
+    <div class="nav-item active" data-nav="home">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>
+      <span>首页</span>
+    </div>
+    <div class="nav-item" data-nav="movies">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V4h-4z"/></svg>
+      <span>电影</span>
+      <span class="nav-meta" id="countMovies">0</span>
+    </div>
+    <div class="nav-item" data-nav="shows">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M21 3H3a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5v2h8v-2h5a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm0 14H3V5h18v12z"/></svg>
+      <span>剧集</span>
+      <span class="nav-meta" id="countShows">0</span>
+    </div>
+    <div class="nav-item" data-nav="homeMedia">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M21 19V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2zM8.5 13.5l2.5 3 3.5-4.5 4.5 6H5l3.5-4.5z"/></svg>
+      <span>家庭视频与照片</span>
+      <span class="nav-meta" id="countHomeMedia">0</span>
+    </div>
+
+    <div class="nav-section">媒体库</div>
+    <div id="sourceNavList"></div>
+
+    <div class="sidebar-footer">
+      <button class="clear-priv-btn" id="clearPrivProgressBtn">清理观看进度</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="page-title" id="pageTitle">首页</div>
+      <div class="search-box">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.55)" stroke-width="2.2">
+          <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+        </svg>
+        <input id="searchInput" type="search" placeholder="搜索影片、剧集、文件名..." />
+      </div>
+      <button class="icon-btn" id="privateKeyBtn" title="隐私空间" style="display:none;">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>
+        </svg>
+      </button>
+      <button class="lock-pill" id="privateLockBtn" style="display:none;" title="立即锁定并退出隐私空间 (Ctrl/⌘+Shift+L)">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>
+        </svg>
+        <span>锁定退出</span>
+      </button>
+      <button class="icon-btn" id="refreshBtn" title="刷新媒体库">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>
+        </svg>
+      </button>
+    </header>
+    <div class="content" id="content"></div>
+  </main>
+</div>
+
+<!-- Full-bleed Web Player Overlay -->
+<div class="player-overlay" id="playerOverlay">
+  <div class="player-stage" id="playerStage">
+    <video id="videoEl" playsinline crossorigin="anonymous"></video>
+    <img class="seek-blur-backdrop" id="seekBlurBackdrop" alt="" />
+    <div class="web-osd" id="webOsd"></div>
+
+    <div class="player-loading" id="playerLoading">
+      <div class="spinner"></div>
+      <span id="playerLoadingText">正在加载...</span>
+    </div>
+
+    <div class="autoplay-gate" id="autoplayGate">
+      <button class="autoplay-play-btn" id="autoplayPlayBtn" type="button">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8A1 1 0 0 0 7 5.2z"/></svg>
+        <span>点击开始播放</span>
+      </button>
+    </div>
+
+    <div class="player-error-gate" id="playerErrorGate">
+      <div class="player-error-card">
+        <div class="player-error-msg" id="playerErrorMsg">播放中断，请检查 Mac 或网络连接</div>
+        <div class="btn-row">
+          <button class="btn-primary" id="playerRetryBtn" type="button">重试</button>
+          <button class="btn-secondary" id="playerErrBackBtn" type="button">返回</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="player-hud-top">
+      <button class="back-btn" id="closePlayerBtn">← 返回</button>
+      <div class="player-title-wrap">
+        <div class="player-title" id="playerTitle"></div>
+        <div class="player-subtitle" id="playerMeta"></div>
+      </div>
+      <select class="hud-select" id="qualitySelect" title="画质与码率">
+        <option value="original" selected>原画</option>
+        <option value="1080p_12m">1080p · 12 Mbps</option>
+        <option value="1080p_6m">1080p · 6 Mbps</option>
+        <option value="720p_3m">720p · 3 Mbps</option>
+        <option value="480p_1.5m">480p · 1.5 Mbps</option>
+      </select>
+      <select class="hud-select" id="subtitleSelect" title="字幕">
+        <option value="-1">字幕：关闭</option>
+      </select>
+      <select class="hud-select" id="speedSelect" title="倍速">
+        <option value="0.75">0.75x</option>
+        <option value="1" selected>1.0x</option>
+        <option value="1.25">1.25x</option>
+        <option value="1.5">1.5x</option>
+        <option value="2">2.0x</option>
+      </select>
+    </div>
+
+    <div class="player-hud-bottom">
+      <div class="seekbar-wrap" id="seekbarWrap">
+        <div class="seekbar-bg">
+          <div class="seekbar-buf" id="seekbarBuf" style="width:0%"></div>
+          <div class="seekbar-played" id="seekbarPlayed" style="width:0%"></div>
+          <div class="seekbar-thumb" id="seekbarThumb" style="left:0%"></div>
+        </div>
+        <div class="seekbar-preview" id="seekbarPreview" style="left:88px">
+          <img id="seekbarPreviewImg" alt="" />
+          <div class="seekbar-preview-time" id="seekbarPreviewTime">
+            <span class="preview-spin"></span>
+            <span id="seekbarPreviewTimeText">0:00</span>
+          </div>
+        </div>
+      </div>
+      <div class="controls-row">
+        <div class="ctrl-group">
+          <button class="ctrl-icon-btn play-main" id="playPauseBtn" title="播放 / 暂停 (Space)">
+            <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>
+          </button>
+          <button class="ctrl-icon-btn" id="back10Btn" title="快退 10 秒 (←)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><text x="12" y="15.5" text-anchor="middle" fill="currentColor" stroke="none" font-size="7.5" font-weight="700">10</text></svg>
+          </button>
+          <button class="ctrl-icon-btn" id="fwd10Btn" title="快进 10 秒 (→)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/><text x="12" y="15.5" text-anchor="middle" fill="currentColor" stroke="none" font-size="7.5" font-weight="700">10</text></svg>
+          </button>
+          <div class="vol-wrap">
+            <button class="ctrl-icon-btn" id="muteBtn" title="静音 (M)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" stroke="none"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.8 5.8a9 9 0 0 1 0 12.4"/></svg>
+            </button>
+            <input class="vol-slider" id="volSlider" type="range" min="0" max="1" step="0.05" value="1" />
+          </div>
+          <span class="time-label" id="timeElapsed">0:00 <span class="time-muted">/ 0:00</span></span>
+        </div>
+
+        <div class="ctrl-group">
+          <button class="ctrl-icon-btn" id="nextEpBtn" style="display:none;" title="下一集">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zm10-12v12h2V6h-2z"/></svg>
+          </button>
+          <button class="ctrl-icon-btn" id="fsBtn" title="全屏 (F)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Photo Lightbox -->
+<div class="lightbox" id="lightbox">
+  <div class="lightbox-bar">
+    <button class="back-btn" id="closeLightboxBtn">← 返回</button>
+    <div id="lightboxTitle" style="font-weight:600;"></div>
+    <div style="width:68px;"></div>
+  </div>
+  <img id="lightboxImg" alt="" />
+</div>
+
+<!-- 4-Digit Private Space PIN Modal -->
+<div class="pin-modal" id="pinModal">
+  <div class="pin-card" id="pinCard">
+    <button class="pin-close" id="pinCloseBtn">✕</button>
+    <div class="pin-icon">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>
+      </svg>
+    </div>
+    <div class="pin-title" id="pinTitle">解锁隐私空间</div>
+    <div class="pin-sub" id="pinSub">输入 4 位密码</div>
+    <div class="pin-dots" id="pinDots">
+      <div class="pin-box"></div>
+      <div class="pin-box"></div>
+      <div class="pin-box"></div>
+      <div class="pin-box"></div>
+    </div>
+    <div class="pin-msg muted" id="pinMsg"></div>
+    <div class="pin-pad" id="pinPad">
+      <button class="pin-key" data-digit="1">1</button>
+      <button class="pin-key" data-digit="2">2</button>
+      <button class="pin-key" data-digit="3">3</button>
+      <button class="pin-key" data-digit="4">4</button>
+      <button class="pin-key" data-digit="5">5</button>
+      <button class="pin-key" data-digit="6">6</button>
+      <button class="pin-key" data-digit="7">7</button>
+      <button class="pin-key" data-digit="8">8</button>
+      <button class="pin-key" data-digit="9">9</button>
+      <div></div>
+      <button class="pin-key" data-digit="0">0</button>
+      <button class="pin-key" id="pinBackspaceBtn">⌫</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast-bar" id="toastBar"></div>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>

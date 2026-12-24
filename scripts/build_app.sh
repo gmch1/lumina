@@ -19,7 +19,8 @@ if [ ! -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
     iconutil -c icns "$ROOT_DIR/Resources/AppIcon.iconset" -o "$ROOT_DIR/Resources/AppIcon.icns"
 fi
 
-BIN_PATH="$(swift build -c "$CONFIG" --arch arm64 --show-bin-path)/Lumina"
+BIN_DIR="$(swift build -c "$CONFIG" --arch arm64 --show-bin-path)"
+BIN_PATH="$BIN_DIR/Lumina"
 APP_DIR="$ROOT_DIR/build/Lumina.app"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
@@ -31,6 +32,10 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/Lumina"
 chmod +x "$MACOS_DIR/Lumina"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+cp -R "$ROOT_DIR/Sources/Lumina/Resources/Web" "$RESOURCES_DIR/Web"
+if [ -d "$BIN_DIR/Lumina_Lumina.bundle" ]; then
+    cp -R "$BIN_DIR/Lumina_Lumina.bundle" "$RESOURCES_DIR/"
+fi
 
 cat > "$CONTENTS/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -54,9 +59,9 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.5.0</string>
+    <string>0.6.0</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>6</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>

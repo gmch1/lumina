@@ -114,12 +114,20 @@ final class RemoteWebServerTests: XCTestCase {
         let session = URLSession(configuration: cfg)
         defer { session.invalidateAndCancel() }
 
-        // 1. HTML SPA page
+        // 1. HTML SPA page & static Web assets (/assets/app.css, /assets/app.js)
         let (htmlData, htmlResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(testPort)/")!)
         XCTAssertEqual((htmlResp as? HTTPURLResponse)?.statusCode, 200)
         let html = String(data: htmlData, encoding: .utf8) ?? ""
         XCTAssertTrue(html.contains("Lumina"))
-        XCTAssertTrue(html.contains("/api/library"))
+        XCTAssertTrue(html.contains("/assets/app.js"))
+
+        let (cssData, cssResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(testPort)/assets/app.css")!)
+        XCTAssertEqual((cssResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertTrue((String(data: cssData, encoding: .utf8) ?? "").contains("--fs-hero"))
+
+        let (jsData, jsResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(testPort)/assets/app.js")!)
+        XCTAssertEqual((jsResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertTrue((String(data: jsData, encoding: .utf8) ?? "").contains("/api/library"))
 
         // 2. /api/info
         let (infoData, infoResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(testPort)/api/info")!)

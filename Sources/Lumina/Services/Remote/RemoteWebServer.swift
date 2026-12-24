@@ -134,14 +134,7 @@ final class RemoteWebServer: ObservableObject {
     private var privateSessionTokens: Set<String> = []
     private var webPrivateDatabase: DatabaseManager?
 
-    nonisolated private static let ffmpegPath: String = {
-        for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
-            if FileManager.default.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-        return "ffmpeg"
-    }()
+    nonisolated private static var ffmpegPath: String { FFmpegLocator.ffmpegPath }
 
     private init() {
         let savedPort = UserDefaults.standard.integer(forKey: Self.portKey)
@@ -487,19 +480,25 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        // Static SPA Home Page
+        // Static Web UI Assets (/assets/app.css, /assets/app.js) & SPA Home Page
+        if method == "GET" && path == "/assets/app.css" {
+            sendData(connection, status: "200 OK", contentType: "text/css; charset=utf-8", data: RemoteWebUI.appCSSData, extraHeaders: "Cache-Control: no-cache\r\n")
+            return
+        }
+        if method == "GET" && path == "/assets/app.js" {
+            sendData(connection, status: "200 OK", contentType: "application/javascript; charset=utf-8", data: RemoteWebUI.appJSData, extraHeaders: "Cache-Control: no-cache\r\n")
+            return
+        }
         if method == "GET" && (path == "/" || path == "/index.html") {
-            let html = RemoteWebUI.indexHTML
-            sendData(connection, status: "200 OK", contentType: "text/html; charset=utf-8", data: Data(html.utf8))
+            sendData(connection, status: "200 OK", contentType: "text/html; charset=utf-8", data: RemoteWebUI.indexHTMLData, extraHeaders: "Cache-Control: no-cache\r\n")
             return
         }
 
         let segments = path.split(separator: "/").map(String.init)
         guard segments.first == "api" else {
-            // Fallback SPA routing
+            // Fallback SPA routing (/watch/:id, /series/:id, /private/..., etc.)
             if method == "GET" {
-                let html = RemoteWebUI.indexHTML
-                sendData(connection, status: "200 OK", contentType: "text/html; charset=utf-8", data: Data(html.utf8))
+                sendData(connection, status: "200 OK", contentType: "text/html; charset=utf-8", data: RemoteWebUI.indexHTMLData, extraHeaders: "Cache-Control: no-cache\r\n")
             } else {
                 sendPlain(connection, status: "404 Not Found", body: "Not Found")
             }
@@ -683,6 +682,18 @@ final class RemoteWebServer: ObservableObject {
         return privateSessionTokens.contains(token)
     }
 
+    private struct SpaceAPIContext {
+        let snapshot: NormalLibrarySnapshot
+        let database: DatabaseManager
+        let isPrivate: Bool
+        let privateToken: String?
+
+        var apiPrefix: String { isPrivate ? "/api/private" : "/api" }
+        var mediaCacheHeader: String { isPrivate ? "Cache-Control: no-store, private\r\n" : "Cache-Control: public, max-age=86400\r\n" }
+        var previewCacheHeader: String { isPrivate ? "Cache-Control: no-store, private\r\n" : "Cache-Control: public, max-age=3600\r\n" }
+        var subtitleCacheHeader: String { isPrivate ? "Cache-Control: no-store, private\r\n" : "" }
+    }
+
     private func handleAPI(
         method: String,
         segments: [String],
@@ -734,13 +745,6 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        // GET /api/library
-        if method == "GET" && segments == ["library"] {
-            let payload = buildLibraryPayload(snap: snap)
-            sendJSON(connection, status: "200 OK", payload: payload)
-            return
-        }
-
         // POST /api/scan
         if method == "POST" && segments == ["scan"] {
             if let library, !library.isPrivateMode {
@@ -750,27 +754,60 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        // POST /api/clear-progress — 1-click clear normal watch history from browser
+        let ctx = SpaceAPIContext(snapshot: snap, database: .shared, isPrivate: false, privateToken: nil)
+        await handleSpaceMediaAPI(
+            context: ctx,
+            method: method,
+            segments: segments,
+            queryItems: queryItems,
+            rangeHeader: rangeHeader,
+            body: body,
+            connection: connection,
+            queue: queue
+        )
+    }
+
+    /// Unified media endpoint handler shared by Normal Space (`/api/...`) and Private Space (`/api/private/...`).
+    private func handleSpaceMediaAPI(
+        context: SpaceAPIContext,
+        method: String,
+        segments: [String],
+        queryItems: [URLQueryItem],
+        rangeHeader: String?,
+        body: Data,
+        connection: NWConnection,
+        queue: DispatchQueue
+    ) async {
+        let snap = context.snapshot
+        let db = context.database
+        let isPriv = context.isPrivate
+
+        if method == "GET" && segments == ["library"] {
+            let payload = buildLibraryPayload(snap: snap, privateToken: context.privateToken)
+            sendJSON(connection, status: "200 OK", payload: payload)
+            return
+        }
+
         if method == "POST" && segments == ["clear-progress"] {
-            StorageManager.clearPlaybackHistory(database: .shared)
-            if let library, !library.isPrivateMode {
+            StorageManager.clearPlaybackHistory(database: db)
+            if let library, library.isPrivateMode == isPriv {
                 library.reloadFromDatabase()
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
         }
 
-        // GET /api/preview/<itemId>?t=<seconds> — fast RAM-cached hover seek preview thumbnail (240px JPEG)
         if method == "GET" && segments.count == 2 && segments[0] == "preview" {
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.items.first(where: { $0.id == itemId }),
                   let src = snap.source(for: item),
-                  let inputSource = bridgeInputString(for: item, source: src, isPrivate: false) else {
+                  let inputSource = bridgeInputString(for: item, source: src, isPrivate: isPriv) else {
                 sendPlain(connection, status: "404 Not Found", body: "Not found")
                 return
             }
             let t = max(0, Double(queryItems.first(where: { $0.name == "t" })?.value ?? "0") ?? 0)
             let dur = item.duration
+            let cacheHdr = context.previewCacheHeader
             Task { [weak self] in
                 guard let self else { return }
                 if let jpeg = await SeekThumbnailService.shared.fetchPreviewJPEG(
@@ -778,16 +815,10 @@ final class RemoteWebServer: ObservableObject {
                     input: inputSource,
                     seconds: t,
                     duration: dur,
-                    isPrivate: false,
+                    isPrivate: isPriv,
                     cancelPrevious: true
                 ) {
-                    self.sendData(
-                        connection,
-                        status: "200 OK",
-                        contentType: "image/jpeg",
-                        data: jpeg,
-                        extraHeaders: "Cache-Control: public, max-age=3600\r\n"
-                    )
+                    self.sendData(connection, status: "200 OK", contentType: "image/jpeg", data: jpeg, extraHeaders: cacheHdr)
                 } else {
                     self.sendPlain(connection, status: "404 Not Found", body: "Preview unavailable")
                 }
@@ -795,45 +826,39 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        // GET /api/thumb/<itemId>
         if method == "GET" && segments.count == 2 && segments[0] == "thumb" {
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.items.first(where: { $0.id == itemId }),
                   let thumbPath = item.thumbnailPath,
-                  let data = try? Data(contentsOf: URL(fileURLWithPath: thumbPath)) else {
-                sendPlain(connection, status: "404 Not Found", body: "No thumbnail")
+                  let raw = try? Data(contentsOf: URL(fileURLWithPath: thumbPath)) else {
+                sendPlain(connection, status: "404 Not Found", body: "Not found")
                 return
             }
-            sendData(
-                connection,
-                status: "200 OK",
-                contentType: "image/jpeg",
-                data: data,
-                extraHeaders: "Cache-Control: public, max-age=86400\r\n"
-            )
+            let jpegData: Data? = (isPriv && thumbPath.hasSuffix(".enc"))
+                ? PrivateSpaceManager.shared.decryptData(raw)
+                : raw
+            guard let jpegData else {
+                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                return
+            }
+            sendData(connection, status: "200 OK", contentType: "image/jpeg", data: jpegData, extraHeaders: context.mediaCacheHeader)
             return
         }
 
-        // GET /api/photo/<itemId>
         if method == "GET" && segments.count == 2 && segments[0] == "photo" {
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.items.first(where: { $0.id == itemId }),
                   let src = snap.source(for: item) else {
-                sendPlain(connection, status: "404 Not Found", body: "Photo not found")
+                sendPlain(connection, status: "404 Not Found", body: "Not found")
                 return
             }
-            let access = buildRemoteAccess(for: src, isPrivate: false)
-            let mime = Self.photoMimeType(for: item.fileName)
+            let access = buildRemoteAccess(for: src, isPrivate: isPriv)
+            let mime = HTTPMediaHelper.photoMimeType(for: item.fileName)
+            let cacheHdr = context.mediaCacheHeader
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self else { return }
                 if let data = PhotoProbeService.loadFullPhotoData(item: item, access: access) {
-                    self.sendData(
-                        connection,
-                        status: "200 OK",
-                        contentType: mime,
-                        data: data,
-                        extraHeaders: "Cache-Control: public, max-age=86400\r\n"
-                    )
+                    self.sendData(connection, status: "200 OK", contentType: mime, data: data, extraHeaders: cacheHdr)
                 } else {
                     self.sendPlain(connection, status: "404 Not Found", body: "Failed to read photo")
                 }
@@ -841,7 +866,6 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        // GET /api/subtitles/<itemId>
         if method == "GET" && segments.count == 2 && segments[0] == "subtitles" {
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.items.first(where: { $0.id == itemId }),
@@ -849,50 +873,49 @@ final class RemoteWebServer: ObservableObject {
                 sendJSON(connection, status: "404 Not Found", payload: ["subtitles": []])
                 return
             }
-            let access = buildRemoteAccess(for: src, isPrivate: false)
+            let access = buildRemoteAccess(for: src, isPrivate: isPriv)
             let prefix = src.kind.rawValue
             let subs = await Task.detached(priority: .utility) {
-                SubtitleService.discoverSidecarSubtitles(item: item, access: access, prefix: prefix, database: .shared, isPrivate: false)
+                SubtitleService.discoverSidecarSubtitles(item: item, access: access, prefix: prefix, database: db, isPrivate: isPriv)
             }.value
+            let ptSuffix = context.privateToken.map { "?pt=\($0)" } ?? ""
             let list: [[String: Any]] = subs.enumerated().map { idx, url in
                 [
                     "index": idx,
                     "label": cleanSubtitleLabel(url.lastPathComponent),
-                    "url": "/api/subtitles/\(itemId.uuidString)/\(idx).vtt"
+                    "url": "\(context.apiPrefix)/subtitles/\(itemId.uuidString)/\(idx).vtt\(ptSuffix)"
                 ]
             }
             sendJSON(connection, status: "200 OK", payload: ["subtitles": list])
             return
         }
 
-        // GET /api/subtitles/<itemId>/<idx>.vtt
         if method == "GET" && segments.count == 3 && segments[0] == "subtitles" {
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.items.first(where: { $0.id == itemId }),
                   let src = snap.source(for: item),
                   let idx = Int(segments[2].replacingOccurrences(of: ".vtt", with: "")) else {
-                sendPlain(connection, status: "404 Not Found", body: "Subtitle not found")
+                sendPlain(connection, status: "404 Not Found", body: "Not found")
                 return
             }
-            let access = buildRemoteAccess(for: src, isPrivate: false)
+            let access = buildRemoteAccess(for: src, isPrivate: isPriv)
             let prefix = src.kind.rawValue
             let subs = await Task.detached(priority: .utility) {
-                SubtitleService.discoverSidecarSubtitles(item: item, access: access, prefix: prefix, database: .shared, isPrivate: false)
+                SubtitleService.discoverSidecarSubtitles(item: item, access: access, prefix: prefix, database: db, isPrivate: isPriv)
             }.value
             guard subs.indices.contains(idx),
                   let rawData = try? Data(contentsOf: subs[idx]) else {
-                sendPlain(connection, status: "404 Not Found", body: "Subtitle file missing")
+                sendPlain(connection, status: "404 Not Found", body: "Not found")
                 return
             }
             let utf8 = SubtitleService.normalizeToUTF8(rawData)
             let text = String(data: utf8, encoding: .utf8) ?? ""
             let ext = subs[idx].pathExtension.lowercased()
             let vtt = Self.convertToWebVTT(text, ext: ext)
-            sendData(connection, status: "200 OK", contentType: "text/vtt; charset=utf-8", data: Data(vtt.utf8))
+            sendData(connection, status: "200 OK", contentType: "text/vtt; charset=utf-8", data: Data(vtt.utf8), extraHeaders: context.subtitleCacheHeader)
             return
         }
 
-        // POST /api/items/<itemId>/progress
         if method == "POST" && segments.count == 3 && segments[0] == "items" && segments[2] == "progress" {
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.items.first(where: { $0.id == itemId }),
@@ -903,21 +926,20 @@ final class RemoteWebServer: ObservableObject {
             }
             let dur = (json["duration"] as? Double) ?? item.duration
             let watched = dur > 10 && (pos / dur) >= 0.94
-            DatabaseManager.shared.updatePlaybackProgress(
+            db.updatePlaybackProgress(
                 itemId: itemId,
                 position: watched ? 0 : pos,
                 duration: dur > 1 ? dur : nil,
                 isWatched: watched,
                 playedAt: Date()
             )
-            if let library, !library.isPrivateMode {
+            if let library, library.isPrivateMode == isPriv {
                 library.reloadFromDatabase()
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
         }
 
-        // POST /api/items/<itemId>/watched
         if method == "POST" && segments.count == 3 && segments[0] == "items" && segments[2] == "watched" {
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.items.first(where: { $0.id == itemId }) else {
@@ -925,35 +947,34 @@ final class RemoteWebServer: ObservableObject {
                 return
             }
             let newWatched = !item.isWatched
-            DatabaseManager.shared.updatePlaybackProgress(
+            db.updatePlaybackProgress(
                 itemId: itemId,
                 position: newWatched ? 0 : item.playbackPosition,
                 duration: nil,
                 isWatched: newWatched,
                 playedAt: Date()
             )
-            if let library, !library.isPrivateMode {
+            if let library, library.isPrivateMode == isPriv {
                 library.reloadFromDatabase()
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true, "isWatched": newWatched])
             return
         }
 
-        // GET/HEAD /api/direct/<itemId>[.ext] — direct Range stream for browser-compatible MP4
         if (method == "GET" || method == "HEAD") && segments.count == 2 && segments[0] == "direct" {
             let idPart = segments[1].components(separatedBy: ".").first ?? segments[1]
             guard let itemId = UUID(uuidString: idPart),
                   let item = snap.items.first(where: { $0.id == itemId }),
                   let src = snap.source(for: item),
-                  let access = buildRemoteAccess(for: src, isPrivate: false) else {
-                sendPlain(connection, status: "404 Not Found", body: "Media not found")
+                  let access = buildRemoteAccess(for: src, isPrivate: isPriv) else {
+                sendPlain(connection, status: "404 Not Found", body: "Not found")
                 return
             }
             let knownSize = item.fileSize
             let relPath = item.relativePath
             let fileName = item.fileName
-            if method == "GET", let previewInput = bridgeInputString(for: item, source: src, isPrivate: false) {
-                SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: previewInput, duration: item.duration, isPrivate: false)
+            if method == "GET", let previewInput = bridgeInputString(for: item, source: src, isPrivate: isPriv) {
+                SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: previewInput, duration: item.duration, isPrivate: isPriv)
             }
             queue.async { [weak self] in
                 self?.serveDirectRange(
@@ -970,23 +991,18 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        // GET/HEAD /api/transcode/<itemId>.mp4?ss=<sec>&q=<quality>
-        // Supports:
-        //  - q=original: zero-loss video Remux (-c:v copy + AAC) for H.264 MKV, or full original-res (up to 4K 25M) VideoToolbox HW transcode!
-        //  - q=1080p_12m / 1080p_6m / 720p_3m / 480p_1.5m: VideoToolbox HW bitrate transcode.
         if (method == "GET" || method == "HEAD") && segments.count == 2 && segments[0] == "transcode" {
             let idPart = segments[1].components(separatedBy: ".").first ?? segments[1]
             guard let itemId = UUID(uuidString: idPart),
                   let item = snap.items.first(where: { $0.id == itemId }),
                   let src = snap.source(for: item),
-                  let inputSource = bridgeInputString(for: item, source: src, isPrivate: false) else {
-                sendPlain(connection, status: "404 Not Found", body: "Media not found")
+                  let inputSource = bridgeInputString(for: item, source: src, isPrivate: isPriv) else {
+                sendPlain(connection, status: "404 Not Found", body: "Not found")
                 return
             }
             let startSec = max(0, Double(queryItems.first(where: { $0.name == "ss" })?.value ?? "0") ?? 0)
             let qualityParam = queryItems.first(where: { $0.name == "q" })?.value ?? "original"
             let canRemuxVideo = (qualityParam == "original") && Self.isBrowserVideoRemuxable(item: item)
-
             let (maxH, bitrateKbps): (Int, Int) = {
                 switch qualityParam {
                 case "original", "auto":
@@ -1003,7 +1019,7 @@ final class RemoteWebServer: ObservableObject {
             let srcHeight = item.height
             let srcFPS = item.frameRate ?? 30
             if method == "GET" {
-                SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: inputSource, duration: item.duration, isPrivate: false)
+                SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: inputSource, duration: item.duration, isPrivate: isPriv)
             }
             queue.async { [weak self] in
                 self?.serveBrowserTranscodeFMP4(
@@ -1016,6 +1032,7 @@ final class RemoteWebServer: ObservableObject {
                     maxHeight: maxH,
                     bitrateKbps: bitrateKbps,
                     startSeconds: startSec,
+                    isPrivate: isPriv,
                     connection: connection,
                     queue: queue
                 )
@@ -1132,267 +1149,17 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        // GET /api/private/library
-        if method == "GET" && subSegments == ["library"] {
-            let payload = buildLibraryPayload(snap: snap, privateToken: validToken)
-            sendJSON(connection, status: "200 OK", payload: payload)
-            return
-        }
-
-        // POST /api/private/clear-progress — 1-click clear private playback progress from browser!
-        if method == "POST" && subSegments == ["clear-progress"] {
-            StorageManager.clearPlaybackHistory(database: privDB)
-            if let library, library.isPrivateMode {
-                library.reloadFromDatabase()
-            }
-            sendJSON(connection, status: "200 OK", payload: ["ok": true])
-            return
-        }
-
-        // GET /api/private/preview/<itemId>?t=<seconds>&pt=<token> — RAM-only private hover preview (no browser cache)
-        if method == "GET" && subSegments.count == 2 && subSegments[0] == "preview" {
-            guard let itemId = UUID(uuidString: subSegments[1]),
-                  let item = snap.items.first(where: { $0.id == itemId }),
-                  let src = snap.source(for: item),
-                  let inputSource = bridgeInputString(for: item, source: src, isPrivate: true) else {
-                sendPlain(connection, status: "404 Not Found", body: "Not found")
-                return
-            }
-            let t = max(0, Double(queryItems.first(where: { $0.name == "t" })?.value ?? "0") ?? 0)
-            let dur = item.duration
-            Task { [weak self] in
-                guard let self else { return }
-                if let jpeg = await SeekThumbnailService.shared.fetchPreviewJPEG(
-                    itemId: itemId,
-                    input: inputSource,
-                    seconds: t,
-                    duration: dur,
-                    isPrivate: true,
-                    cancelPrevious: true
-                ) {
-                    self.sendData(
-                        connection,
-                        status: "200 OK",
-                        contentType: "image/jpeg",
-                        data: jpeg,
-                        extraHeaders: "Cache-Control: no-store, private\r\n"
-                    )
-                } else {
-                    self.sendPlain(connection, status: "404 Not Found", body: "Not found")
-                }
-            }
-            return
-        }
-
-        // GET /api/private/thumb/<itemId> — decrypts .enc thumbnail in RAM, NEVER caches on browser disk!
-        if method == "GET" && subSegments.count == 2 && subSegments[0] == "thumb" {
-            guard let itemId = UUID(uuidString: subSegments[1]),
-                  let item = snap.items.first(where: { $0.id == itemId }),
-                  let thumbPath = item.thumbnailPath,
-                  let raw = try? Data(contentsOf: URL(fileURLWithPath: thumbPath)) else {
-                sendPlain(connection, status: "404 Not Found", body: "Not found")
-                return
-            }
-            let jpegData = thumbPath.hasSuffix(".enc") ? PrivateSpaceManager.shared.decryptData(raw) : raw
-            guard let jpegData else {
-                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
-                return
-            }
-            sendData(
-                connection,
-                status: "200 OK",
-                contentType: "image/jpeg",
-                data: jpegData,
-                extraHeaders: "Cache-Control: no-store, private\r\n"
-            )
-            return
-        }
-
-        // GET /api/private/photo/<itemId>
-        if method == "GET" && subSegments.count == 2 && subSegments[0] == "photo" {
-            guard let itemId = UUID(uuidString: subSegments[1]),
-                  let item = snap.items.first(where: { $0.id == itemId }),
-                  let src = snap.source(for: item) else {
-                sendPlain(connection, status: "404 Not Found", body: "Not found")
-                return
-            }
-            let access = buildRemoteAccess(for: src, isPrivate: true)
-            let mime = Self.photoMimeType(for: item.fileName)
-            Task.detached(priority: .userInitiated) { [weak self] in
-                guard let self else { return }
-                if let data = PhotoProbeService.loadFullPhotoData(item: item, access: access) {
-                    self.sendData(
-                        connection,
-                        status: "200 OK",
-                        contentType: mime,
-                        data: data,
-                        extraHeaders: "Cache-Control: no-store, private\r\n"
-                    )
-                } else {
-                    self.sendPlain(connection, status: "404 Not Found", body: "Not found")
-                }
-            }
-            return
-        }
-
-        // GET /api/private/subtitles/<itemId>
-        if method == "GET" && subSegments.count == 2 && subSegments[0] == "subtitles" {
-            guard let itemId = UUID(uuidString: subSegments[1]),
-                  let item = snap.items.first(where: { $0.id == itemId }),
-                  let src = snap.source(for: item) else {
-                sendJSON(connection, status: "404 Not Found", payload: ["subtitles": []])
-                return
-            }
-            let access = buildRemoteAccess(for: src, isPrivate: true)
-            let prefix = src.kind.rawValue
-            let subs = await Task.detached(priority: .utility) {
-                SubtitleService.discoverSidecarSubtitles(item: item, access: access, prefix: prefix, database: privDB, isPrivate: true)
-            }.value
-            let list: [[String: Any]] = subs.enumerated().map { idx, url in
-                [
-                    "index": idx,
-                    "label": cleanSubtitleLabel(url.lastPathComponent),
-                    "url": "/api/private/subtitles/\(itemId.uuidString)/\(idx).vtt?pt=\(validToken)"
-                ]
-            }
-            sendJSON(connection, status: "200 OK", payload: ["subtitles": list])
-            return
-        }
-
-        // GET /api/private/subtitles/<itemId>/<idx>.vtt
-        if method == "GET" && subSegments.count == 3 && subSegments[0] == "subtitles" {
-            guard let itemId = UUID(uuidString: subSegments[1]),
-                  let item = snap.items.first(where: { $0.id == itemId }),
-                  let src = snap.source(for: item),
-                  let idx = Int(subSegments[2].replacingOccurrences(of: ".vtt", with: "")) else {
-                sendPlain(connection, status: "404 Not Found", body: "Not found")
-                return
-            }
-            let access = buildRemoteAccess(for: src, isPrivate: true)
-            let prefix = src.kind.rawValue
-            let subs = await Task.detached(priority: .utility) {
-                SubtitleService.discoverSidecarSubtitles(item: item, access: access, prefix: prefix, database: privDB, isPrivate: true)
-            }.value
-            guard subs.indices.contains(idx),
-                  let rawData = try? Data(contentsOf: subs[idx]) else {
-                sendPlain(connection, status: "404 Not Found", body: "Not found")
-                return
-            }
-            let utf8 = SubtitleService.normalizeToUTF8(rawData)
-            let text = String(data: utf8, encoding: .utf8) ?? ""
-            let ext = subs[idx].pathExtension.lowercased()
-            let vtt = Self.convertToWebVTT(text, ext: ext)
-            sendData(connection, status: "200 OK", contentType: "text/vtt; charset=utf-8", data: Data(vtt.utf8), extraHeaders: "Cache-Control: no-store, private\r\n")
-            return
-        }
-
-        // POST /api/private/items/<itemId>/progress
-        if method == "POST" && subSegments.count == 3 && subSegments[0] == "items" && subSegments[2] == "progress" {
-            guard let itemId = UUID(uuidString: subSegments[1]),
-                  let item = snap.items.first(where: { $0.id == itemId }),
-                  let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-                  let pos = json["position"] as? Double else {
-                sendJSON(connection, status: "400 Bad Request", payload: ["error": "Invalid payload"])
-                return
-            }
-            let dur = (json["duration"] as? Double) ?? item.duration
-            let watched = dur > 10 && (pos / dur) >= 0.94
-            privDB.updatePlaybackProgress(
-                itemId: itemId,
-                position: watched ? 0 : pos,
-                duration: dur > 1 ? dur : nil,
-                isWatched: watched,
-                playedAt: Date()
-            )
-            if let library, library.isPrivateMode {
-                library.reloadFromDatabase()
-            }
-            sendJSON(connection, status: "200 OK", payload: ["ok": true])
-            return
-        }
-
-        // GET/HEAD /api/private/direct/<itemId>.<ext>
-        if (method == "GET" || method == "HEAD") && subSegments.count == 2 && subSegments[0] == "direct" {
-            let idPart = subSegments[1].components(separatedBy: ".").first ?? subSegments[1]
-            guard let itemId = UUID(uuidString: idPart),
-                  let item = snap.items.first(where: { $0.id == itemId }),
-                  let src = snap.source(for: item),
-                  let access = buildRemoteAccess(for: src, isPrivate: true) else {
-                sendPlain(connection, status: "404 Not Found", body: "Not found")
-                return
-            }
-            let knownSize = item.fileSize
-            let relPath = item.relativePath
-            let fileName = item.fileName
-            if method == "GET", let previewInput = bridgeInputString(for: item, source: src, isPrivate: true) {
-                SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: previewInput, duration: item.duration, isPrivate: true)
-            }
-            queue.async { [weak self] in
-                self?.serveDirectRange(
-                    method: method,
-                    access: access,
-                    relativePath: relPath,
-                    knownSize: knownSize,
-                    fileName: fileName,
-                    rangeHeader: rangeHeader,
-                    connection: connection,
-                    queue: queue
-                )
-            }
-            return
-        }
-
-        // GET/HEAD /api/private/transcode/<itemId>.mp4
-        if (method == "GET" || method == "HEAD") && subSegments.count == 2 && subSegments[0] == "transcode" {
-            let idPart = subSegments[1].components(separatedBy: ".").first ?? subSegments[1]
-            guard let itemId = UUID(uuidString: idPart),
-                  let item = snap.items.first(where: { $0.id == itemId }),
-                  let src = snap.source(for: item),
-                  let inputSource = bridgeInputString(for: item, source: src, isPrivate: true) else {
-                sendPlain(connection, status: "404 Not Found", body: "Not found")
-                return
-            }
-            let startSec = max(0, Double(queryItems.first(where: { $0.name == "ss" })?.value ?? "0") ?? 0)
-            let qualityParam = queryItems.first(where: { $0.name == "q" })?.value ?? "original"
-            let canRemuxVideo = (qualityParam == "original") && Self.isBrowserVideoRemuxable(item: item)
-            let (maxH, bitrateKbps): (Int, Int) = {
-                switch qualityParam {
-                case "original", "auto":
-                    let is4K = item.height >= 2000 || item.width >= 3800
-                    return is4K ? (2160, 25000) : (1080, 16000)
-                case "1080p_12m": return (1080, 12000)
-                case "1080p_6m": return (1080, 6000)
-                case "720p_3m": return (720, 3000)
-                case "480p_1.5m": return (480, 1500)
-                default: return (1080, 12000)
-                }
-            }()
-            let isHTTPInput = inputSource.hasPrefix("http://")
-            let srcHeight = item.height
-            let srcFPS = item.frameRate ?? 30
-            if method == "GET" {
-                SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: inputSource, duration: item.duration, isPrivate: true)
-            }
-            queue.async { [weak self] in
-                self?.serveBrowserTranscodeFMP4(
-                    method: method,
-                    inputArg: inputSource,
-                    isHTTPInput: isHTTPInput,
-                    remuxVideoCopy: canRemuxVideo,
-                    sourceHeight: srcHeight,
-                    sourceFPS: srcFPS,
-                    maxHeight: maxH,
-                    bitrateKbps: bitrateKbps,
-                    startSeconds: startSec,
-                    isPrivate: true,
-                    connection: connection,
-                    queue: queue
-                )
-            }
-            return
-        }
-
-        sendJSON(connection, status: "404 Not Found", payload: ["error": "Not found"])
+        let ctx = SpaceAPIContext(snapshot: snap, database: privDB, isPrivate: true, privateToken: validToken)
+        await handleSpaceMediaAPI(
+            context: ctx,
+            method: method,
+            segments: subSegments,
+            queryItems: queryItems,
+            rangeHeader: rangeHeader,
+            body: body,
+            connection: connection,
+            queue: queue
+        )
     }
 
     // MARK: - Library JSON Serialization (Zero Credentials Exposed)
@@ -1536,30 +1303,15 @@ final class RemoteWebServer: ObservableObject {
         }
 
         let totalSize = reader.totalSize
-        let (start, end, isPartial): (Int64, Int64, Bool)
-        if let rangeHeader, rangeHeader.lowercased().hasPrefix("bytes=") {
-            let spec = rangeHeader.dropFirst(6).components(separatedBy: ",").first ?? ""
-            let bounds = spec.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
-            if bounds.count == 2 {
-                let s = Int64(bounds[0]) ?? 0
-                let e = bounds[1].isEmpty ? (totalSize - 1) : min(Int64(bounds[1]) ?? (totalSize - 1), totalSize - 1)
-                if s >= 0 && s <= e && s < totalSize {
-                    (start, end, isPartial) = (s, e, true)
-                } else {
-                    let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
-                    connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
-                    return
-                }
-            } else {
-                (start, end, isPartial) = (0, totalSize - 1, false)
-            }
-        } else {
-            (start, end, isPartial) = (0, totalSize - 1, false)
+        guard let (start, end, isPartial) = HTTPMediaHelper.parseByteRange(rangeHeader, totalSize: totalSize) else {
+            let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
+            connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            return
         }
 
         let contentLength = end - start + 1
         var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
-        header += "Content-Type: \(Self.videoMimeType(for: fileName))\r\n"
+        header += "Content-Type: \(HTTPMediaHelper.videoMimeType(for: fileName))\r\n"
         header += "Accept-Ranges: bytes\r\n"
         header += "Content-Length: \(contentLength)\r\n"
         if isPartial {
@@ -1885,24 +1637,11 @@ final class RemoteWebServer: ObservableObject {
     }
 
     nonisolated private static func videoMimeType(for fileName: String) -> String {
-        switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {
-        case "mp4", "m4v": return "video/mp4"
-        case "webm": return "video/webm"
-        case "mkv": return "video/x-matroska"
-        case "mov": return "video/quicktime"
-        default: return "application/octet-stream"
-        }
+        HTTPMediaHelper.videoMimeType(for: fileName)
     }
 
     nonisolated private static func photoMimeType(for fileName: String) -> String {
-        switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {
-        case "jpg", "jpeg": return "image/jpeg"
-        case "png": return "image/png"
-        case "webp": return "image/webp"
-        case "gif": return "image/gif"
-        case "heic", "heif": return "image/heic"
-        default: return "application/octet-stream"
-        }
+        HTTPMediaHelper.photoMimeType(for: fileName)
     }
 }
 
@@ -1911,30 +1650,7 @@ private final class RemoteReaderBox: @unchecked Sendable {
     init(_ reader: RandomAccessByteReader) { self.reader = reader }
 }
 
-private final class RemoteFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var flag = false
-
-    var isSet: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return flag
-    }
-
-    func set() {
-        lock.lock()
-        flag = true
-        lock.unlock()
-    }
-
-    func claimOnce() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if flag { return false }
-        flag = true
-        return true
-    }
-}
+private typealias RemoteFlag = AtomicFlag
 
 private final class RemoteProcessRegistry: @unchecked Sendable {
     private let lock = NSLock()

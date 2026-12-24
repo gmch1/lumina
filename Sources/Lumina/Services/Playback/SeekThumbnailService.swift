@@ -30,14 +30,7 @@ final class SeekThumbnailService: @unchecked Sendable {
     /// Active background pre-warm tasks keyed by itemKey.
     private var prewarmTokens: [String: UUID] = [:]
 
-    private static let ffmpegPath: String = {
-        for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
-            if FileManager.default.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-        return "ffmpeg"
-    }()
+    private static var ffmpegPath: String { FFmpegLocator.ffmpegPath }
 
     private init() {
         normalCache.totalCostLimit = 32 * 1024 * 1024   // 32 MB RAM cap (~4,000+ preview frames)

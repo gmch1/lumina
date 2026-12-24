@@ -132,9 +132,6 @@ struct MainContentView: View {
                     onPlayNext: { next in
                         activePlaybackStartFromZero = false
                         activePlaybackItem = next
-                    },
-                    onPlayerReady: { controller in
-                        VerificationRunner.shared.activePlayer = controller
                     }
                 )
                 .environmentObject(library)
@@ -155,15 +152,6 @@ struct MainContentView: View {
                 searchText = ""
                 selection = .home
             }
-        }
-        .task {
-            await VerificationRunner.shared.runIfRequested(
-                library: library,
-                openSeries: { selectedSeries = $0 },
-                closeSeries: { selectedSeries = nil },
-                playItem: { item, fromStart in startPlayback(item, fromStart: fromStart) },
-                closePlayer: { activePlaybackItem = nil }
-            )
         }
     }
 
