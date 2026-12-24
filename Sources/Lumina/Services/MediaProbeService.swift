@@ -36,6 +36,60 @@ enum MediaProbeService {
         return "ffmpeg"
     }()
 
+    /// Fast pre-play check for MP4/MOV/M4V items that haven't completed Stage-2 background probing yet.
+    /// Returns `(false, nil)` in 0ms for non-MP4 files; checks `moov -> ctts` in ~10-40ms for MP4s.
+    static func quickCheckTimelineFix(
+        input: String,
+        fileName: String,
+        remoteAccess: (RemoteSourceAccess, String, Int64)?
+    ) -> (needsFix: Bool, issue: String?) {
+        guard MP4TimelineInspector.isCandidateExtension(fileName) else {
+            return (false, nil)
+        }
+        let boxResult: MP4TimelineInspectResult
+        if let (access, relPath, knownSize) = remoteAccess,
+           let reader = access.makeByteReader(relativePath: relPath, knownFileSize: knownSize > 0 ? knownSize : nil) {
+            boxResult = MP4TimelineInspector.inspect(reader: reader)
+        } else if !input.hasPrefix("http://") && !input.hasPrefix("https://") {
+            boxResult = MP4TimelineInspector.inspectLocal(path: input)
+        } else {
+            return (false, nil)
+        }
+
+        switch boxResult {
+        case .allZeroCTTS:
+            return (true, "时间戳表 ctts 全零（已自动重建时间轴）")
+        case .missingCTTS:
+            // Only B-frame streams require a ctts table; confirm quickly with ffprobe (~100ms)
+            if hasBFramesQuickCheck(input: input) {
+                return (true, "B 帧视频缺时间戳表 ctts（已自动重建时间轴）")
+            }
+            return (false, nil)
+        default:
+            return (false, nil)
+        }
+    }
+
+    private static func hasBFramesQuickCheck(input: String) -> Bool {
+        guard let data = runProcess(
+            executable: ffprobePath,
+            arguments: [
+                "-v", "quiet",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=has_b_frames",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                "-analyzeduration", "1000000",
+                "-probesize", "2000000",
+                input
+            ],
+            timeout: 4
+        ), let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let val = Int(str) else {
+            return false
+        }
+        return val > 0
+    }
+
     /// Probes technical metadata, checks MP4 B-frame missing-ctts timeline anomalies,
     /// and extracts the sharpest, best-lit 16:9 keyframe thumbnail.
     static func probeAndThumbnail(

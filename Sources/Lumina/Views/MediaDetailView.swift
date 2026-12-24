@@ -107,16 +107,15 @@ struct MediaDetailView: View {
                 .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 if item.needsTimelineFix {
-                    HStack(spacing: 8) {
-                        Image(systemName: "waveform.path.ecg")
-                            .foregroundStyle(.cyan)
-                        Text(item.timelineIssue ?? "检测到 MP4 时间轴异常（缺 ctts），播放时将自动走本地时间轴修复流")
+                    HStack(spacing: 7) {
+                        Image(systemName: "wand.and.stars")
                             .font(.caption)
-                            .foregroundStyle(.white.opacity(0.9))
+                            .foregroundStyle(.secondary)
+                        Text("播放时将自动优化时间轴，确保画面流畅")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.cyan.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                    .padding(.top, -6)
                 }
 
                 VStack(alignment: .leading, spacing: 5) {

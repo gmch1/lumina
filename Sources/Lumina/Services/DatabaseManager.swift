@@ -771,6 +771,19 @@ final class DatabaseManager {
         }
     }
 
+    func updateTimelineFix(itemId: UUID, needsFix: Bool, issue: String?) {
+        queue.sync {
+            let sql = "UPDATE media_items SET needs_timeline_fix = ?, timeline_issue = ? WHERE id = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, needsFix ? 1 : 0)
+            bindOptionalText(stmt, 2, encOptPrivateOnly(issue))
+            bindText(stmt, 3, itemId.uuidString)
+            sqlite3_step(stmt)
+        }
+    }
+
     // MARK: - Saved Subtitles
 
     func saveSubtitle(_ sub: SavedSubtitle) {

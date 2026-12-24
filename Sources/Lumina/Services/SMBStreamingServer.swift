@@ -9,12 +9,15 @@ enum PlaybackQuality: String, CaseIterable, Identifiable, Hashable {
     case q720 = "720p_3m"
     case q480 = "480p_1.5m"
 
+    /// User-facing quality tiers shown in player menus (`.timelineFix` is auto-applied silently when needed).
+    static let userSelectableCases: [PlaybackQuality] = [.original, .q1080High, .q1080, .q720, .q480]
+
     var id: String { rawValue }
 
     var label: String {
         switch self {
         case .original: return "原画直解"
-        case .timelineFix: return "兼容性修复流（重建时间轴）"
+        case .timelineFix: return "原画（流畅优化）"
         case .q1080High: return "1080p · 12 Mbps"
         case .q1080: return "1080p · 6 Mbps"
         case .q720: return "720p · 3 Mbps"
@@ -25,7 +28,7 @@ enum PlaybackQuality: String, CaseIterable, Identifiable, Hashable {
     var shortBadge: String {
         switch self {
         case .original: return "原画"
-        case .timelineFix: return "时间轴修复"
+        case .timelineFix: return "原画 · 流畅优化"
         case .q1080High: return "1080p 12M"
         case .q1080: return "1080p 6M"
         case .q720: return "720p 3M"

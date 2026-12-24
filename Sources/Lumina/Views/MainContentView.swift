@@ -11,12 +11,14 @@ enum SidebarDestination: Hashable {
 
 struct MainContentView: View {
     @EnvironmentObject private var library: LibraryManager
+    @ObservedObject private var remoteServer = RemoteWebServer.shared
 
     @State private var selection: SidebarDestination? = .home
     @State private var searchText = ""
     @State private var showAddSourceSheet = false
     @State private var editingSource: MediaSource?
     @State private var showSettingsSheet = false
+    @State private var settingsInitialTab: SettingsSheet.SettingsTab? = nil
     @State private var showPinSheet = false
     @State private var inspectedItem: MediaItem?
     @State private var selectedSeries: SeriesGroup?
@@ -74,7 +76,7 @@ struct MainContentView: View {
                     .environmentObject(library)
             }
             .sheet(isPresented: $showSettingsSheet) {
-                SettingsSheet()
+                SettingsSheet(initialTab: settingsInitialTab)
                     .environmentObject(library)
             }
             .sheet(isPresented: $showPinSheet) {
@@ -333,6 +335,28 @@ struct MainContentView: View {
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 0.8))
 
+            // Subtle LAN Remote Access indicator pill when running (normal space only)
+            if remoteServer.isRunning && !library.isPrivateMode {
+                Button {
+                    settingsInitialTab = .remote
+                    showSettingsSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 6.5, height: 6.5)
+                        Text("远程 :\(remoteServer.activePort)")
+                            .font(.caption.monospacedDigit().weight(.medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.green.opacity(0.38), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+                .help("局域网网页访问运行中，点击查看 IPv4 地址")
+            }
+
             // Private Space key / lock button
             if library.isPrivateMode {
                 Button {
@@ -369,6 +393,7 @@ struct MainContentView: View {
             }
 
             Button {
+                settingsInitialTab = nil
                 showSettingsSheet = true
             } label: {
                 Image(systemName: "gearshape")

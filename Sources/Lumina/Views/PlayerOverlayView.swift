@@ -12,7 +12,18 @@ struct PlayerOverlayView: View {
 
     @StateObject private var player = MPVPlayerController()
     @State private var selectedQuality: PlaybackQuality = .original
+    @State private var detectedNeedsTimelineFix: Bool = false
+    @State private var detectedTimelineIssue: String?
     @State private var cachedExternalSubtitles: [URL] = []
+
+    private var effectiveNeedsTimelineFix: Bool {
+        item.needsTimelineFix || detectedNeedsTimelineFix
+    }
+
+    private func isQualitySelected(_ q: PlaybackQuality) -> Bool {
+        if q == .original && selectedQuality == .timelineFix { return true }
+        return selectedQuality == q
+    }
 
     @State private var showHUD = true
     @State private var showStats = false
@@ -74,13 +85,13 @@ struct PlayerOverlayView: View {
                     }
 
                     Menu("画质与码率（\(selectedQuality.shortBadge)）") {
-                        ForEach(PlaybackQuality.allCases) { q in
+                        ForEach(PlaybackQuality.userSelectableCases) { q in
                             Button {
                                 switchQuality(q)
                             } label: {
                                 HStack {
-                                    Text(q.label)
-                                    if selectedQuality == q { Image(systemName: "checkmark") }
+                                    Text(q == .original && effectiveNeedsTimelineFix ? "原画（流畅优化）" : q.label)
+                                    if isQualitySelected(q) { Image(systemName: "checkmark") }
                                 }
                             }
                         }
@@ -341,13 +352,13 @@ struct PlayerOverlayView: View {
             // Quality / Bitrate & Hardware/Software Decode Menu
             Menu {
                 Section("画质与码率") {
-                    ForEach(PlaybackQuality.allCases) { q in
+                    ForEach(PlaybackQuality.userSelectableCases) { q in
                         Button {
                             switchQuality(q)
                         } label: {
                             HStack {
-                                Text(q.label)
-                                if selectedQuality == q {
+                                Text(q == .original && effectiveNeedsTimelineFix ? "原画（流畅优化）" : q.label)
+                                if isQualitySelected(q) {
                                     Image(systemName: "checkmark")
                                 }
                             }
@@ -754,8 +765,8 @@ struct PlayerOverlayView: View {
         if !selectedQuality.isTranscoded {
             return "无需转码 · 本地硬件/软件直解"
         }
-        if selectedQuality == .timelineFix || item.needsTimelineFix {
-            return item.timelineIssue ?? "MP4 B帧缺时间戳表 (ctts) 自动修复"
+        if selectedQuality == .timelineFix || effectiveNeedsTimelineFix {
+            return detectedTimelineIssue ?? item.timelineIssue ?? "检测到 B 帧缺 ctts 时间戳表，已自动重建时间轴"
         }
         return "手动选择码率档位 (\(selectedQuality.label))"
     }
@@ -923,14 +934,34 @@ struct PlayerOverlayView: View {
     private func startPlayback() {
         let startPos = startFromZero ? 0 : (item.isInProgress ? item.playbackPosition : 0)
         let currentItem = item
-        if currentItem.needsTimelineFix {
-            selectedQuality = .timelineFix
-            showOSD("已自动启用时间轴修复流")
-        } else {
-            selectedQuality = .original
-        }
+        detectedNeedsTimelineFix = currentItem.needsTimelineFix
+        detectedTimelineIssue = currentItem.timelineIssue
+        selectedQuality = currentItem.needsTimelineFix ? .timelineFix : .original
 
         Task {
+            // Fast silent pre-play timeline check if MP4/MOV hasn't been probed yet
+            if !currentItem.needsTimelineFix,
+               currentItem.probeStatus != .done,
+               MP4TimelineInspector.isCandidateExtension(currentItem.fileName),
+               let inputStr = library.mediaInputString(for: currentItem, quality: .original) {
+                let remoteInfo: (RemoteSourceAccess, String, Int64)? = library.source(for: currentItem)
+                    .flatMap { library.remoteAccess(for: $0) }
+                    .map { ($0, currentItem.relativePath, currentItem.fileSize) }
+                let check = await Task.detached(priority: .userInitiated) {
+                    MediaProbeService.quickCheckTimelineFix(
+                        input: inputStr,
+                        fileName: currentItem.fileName,
+                        remoteAccess: remoteInfo
+                    )
+                }.value
+                if check.needsFix {
+                    detectedNeedsTimelineFix = true
+                    detectedTimelineIssue = check.issue
+                    selectedQuality = .timelineFix
+                    library.cacheTimelineFixDetection(itemId: currentItem.id, needsFix: true, issue: check.issue)
+                }
+            }
+
             let subs = await library.findExternalSubtitles(for: currentItem)
             cachedExternalSubtitles = subs
             reloadStream(at: startPos, quality: selectedQuality)
@@ -939,8 +970,9 @@ struct PlayerOverlayView: View {
 
     func switchQuality(_ quality: PlaybackQuality) {
         let resumePos = player.currentTime
-        selectedQuality = quality
-        reloadStream(at: resumePos, quality: quality)
+        let effectiveQuality: PlaybackQuality = (quality == .original && effectiveNeedsTimelineFix) ? .timelineFix : quality
+        selectedQuality = effectiveQuality
+        reloadStream(at: resumePos, quality: effectiveQuality)
         revealHUD()
     }
 

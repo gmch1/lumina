@@ -114,7 +114,6 @@ struct MediaItem: Identifiable, Hashable, Codable {
         var result: [String] = []
         if let res = resolutionBadge { result.append(res) }
         if let hdr = hdrType, !hdr.isEmpty { result.append(hdr) }
-        if needsTimelineFix { result.append("时间轴优化") }
         if let codec = videoCodec, !codec.isEmpty {
             result.append(codec.uppercased())
         }

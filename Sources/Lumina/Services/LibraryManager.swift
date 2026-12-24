@@ -33,6 +33,8 @@ final class LibraryManager: ObservableObject {
         }
         // Only probes items that are still pending or missing a cached thumbnail
         startBackgroundProbing()
+        // Attach IPv4-only LAN Remote Web Server (auto-starts only if user previously enabled it)
+        RemoteWebServer.shared.attach(library: self)
     }
 
     // MARK: - Private Space Dual-Space Switching
@@ -903,6 +905,14 @@ final class LibraryManager: ObservableObject {
             if duration > 1 { items[idx].duration = duration }
             items[idx].isWatched = watched
             items[idx].lastPlayedAt = Date()
+        }
+    }
+
+    func cacheTimelineFixDetection(itemId: UUID, needsFix: Bool, issue: String?) {
+        activeDatabase.updateTimelineFix(itemId: itemId, needsFix: needsFix, issue: issue)
+        if let idx = items.firstIndex(where: { $0.id == itemId }) {
+            items[idx].needsTimelineFix = needsFix
+            items[idx].timelineIssue = issue
         }
     }
 

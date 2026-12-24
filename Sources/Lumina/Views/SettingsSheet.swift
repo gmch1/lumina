@@ -1,10 +1,13 @@
 import SwiftUI
+import AppKit
 
 struct SettingsSheet: View {
     @EnvironmentObject private var library: LibraryManager
+    @ObservedObject private var remoteServer = RemoteWebServer.shared
     @Environment(\.dismiss) private var dismiss
 
     enum SettingsTab: String, CaseIterable, Identifiable {
+        case remote = "远程访问"
         case storage = "存储与缓存"
         case subtitles = "字幕服务"
         case security = "安全与关于"
@@ -13,6 +16,7 @@ struct SettingsSheet: View {
     }
 
     @State private var selectedTab: SettingsTab = .storage
+    @State private var remotePortText = ""
     @State private var stats = StorageStats()
     @State private var openSubtitlesKey = ""
     @State private var assrtToken = ""
@@ -21,6 +25,18 @@ struct SettingsSheet: View {
     @State private var confirmClearHistory = false
     @State private var confirmResetPrivate = false
     @State private var showChangePinSheet = false
+
+    init(initialTab: SettingsTab? = nil) {
+        if let initialTab {
+            _selectedTab = State(initialValue: initialTab)
+        }
+    }
+
+    private var visibleTabs: [SettingsTab] {
+        library.isPrivateMode
+            ? [.storage, .subtitles, .security]
+            : [.remote, .storage, .subtitles, .security]
+    }
 
     private var videoCount: Int {
         library.items.filter { $0.mediaKind != .photo }.count
@@ -58,7 +74,7 @@ struct SettingsSheet: View {
             .padding(.bottom, 14)
 
             Picker("", selection: $selectedTab) {
-                ForEach(SettingsTab.allCases) { tab in
+                ForEach(visibleTabs) { tab in
                     Text(tab.rawValue).tag(tab)
                 }
             }
@@ -74,6 +90,8 @@ struct SettingsSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     switch selectedTab {
+                    case .remote:
+                        remoteAccessTabView
                     case .storage:
                         storageTabView
                     case .subtitles:
@@ -98,10 +116,15 @@ struct SettingsSheet: View {
                 .padding(24)
             }
         }
-        .frame(width: 560, height: 560)
+        .frame(width: 590, height: 590)
         .background(Color(red: 0.085, green: 0.09, blue: 0.11))
         .onAppear {
+            if library.isPrivateMode && selectedTab == .remote {
+                selectedTab = .storage
+            }
             refreshStats()
+            remoteServer.refreshAddresses()
+            remotePortText = "\(remoteServer.configuredPort)"
             openSubtitlesKey = SubtitleService.openSubtitlesAPIKey
             assrtToken = SubtitleService.assrtToken
         }
@@ -136,6 +159,161 @@ struct SettingsSheet: View {
             PrivatePinSheet(mode: .changePin) {
                 feedbackMessage = "4 位数字密码已修改"
             }
+        }
+    }
+
+    // MARK: - Tab 0: Remote Access (IPv4-Only LAN Jellyfin Web Mode)
+
+    private var remoteAccessTabView: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: remoteServer.isRunning ? "dot.radiowaves.left.and.right" : "globe")
+                        .font(.title2)
+                        .foregroundStyle(remoteServer.isRunning ? Color.green : .secondary)
+                        .frame(width: 30)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text("局域网网页播放（远程模式）")
+                                .font(.headline)
+                            if remoteServer.isRunning {
+                                Text("运行中 · IPv4")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green, in: Capsule())
+                            }
+                        }
+                        Text("开启后，局域网内的 Windows 电脑、平板或手机无需安装客户端，直接打开浏览器即可浏览与播放本机影视库。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Toggle("", isOn: Binding(
+                        get: { remoteServer.isEnabledPreference },
+                        set: { enabled in
+                            remoteServer.setEnabled(enabled)
+                            feedbackMessage = enabled ? "远程访问已开启（仅监听 IPv4）" : "远程访问已关闭"
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                }
+
+                Divider().opacity(0.2)
+
+                HStack(spacing: 12) {
+                    Text("服务端口 (IPv4)")
+                        .font(.callout.weight(.medium))
+                    TextField("8096", text: $remotePortText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 92)
+                    Button("应用端口") {
+                        let parsed = Int(remotePortText.trimmingCharacters(in: .whitespaces)) ?? 8096
+                        let clamped = min(max(parsed, 1024), 65535)
+                        remotePortText = "\(clamped)"
+                        remoteServer.configuredPort = clamped
+                        remoteServer.restartWithConfiguredPort()
+                        feedbackMessage = "远程访问端口已更新为 \(clamped)"
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Button {
+                        remoteServer.refreshAddresses()
+                    } label: {
+                        Label("刷新 IP", systemImage: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if let err = remoteServer.lastError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .padding(16)
+            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(.white.opacity(0.1), lineWidth: 0.8))
+
+            // Active LAN IPv4 URLs
+            if remoteServer.isRunning {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("访问地址（在同局域网设备的浏览器中打开）")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    if remoteServer.lanAddresses.isEmpty {
+                        Text("未检测到活跃的局域网 IPv4 网卡，请检查 Wi-Fi 或以太网连接。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                    } else {
+                        ForEach(remoteServer.lanAddresses) { addr in
+                            let urlStr = addr.urlString(port: remoteServer.activePort)
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(addr.displayLabel)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Text(urlStr)
+                                        .font(.callout.monospaced().weight(.semibold))
+                                        .foregroundStyle(.cyan)
+                                        .textSelection(.enabled)
+                                }
+                                Spacer()
+                                Button("复制地址") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(urlStr, forType: .string)
+                                    feedbackMessage = "已复制 \(urlStr)"
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button("打开网页") {
+                                    if let u = URL(string: urlStr) {
+                                        NSWorkspace.shared.open(u)
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                            .padding(12)
+                            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Label("说明与范围", systemImage: "info.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                bulletRow("仅监听本机 IPv4 地址（不开启 IPv6），适合家庭与办公内网跨设备观影")
+                bulletRow("当前免账号密码直接访问，请仅在可信的局域网环境中开启")
+                bulletRow("网页端严格隔离隐私空间，即使本机已解锁隐私模式也绝不通过网页暴露隐私内容")
+                bulletRow("浏览器无法直接解码的 MKV / HEVC / DTS 片源将自动由本机 Apple Silicon 硬件实时转码，观看进度与 Mac 端双向同步")
+            }
+            .padding(16)
+            .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
     }
 

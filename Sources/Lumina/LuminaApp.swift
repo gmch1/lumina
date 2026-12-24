@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        RemoteWebServer.shared.stop()
         SMBStreamingServer.shared.purgePrivateTargets()
         PrivateSpaceManager.shared.lock()
     }
