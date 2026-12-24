@@ -192,7 +192,8 @@ struct FolderCardView: View {
                         Spacer()
                     }
                 }
-                .aspectRatio(16 / 9, contentMode: .fill)
+                .frame(height: 158)
+                .frame(maxWidth: .infinity)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
                 .overlay(
@@ -548,7 +549,8 @@ struct LibrarySourceView: View {
                 if item.mediaKind == .photo {
                     VStack(alignment: .leading, spacing: 6) {
                         LocalThumbnailImage(path: item.thumbnailPath)
-                            .aspectRatio(16 / 9, contentMode: .fill)
+                            .frame(height: 158)
+                            .frame(maxWidth: .infinity)
                             .clipped()
                             .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous).stroke(.white.opacity(0.12), lineWidth: 0.8))
@@ -822,7 +824,8 @@ struct AllFoldersBrowseView: View {
                                 if item.mediaKind == .photo {
                                     VStack(alignment: .leading, spacing: 6) {
                                         LocalThumbnailImage(path: item.thumbnailPath)
-                                            .aspectRatio(16 / 9, contentMode: .fill)
+                                            .frame(height: 158)
+                                            .frame(maxWidth: .infinity)
                                             .clipped()
                                             .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
                                         Text(item.title)

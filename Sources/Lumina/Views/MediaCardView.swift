@@ -45,9 +45,15 @@ struct LocalThumbnailImage: View {
         let activeImage = nsImage ?? cachedImmediate
         Group {
             if let activeImage {
-                Image(nsImage: activeImage)
-                    .resizable()
-                    .scaledToFill()
+                // Always size to parent bounds via Color.clear + overlay so ultrawide (2.39:1) or
+                // portrait images never push ZStacks or LazyVGrid columns beyond their allocated width.
+                Color.clear
+                    .overlay {
+                        Image(nsImage: activeImage)
+                            .resizable()
+                            .scaledToFill()
+                    }
+                    .clipped()
                     .transition(.opacity.animation(.easeOut(duration: 0.2)))
             } else {
                 LinearGradient(
