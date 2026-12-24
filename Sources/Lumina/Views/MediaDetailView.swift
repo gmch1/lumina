@@ -96,11 +96,11 @@ struct MediaDetailView: View {
 
                 // Technical specs grid
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 14) {
-                    specCell("时长", item.formattedDuration.isEmpty ? "探测中..." : item.formattedDuration)
-                    specCell("分辨率", item.width > 0 ? "\(item.width) × \(item.height)" : (item.resolutionBadge ?? "未知"))
-                    specCell("视频编码", item.videoCodec ?? "待解析")
-                    specCell("音频编码", item.audioCodec ?? "待解析")
-                    specCell("帧率", item.frameRate.map { String(format: "%.2f fps", $0) } ?? "-")
+                    specCell("时长", item.formattedDuration.isEmpty ? "解析中..." : item.formattedDuration)
+                    specCell("分辨率", item.width > 0 ? "\(item.width) × \(item.height)" : (item.resolutionBadge ?? "—"))
+                    specCell("视频编码", item.videoCodec ?? "—")
+                    specCell("音频编码", item.audioCodec ?? "—")
+                    specCell("帧率", item.frameRate.map { String(format: "%.2f fps", $0) } ?? "—")
                     specCell("文件大小", item.formattedFileSize)
                 }
                 .padding(16)
@@ -119,10 +119,19 @@ struct MediaDetailView: View {
                     .background(Color.cyan.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("文件来源")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text("文件来源")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        if let source {
+                            Text(source.kind.shortBadge)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(.white.opacity(0.12), in: Capsule())
+                        }
+                    }
                     Text("\(source?.name ?? "") · \(item.relativePath)")
                         .font(.caption.monospaced())
                         .foregroundStyle(.white.opacity(0.72))

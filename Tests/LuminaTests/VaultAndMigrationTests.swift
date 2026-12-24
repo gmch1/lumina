@@ -135,4 +135,73 @@ final class VaultAndMigrationTests: XCTestCase {
         let after = StorageManager.inspectStorage()
         XCTAssertEqual(after.orphanThumbnailCount, 0)
     }
+
+    func testSubtitleCleanupPreservesSavedSubtitlesAndPrunesTempCache() throws {
+        let sourceId = UUID()
+        let src = MediaSource(id: sourceId, name: "SubCleanupTest", kind: .local, localPath: "/tmp/lumina-sub-test")
+        DatabaseManager.shared.saveSource(src)
+        defer { DatabaseManager.shared.deleteSource(id: sourceId) }
+
+        let itemId = UUID()
+        let item = MediaItem(
+            id: itemId,
+            sourceId: sourceId,
+            relativePath: "Demo.2025.mkv",
+            fileName: "Demo.2025.mkv",
+            fileSize: 1000,
+            modifiedAt: Date(),
+            title: "Demo",
+            secondaryTitle: nil,
+            year: 2025,
+            mediaKind: .movie,
+            seriesName: nil,
+            seriesKey: nil,
+            seasonNumber: nil,
+            episodeNumber: nil,
+            qualityTags: [],
+            duration: 60,
+            width: 1920,
+            height: 1080,
+            videoCodec: "H.264",
+            audioCodec: "AAC",
+            frameRate: 24,
+            hdrType: nil,
+            thumbnailPath: nil,
+            probeStatus: .done,
+            playbackPosition: 0,
+            isWatched: false,
+            lastPlayedAt: nil,
+            addedAt: Date()
+        )
+        DatabaseManager.shared.upsertScannedItems(sourceId: sourceId, items: [item])
+
+        let subDir = DatabaseManager.shared.subtitlesCacheDirectory.appendingPathComponent(itemId.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: subDir) }
+
+        let savedFile = subDir.appendingPathComponent("saved-demo.srt")
+        let tempFile = subDir.appendingPathComponent("smb-temp.srt")
+        try Data("1\n00:00:01,000 --> 00:00:02,000\nSaved\n".utf8).write(to: savedFile)
+        try Data("1\n00:00:01,000 --> 00:00:02,000\nTemp\n".utf8).write(to: tempFile)
+
+        let savedRecord = SavedSubtitle(
+            id: UUID(),
+            itemId: itemId,
+            fileName: "saved-demo.srt",
+            localPath: savedFile.path,
+            language: "ZH",
+            provider: "OpenSubtitles",
+            createdAt: Date()
+        )
+        DatabaseManager.shared.saveSubtitle(savedRecord)
+
+        let before = StorageManager.inspectStorage()
+        XCTAssertGreaterThanOrEqual(before.savedSubtitleCount, 1)
+        XCTAssertGreaterThanOrEqual(before.tempSubtitleCount, 1)
+
+        _ = StorageManager.pruneOrphansAndOptimize(clearSubtitles: true)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedFile.path), "Saved user subtitles must survive cache cleanup")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempFile.path), "Temporary sidecar subtitle caches should be pruned")
+    }
 }

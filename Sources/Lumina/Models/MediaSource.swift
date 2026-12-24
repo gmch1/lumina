@@ -68,7 +68,7 @@ enum LibraryContentType: String, Codable, Hashable, CaseIterable, Identifiable {
         switch self {
         case .mixed: return "混合影视"
         case .movies: return "电影"
-        case .shows: return "电视剧"
+        case .shows: return "剧集"
         case .homeMedia: return "家庭视频与照片"
         }
     }

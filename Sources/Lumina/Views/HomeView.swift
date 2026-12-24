@@ -4,6 +4,7 @@ struct HomeView: View {
     @EnvironmentObject private var library: LibraryManager
 
     let onAddSource: () -> Void
+    let onOpenHomeMedia: () -> Void
     let onPlay: (MediaItem, Bool) -> Void
     let onInspect: (MediaItem) -> Void
     let onOpenSeries: (SeriesGroup) -> Void
@@ -11,6 +12,8 @@ struct HomeView: View {
     var body: some View {
         if library.sources.isEmpty {
             onboardingView
+        } else if library.cinemaItems.isEmpty && !library.homeMediaItems.isEmpty {
+            homeMediaOnlyEmptyState
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 34) {
@@ -227,6 +230,51 @@ struct HomeView: View {
         }
     }
 
+    private var homeMediaOnlyEmptyState: some View {
+        VStack(spacing: 18) {
+            Spacer()
+            Image(systemName: "photo.on.rectangle.angled")
+                .font(.system(size: 46, weight: .light))
+                .foregroundStyle(.white.opacity(0.45))
+            VStack(spacing: 6) {
+                Text("当前仅有家庭视频与照片媒体库")
+                    .font(.title3.weight(.semibold))
+                Text("为保护隐私，家庭视频与照片已独立收纳在专属空间，不会混入影视推荐页。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+            }
+            HStack(spacing: 12) {
+                Button {
+                    onOpenHomeMedia()
+                } label: {
+                    Text("前往家庭视频与照片")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .background(.white, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    onAddSource()
+                } label: {
+                    Text("添加影视媒体库")
+                        .fontWeight(.medium)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(.white.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 4)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     // MARK: - Empty Onboarding
 
     private var onboardingView: some View {
@@ -238,7 +286,7 @@ struct HomeView: View {
             VStack(spacing: 8) {
                 Text("欢迎使用 Lumina")
                     .font(.system(size: 30, weight: .bold, design: .rounded))
-                Text("专为 Apple Silicon 打造的原生影音中心\n支持本地目录与免挂载 SMB2/3，离线智能抽帧刮削与 VideoToolbox 硬件直解")
+                Text("专为 Apple Silicon 打造的原生影音中心\n支持本地文件夹与免挂载 SMB / WebDAV / FTP(S) / NFS，本地智能刮削与 VideoToolbox 硬件直解")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

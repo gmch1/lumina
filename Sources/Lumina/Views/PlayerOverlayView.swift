@@ -54,7 +54,7 @@ struct PlayerOverlayView: View {
                         }
                     } label: {
                         Label(
-                            showStats ? "隐藏播放与转码详情 (Stats for Nerds)" : "显示播放与转码详情 (Stats for Nerds)",
+                            showStats ? "隐藏播放统计信息" : "显示播放统计信息",
                             systemImage: "waveform.path.ecg"
                         )
                     }
@@ -144,7 +144,7 @@ struct PlayerOverlayView: View {
                         if allowsOnlineSubtitles {
                             Button("搜索在线字幕...") { showSubtitleSearchSheet = true }
                         }
-                        Button("加载本地外挂字幕...") { pickLocalSubtitle() }
+                        Button("导入本地外挂字幕 / ZIP...") { pickLocalSubtitle() }
                     }
 
                     Divider()
@@ -263,7 +263,7 @@ struct PlayerOverlayView: View {
             SubtitleSearchSheet(item: item) { installedURL in
                 cachedExternalSubtitles.append(installedURL)
                 player.addSubtitleFile(url: installedURL)
-                showOSD("✓ 已挂载新字幕")
+                showOSD("已挂载新字幕")
             }
             .environmentObject(library)
         }
@@ -529,7 +529,7 @@ struct PlayerOverlayView: View {
                 hudIconPill(showStats ? "info.circle.fill" : "info.circle")
             }
             .buttonStyle(.plain)
-            .help("解码信息面板 (I)")
+            .help("播放统计信息 (I)")
 
             Button(action: toggleFullscreen) {
                 hudIconPill("arrow.up.left.and.arrow.down.right")
@@ -767,7 +767,7 @@ struct PlayerOverlayView: View {
                 Circle()
                     .fill(selectedQuality.isTranscoded ? Color.cyan : Color.green)
                     .frame(width: 7, height: 7)
-                Text("播放详情 · Stats for Nerds")
+                Text("播放统计信息")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white)
                 Spacer()
@@ -898,7 +898,7 @@ struct PlayerOverlayView: View {
 
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lines, forType: .string)
-        showOSD("✓ 已复制播放诊断信息")
+        showOSD("已复制播放诊断信息")
     }
 
     private func statRow(_ k: String, _ v: String) -> some View {
@@ -1115,7 +1115,7 @@ struct PlayerOverlayView: View {
                    for: item
                ) {
                 player.addSubtitleFile(url: URL(fileURLWithPath: saved.localPath))
-                showOSD("✓ 已加载字幕 (UTF-8)")
+                showOSD("已加载字幕 (UTF-8)")
             } else {
                 player.addSubtitleFile(url: url)
             }
@@ -1152,28 +1152,28 @@ struct PlayerOverlayView: View {
             case 49: // Space
                 let willPause = player.isPlaying
                 player.togglePlayPause()
-                showOSD(willPause ? "⏸ 已暂停" : "▶ 继续播放")
+                showOSD(willPause ? "已暂停" : "继续播放")
                 if willPause { revealHUD() }
                 return nil
             case 123: // Left arrow
                 let delta: Double = event.modifierFlags.contains(.shift) ? -30 : -5
                 seekRelativePlayback(delta)
-                showOSD("⏪ \(Int(delta)) 秒")
+                showOSD("快退 \(abs(Int(delta))) 秒")
                 return nil
             case 124: // Right arrow
                 let delta: Double = event.modifierFlags.contains(.shift) ? 30 : 5
                 seekRelativePlayback(delta)
-                showOSD("⏩ +\(Int(delta)) 秒")
+                showOSD("快进 \(Int(delta)) 秒")
                 return nil
             case 126: // Up arrow
                 let nextVol = min(150, player.volume + 10)
                 player.setVolume(nextVol)
-                showOSD("🔊 音量 \(Int(nextVol))%")
+                showOSD("音量 \(Int(nextVol))%")
                 return nil
             case 125: // Down arrow
                 let nextVol = max(0, player.volume - 10)
                 player.setVolume(nextVol)
-                showOSD("🔉 音量 \(Int(nextVol))%")
+                showOSD("音量 \(Int(nextVol))%")
                 return nil
             case 53: // Escape
                 if let win = NSApp.keyWindow, win.styleMask.contains(.fullScreen) {
@@ -1190,7 +1190,7 @@ struct PlayerOverlayView: View {
                     } else if ch == "m" {
                         let willMute = !player.isMuted
                         player.toggleMute()
-                        showOSD(willMute ? "🔇 已静音" : "🔊 取消静音")
+                        showOSD(willMute ? "已静音" : "取消静音")
                         return nil
                     } else if ch == "i" {
                         showStats.toggle()

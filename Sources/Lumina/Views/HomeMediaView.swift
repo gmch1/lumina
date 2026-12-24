@@ -3,6 +3,7 @@ import SwiftUI
 struct HomeMediaView: View {
     @EnvironmentObject private var library: LibraryManager
 
+    var sourceId: UUID? = nil
     let onPlayVideo: (MediaItem) -> Void
     let onOpenPhoto: (MediaItem, [MediaItem]) -> Void
 
@@ -14,7 +15,7 @@ struct HomeMediaView: View {
     @State private var browseMode: BrowseMode = .timeline
 
     private var homeItems: [MediaItem] {
-        library.homeMediaItems
+        library.homeMediaItems(for: sourceId)
     }
 
     private var allPhotos: [MediaItem] {
@@ -48,7 +49,7 @@ struct HomeMediaView: View {
                             .foregroundStyle(.white.opacity(0.32))
                         Text("还没有家庭视频或照片")
                             .font(.headline)
-                        Text("点击右上角「添加源」，将媒体库类型选为「家庭视频与照片」即可按时间轴和相册浏览，全程绝不联网刮削")
+                        Text("点击右上角「添加媒体库」，将分类选为「家庭视频与照片」即可按时间轴和相册浏览，全程绝不联网刮削")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)

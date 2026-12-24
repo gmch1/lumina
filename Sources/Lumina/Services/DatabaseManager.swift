@@ -481,6 +481,22 @@ final class DatabaseManager {
         }
     }
 
+    func allSavedSubtitlePaths() -> Set<String> {
+        queue.sync {
+            var set: Set<String> = []
+            let sql = "SELECT local_path FROM saved_subtitles;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return set }
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let path = columnText(stmt, 0) {
+                    set.insert(path)
+                }
+            }
+            return set
+        }
+    }
+
     func clearAllThumbnailReferences() {
         queue.sync {
             execute("UPDATE media_items SET thumbnail_path = NULL, probe_status = 'pending', thumbnail_version = 0;")
@@ -509,11 +525,14 @@ final class DatabaseManager {
             let items = fetchAllItemsUnsafe().filter { $0.scraperVersion < AppVersions.scraperVersion }
             guard !items.isEmpty else { return 0 }
 
+            let sourceTypes = Dictionary(uniqueKeysWithValues: fetchSourcesUnsafe().map { ($0.id, $0.contentType) })
+
             execute("BEGIN TRANSACTION;")
             defer { execute("COMMIT;") }
 
             for var item in items {
-                let parsed = FilenameParser.parse(relativePath: item.relativePath)
+                let ct = sourceTypes[item.sourceId] ?? .mixed
+                let parsed = FilenameParser.parse(relativePath: item.relativePath, contentType: ct)
                 item.title = parsed.title
                 item.secondaryTitle = parsed.secondaryTitle
                 item.year = parsed.year

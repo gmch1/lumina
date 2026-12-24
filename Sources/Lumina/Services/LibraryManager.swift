@@ -45,9 +45,18 @@ final class LibraryManager: ObservableObject {
 
     /// Private Home Videos & Photos — strictly isolated from cinema scraping & online lookups.
     var homeMediaItems: [MediaItem] {
+        homeMediaItems(for: nil)
+    }
+
+    func homeMediaItems(for sourceId: UUID?) -> [MediaItem] {
         let homeIds = homeMediaSourceIds
         return items
-            .filter { homeIds.contains($0.sourceId) || $0.mediaKind == .photo }
+            .filter { item in
+                if let sourceId {
+                    return item.sourceId == sourceId
+                }
+                return homeIds.contains(item.sourceId) || item.mediaKind == .photo
+            }
             .sorted { ($0.capturedAt ?? $0.modifiedAt) > ($1.capturedAt ?? $1.modifiedAt) }
     }
 
@@ -111,15 +120,16 @@ final class LibraryManager: ObservableObject {
 
     // MARK: - Source Management
 
-    func addLocalSource(url: URL, contentType: LibraryContentType = .mixed) {
+    func addLocalSource(url: URL, name: String = "", contentType: LibraryContentType = .mixed) {
         let didAccess = url.startAccessingSecurityScopedResource()
         let bookmark = try? url.bookmarkData(
             options: [.withSecurityScope],
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
+        let customName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let source = MediaSource(
-            name: url.lastPathComponent,
+            name: customName.isEmpty ? url.lastPathComponent : customName,
             kind: .local,
             contentType: contentType,
             localPath: url.path,
@@ -132,6 +142,23 @@ final class LibraryManager: ObservableObject {
         reloadFromDatabase()
         Task {
             await scanSource(source)
+        }
+    }
+
+    func updateLocalSource(existing: MediaSource, name: String, contentType: LibraryContentType) {
+        var updated = existing
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            updated.name = trimmed
+        }
+        let typeChanged = updated.contentType != contentType
+        updated.contentType = contentType
+        DatabaseManager.shared.saveSource(updated)
+        reloadFromDatabase()
+        if typeChanged {
+            Task {
+                await scanSource(updated)
+            }
         }
     }
 
@@ -565,7 +592,7 @@ final class LibraryManager: ObservableObject {
                 for await (item, probeResult) in group {
                     if Task.isCancelled { break }
                     completed += 1
-                    self.statusBanner = "正在智能抽帧与解析视频参数 (\(completed)/\(total))：\(item.title)"
+                    self.statusBanner = "正在解析媒体与生成封面 (\(completed)/\(total))：\(item.title)"
 
                     if let result = probeResult {
                         DatabaseManager.shared.updateProbeResult(

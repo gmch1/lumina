@@ -76,7 +76,7 @@ struct SubtitleSearchSheet: View {
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("支持 OpenSubtitles & 伪射手（在「设置 ⌘,」中填入免费 Key/Token 即可启用）")
+                        Text("支持 OpenSubtitles 与 伪射手（在「偏好设置 ⌘,」→「字幕服务」填入免费 Key 即可启用）")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

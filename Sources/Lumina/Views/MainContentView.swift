@@ -182,10 +182,8 @@ struct MainContentView: View {
                         Button("增量刷新（仅扫新增/变更）", systemImage: "arrow.clockwise") {
                             Task { await library.scanSource(src) }
                         }
-                        if src.kind.isRemote {
-                            Button("编辑连接信息...", systemImage: "pencil") {
-                                editingSource = src
-                            }
+                        Button("编辑媒体库...", systemImage: "pencil") {
+                            editingSource = src
                         }
                         Button("强制重新刮削与抽帧", systemImage: "sparkles") {
                             library.forceRescrapeSource(src)
@@ -311,7 +309,7 @@ struct MainContentView: View {
                     .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
             }
             .buttonStyle(.plain)
-            .help("存储与缓存设置 (⌘,)")
+            .help("偏好设置 (⌘,)")
             .keyboardShortcut(",", modifiers: .command)
 
             Button {
@@ -333,7 +331,7 @@ struct MainContentView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "plus")
                         .font(.system(size: 12, weight: .semibold))
-                    Text("添加源")
+                    Text("添加媒体库")
                         .font(.callout.weight(.medium))
                 }
                 .padding(.horizontal, 13)
@@ -367,12 +365,15 @@ struct MainContentView: View {
                     || (item.seriesName?.localizedCaseInsensitiveContains(query) ?? false)
                     || item.fileName.localizedCaseInsensitiveContains(query)
             }
-            mediaGrid(title: "搜索结果 (\(matched.count))", items: matched)
+            let matchedVideos = matched.filter { $0.mediaKind != .photo }
+            let matchedPhotos = matched.filter { $0.mediaKind == .photo }
+            searchResultsView(videos: matchedVideos, photos: matchedPhotos)
         } else {
             switch selection ?? .home {
             case .home:
                 HomeView(
                     onAddSource: { showAddSourceSheet = true },
+                    onOpenHomeMedia: { selection = .homeMedia },
                     onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
                     onInspect: { inspectedItem = $0 },
                     onOpenSeries: { selectedSeries = $0 }
@@ -386,6 +387,7 @@ struct MainContentView: View {
 
             case .homeMedia:
                 HomeMediaView(
+                    sourceId: nil,
                     onPlayVideo: { startPlayback($0, fromStart: false) },
                     onOpenPhoto: { photo, all in
                         let idx = all.firstIndex(where: { $0.id == photo.id }) ?? 0
@@ -400,6 +402,7 @@ struct MainContentView: View {
                 let src = library.sources.first(where: { $0.id == srcId })
                 if src?.contentType == .homeMedia {
                     HomeMediaView(
+                        sourceId: srcId,
                         onPlayVideo: { startPlayback($0, fromStart: false) },
                         onOpenPhoto: { photo, all in
                             let idx = all.firstIndex(where: { $0.id == photo.id }) ?? 0
@@ -415,6 +418,73 @@ struct MainContentView: View {
                     )
                 }
             }
+        }
+    }
+
+    private func searchResultsView(videos: [MediaItem], photos: [MediaItem]) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                if videos.isEmpty && photos.isEmpty {
+                    emptySectionView(message: "未找到匹配的影片、剧集或照片")
+                } else {
+                    if !videos.isEmpty {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text("视频 (\(videos.count))")
+                                .font(.system(size: 17, weight: .bold))
+                                .padding(.horizontal, 28)
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
+                                spacing: 24
+                            ) {
+                                ForEach(videos) { item in
+                                    MediaCardView(
+                                        item: item,
+                                        onPlay: { startPlayback(item, fromStart: false) },
+                                        onInspect: { inspectedItem = item },
+                                        onPlayFromStart: { startPlayback(item, fromStart: true) },
+                                        onToggleWatched: { library.toggleWatched(item: item) }
+                                    )
+                                }
+                            }
+                            .padding(.horizontal, 28)
+                        }
+                    }
+
+                    if !photos.isEmpty {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text("照片 (\(photos.count))")
+                                .font(.system(size: 17, weight: .bold))
+                                .padding(.horizontal, 28)
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: 190, maximum: 240), spacing: 14)],
+                                spacing: 16
+                            ) {
+                                ForEach(Array(photos.enumerated()), id: \.element.id) { idx, photo in
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        LocalThumbnailImage(path: photo.thumbnailPath)
+                                            .frame(height: 140)
+                                            .frame(maxWidth: .infinity)
+                                            .clipped()
+                                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(.white.opacity(0.12), lineWidth: 0.8))
+                                        Text(photo.title)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.white.opacity(0.9))
+                                            .lineLimit(1)
+                                    }
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        activePhotoLightbox = (photos, idx)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 28)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 12)
+            .padding(.bottom, 40)
         }
     }
 

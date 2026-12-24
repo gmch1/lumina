@@ -14,7 +14,7 @@ enum PlaybackQuality: String, CaseIterable, Identifiable, Hashable {
     var label: String {
         switch self {
         case .original: return "原画直解"
-        case .timelineFix: return "时间轴修复流（高码原分辨）"
+        case .timelineFix: return "兼容性修复流（重建时间轴）"
         case .q1080High: return "1080p · 12 Mbps"
         case .q1080: return "1080p · 6 Mbps"
         case .q720: return "720p · 3 Mbps"
