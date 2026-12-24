@@ -463,6 +463,7 @@
 
   function mediaCardHTML(item) {
     const badges = [];
+    if (item.isDownloading) badges.push(`<span class="pill downloading">下载中</span>`);
     if (item.resolutionBadge) badges.push(`<span class="pill ${item.resolutionBadge === '4K' ? 'accent' : ''}">${esc(item.resolutionBadge)}</span>`);
     if (item.hdrType) badges.push(`<span class="pill accent">${esc(item.hdrType)}</span>`);
     const watchedDot = item.isWatched ? `<span class="watched-badge" title="已观看">✓</span>` : '';
@@ -472,7 +473,7 @@
     const progress = item.isInProgress ? `<div class="progress-track"><div class="progress-fill" style="width:${Math.max(4, Math.round(item.progress * 100))}%"></div></div>` : '';
     const ep = item.episodeCode ? `<span class="dur-pill">${esc(item.episodeCode)}</span>` : '<span></span>';
     const dur = item.formattedDuration ? `<span class="dur-pill">${esc(item.formattedDuration)}</span>` : '';
-    const subParts = [item.year, item.secondaryTitle || item.videoCodec].filter(Boolean);
+    const subParts = item.isDownloading ? ['下载未完成'] : [item.year, item.secondaryTitle || item.videoCodec].filter(Boolean);
     return `
       <div class="card" data-play-id="${item.id}" data-kind="${item.mediaKind}">
         <div class="card-thumb ${item.thumbUrl ? '' : 'img-ready'}">
@@ -484,7 +485,7 @@
           ${progress}
         </div>
         <div class="card-title">${esc(item.title)}</div>
-        <div class="card-sub">${esc(subParts.join(' · ') || item.formattedFileSize)}</div>
+        <div class="card-sub" ${item.isDownloading ? 'style="color:#f59e0b;"' : ''}>${esc(subParts.join(' · ') || item.formattedFileSize)}</div>
       </div>
     `;
   }
@@ -1153,6 +1154,9 @@
         if (item.mediaKind === 'photo') {
           openPhotoLightbox(item);
         } else {
+          if (item.isDownloading && !confirm('该视频似乎尚未下载完成，播放可能中断或无法打开，仍要尝试播放吗？')) {
+            return;
+          }
           openPlayer(item, fromZero);
         }
       };

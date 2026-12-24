@@ -11,6 +11,7 @@ enum ProbeStatus: String, Codable, Hashable {
     case pending
     case probing
     case done
+    case downloading
     case failed
 }
 
@@ -59,6 +60,10 @@ struct MediaItem: Identifiable, Hashable, Codable {
     var isWatched: Bool
     var lastPlayedAt: Date?
     var addedAt: Date
+
+    var isIncompleteDownload: Bool {
+        probeStatus == .downloading
+    }
 
     static func makeFingerprint(size: Int64, modifiedAt: Date) -> String {
         "\(size)-\(Int(modifiedAt.timeIntervalSince1970))"

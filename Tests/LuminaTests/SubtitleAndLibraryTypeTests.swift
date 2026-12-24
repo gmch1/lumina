@@ -134,4 +134,38 @@ final class SubtitleAndLibraryTypeTests: XCTestCase {
         XCTAssertEqual(nestedListing.folders[0].name, "美食")
         XCTAssertEqual(nestedListing.folders[0].coverThumbnailPath, "/tmp/ramen.jpg")
     }
+
+    func testDownloadCompletenessDetectorCompanionAndZeroHoleSampling() {
+        // 1. Companion BT/download control files
+        let dirFiles: Set<String> = [
+            "movies/demo.mkv",
+            "movies/demo.mkv.aria2",
+            "movies/qb_video.mp4",
+            "movies/qb_video.mp4.!qb",
+            "movies/finished.mkv"
+        ]
+        XCTAssertTrue(DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: "Movies/Demo.mkv", allLowercasePaths: dirFiles))
+        XCTAssertTrue(DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: "Movies/qb_video.mp4", allLowercasePaths: dirFiles))
+        XCTAssertFalse(DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: "Movies/finished.mkv", allLowercasePaths: dirFiles))
+
+        // 2. Valid MKV with EBML header and non-zero payload -> NOT incomplete
+        var validMKV = Data(repeating: 0x5A, count: 400_000)
+        validMKV[0] = 0x1A; validMKV[1] = 0x45; validMKV[2] = 0xDF; validMKV[3] = 0xA3
+        XCTAssertFalse(DownloadCompletenessDetector.isIncompleteVideo(reader: SubtitleTestReader(validMKV), fileName: "good.mkv"))
+
+        // 3. Preallocated BT MKV with 4 KB all-zero hole at 50% -> incomplete!
+        var holeMKV = validMKV
+        let mid = holeMKV.count / 2
+        holeMKV.replaceSubrange(mid..<(mid + 4096), with: Data(repeating: 0x00, count: 4096))
+        XCTAssertTrue(DownloadCompletenessDetector.isIncompleteVideo(reader: SubtitleTestReader(holeMKV), fileName: "bt_hole.mkv"))
+
+        // 4. MKV missing EBML header -> incomplete!
+        let badHeadMKV = Data(repeating: 0x5A, count: 400_000)
+        XCTAssertTrue(DownloadCompletenessDetector.isIncompleteVideo(reader: SubtitleTestReader(badHeadMKV), fileName: "bad_head.mkv"))
+
+        // 5. Valid MP4 with ftyp atom -> NOT incomplete
+        var validMP4 = Data(repeating: 0x3C, count: 400_000)
+        validMP4.replaceSubrange(4..<8, with: Data("ftyp".utf8))
+        XCTAssertFalse(DownloadCompletenessDetector.isIncompleteVideo(reader: SubtitleTestReader(validMP4), fileName: "good.mp4"))
+    }
 }

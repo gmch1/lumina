@@ -15,6 +15,85 @@ struct MediaProbeResult {
     let timelineIssue: String?
     let capturedAt: Date?
     let cameraModel: String?
+    var isIncompleteDownload: Bool = false
+}
+
+/// Detects unfinished / BitTorrent preallocated video downloads with minimal I/O:
+/// 1. Companion control files (`.aria2`, `.!qB`, `.part`, `.xltd`, `.td`, `.bc!`, etc.) — 0 extra I/O.
+/// 2. 5-point 4 KB sampling (head, 25%, 50%, 75%, tail = 20 KB total, <10ms on LAN) checking for
+///    all-zero preallocated BT holes and missing MKV/MP4 container headers.
+enum DownloadCompletenessDetector {
+    private static let companionSuffixes = [
+        ".aria2", ".!qb", ".part", ".xltd", ".xltd.cfg",
+        ".td", ".td.cfg", ".bc!", ".download", ".crdownload", ".tmp"
+    ]
+
+    /// True if a BitTorrent / download-manager control file exists beside `relativePath`.
+    static func hasDownloadingCompanion(relativePath: String, allLowercasePaths: Set<String>) -> Bool {
+        let lower = relativePath.replacingOccurrences(of: "\\", with: "/").lowercased()
+        for suffix in companionSuffixes {
+            if allLowercasePaths.contains(lower + suffix) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Fast multi-point 4 KB sampling to catch preallocated BT files containing all-zero holes
+    /// or missing container headers before spawning ffprobe/ffmpeg.
+    static func isIncompleteVideo(reader: RandomAccessByteReader, fileName: String, sampleCount: Int = 5) -> Bool {
+        let total = reader.totalSize
+        let chunkSize = 4096
+        guard total >= Int64(256 * 1024) else { return false }
+
+        let offsets: [Int64]
+        if sampleCount <= 3 {
+            offsets = [0, total / 2, max(0, total - Int64(chunkSize))]
+        } else {
+            offsets = [
+                0,
+                total / 4,
+                total / 2,
+                (total * 3) / 4,
+                max(0, total - Int64(chunkSize))
+            ]
+        }
+
+        let ext = URL(fileURLWithPath: fileName).pathExtension.lowercased()
+        for (idx, offset) in offsets.enumerated() {
+            guard let data = reader.read(at: offset, count: chunkSize), data.count >= 512 else {
+                continue
+            }
+            // Normal compressed video entropy never produces a continuous 4 KB block of 0x00 bytes
+            if isAllZero(data) {
+                return true
+            }
+            // Validate container magic bytes on head block (offset 0)
+            if idx == 0 && data.count >= 16 {
+                if (ext == "mkv" || ext == "webm") {
+                    if !(data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3) {
+                        return true
+                    }
+                } else if (ext == "mp4" || ext == "m4v" || ext == "mov") {
+                    let atomType = String(bytes: data[4..<8], encoding: .ascii) ?? ""
+                    let validAtoms: Set<String> = ["ftyp", "moov", "mdat", "wide", "free", "skip", "pnot"]
+                    if !validAtoms.contains(atomType) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func isAllZero(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            for b in raw where b != 0 {
+                return false
+            }
+            return true
+        }
+    }
 }
 
 enum MediaProbeService {
@@ -84,6 +163,33 @@ enum MediaProbeService {
         remoteAccess: (RemoteSourceAccess, String, Int64)? = nil,
         isPrivate: Bool = false
     ) -> MediaProbeResult? {
+        // Fast pre-check (~5-10ms): detect preallocated BT / unfinished downloads before spawning ffprobe/ffmpeg
+        if !fileName.isEmpty {
+            let reader: RandomAccessByteReader?
+            let samples: Int
+            if let (access, relPath, knownSize) = remoteAccess {
+                reader = access.makeByteReader(relativePath: relPath, knownFileSize: knownSize > 0 ? knownSize : nil)
+                switch access {
+                case .webdav, .ftp: samples = 3
+                default: samples = 5
+                }
+            } else if !input.hasPrefix("http://") && !input.hasPrefix("https://") {
+                reader = LocalFileByteReader(path: input)
+                samples = 5
+            } else {
+                reader = nil
+                samples = 5
+            }
+            if let reader, DownloadCompletenessDetector.isIncompleteVideo(reader: reader, fileName: fileName, sampleCount: samples) {
+                return MediaProbeResult(
+                    duration: 0, width: 0, height: 0,
+                    videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
+                    thumbnailPath: nil, needsTimelineFix: false, timelineIssue: nil,
+                    capturedAt: nil, cameraModel: nil, isIncompleteDownload: true
+                )
+            }
+        }
+
         guard let probeData = runProcess(
             executable: ffprobePath,
             arguments: [

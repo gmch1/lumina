@@ -787,7 +787,9 @@ final class DatabaseManager {
                         : old.fileFingerprint
                     let unchanged = (oldFp == fp)
                     let thumbStillExists = old.thumbnailPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
-                    let keepProbe = unchanged && old.probeStatus == .done && thumbStillExists && old.thumbnailVersion >= AppVersions.thumbnailVersion
+                    let isMarkedDownloading = (item.probeStatus == .downloading)
+                    let keepProbe = !isMarkedDownloading && unchanged && old.probeStatus == .done && thumbStillExists && old.thumbnailVersion >= AppVersions.thumbnailVersion
+                    let nextStatus: ProbeStatus = isMarkedDownloading ? .downloading : (keepProbe ? .done : .pending)
 
                     item = MediaItem(
                         id: old.id,
@@ -805,15 +807,15 @@ final class DatabaseManager {
                         seasonNumber: item.seasonNumber,
                         episodeNumber: item.episodeNumber,
                         qualityTags: item.qualityTags,
-                        duration: keepProbe ? old.duration : (unchanged ? old.duration : 0),
-                        width: keepProbe ? old.width : (unchanged ? old.width : 0),
-                        height: keepProbe ? old.height : (unchanged ? old.height : 0),
-                        videoCodec: keepProbe ? old.videoCodec : (unchanged ? old.videoCodec : nil),
-                        audioCodec: keepProbe ? old.audioCodec : (unchanged ? old.audioCodec : nil),
-                        frameRate: keepProbe ? old.frameRate : (unchanged ? old.frameRate : nil),
-                        hdrType: keepProbe ? old.hdrType : (unchanged ? old.hdrType : nil),
+                        duration: keepProbe ? old.duration : (unchanged && !isMarkedDownloading ? old.duration : 0),
+                        width: keepProbe ? old.width : (unchanged && !isMarkedDownloading ? old.width : 0),
+                        height: keepProbe ? old.height : (unchanged && !isMarkedDownloading ? old.height : 0),
+                        videoCodec: keepProbe ? old.videoCodec : (unchanged && !isMarkedDownloading ? old.videoCodec : nil),
+                        audioCodec: keepProbe ? old.audioCodec : (unchanged && !isMarkedDownloading ? old.audioCodec : nil),
+                        frameRate: keepProbe ? old.frameRate : (unchanged && !isMarkedDownloading ? old.frameRate : nil),
+                        hdrType: keepProbe ? old.hdrType : (unchanged && !isMarkedDownloading ? old.hdrType : nil),
                         thumbnailPath: keepProbe ? old.thumbnailPath : nil,
-                        probeStatus: keepProbe ? .done : .pending,
+                        probeStatus: nextStatus,
                         needsTimelineFix: keepProbe ? old.needsTimelineFix : false,
                         timelineIssue: keepProbe ? old.timelineIssue : nil,
                         capturedAt: keepProbe ? old.capturedAt : item.capturedAt,

@@ -174,11 +174,11 @@ final class LibraryManager: ObservableObject {
     }
 
     var heroItem: MediaItem? {
-        if let cw = continueWatchingItems.first { return cw }
-        if let withThumb = recentlyAddedItems.first(where: { $0.thumbnailPath != nil }) {
+        if let cw = continueWatchingItems.first(where: { !$0.isIncompleteDownload }) { return cw }
+        if let withThumb = recentlyAddedItems.first(where: { $0.thumbnailPath != nil && !$0.isIncompleteDownload }) {
             return withThumb
         }
-        return recentlyAddedItems.first
+        return recentlyAddedItems.first(where: { !$0.isIncompleteDownload }) ?? recentlyAddedItems.first
     }
 
     func items(for sourceId: UUID) -> [MediaItem] {
@@ -551,6 +551,8 @@ final class LibraryManager: ObservableObject {
     }
 
     /// Space-agnostic scanner shared by Mac UI (`LibraryManager`) and Web API (`RemoteWebServer`).
+    /// Also detects BitTorrent / download-manager companion marker files (`.aria2`, `.!qB`, `.part`, `.xltd`, etc.)
+    /// in the same pass with zero extra I/O and tags matching items as `.downloading`.
     static func scanItems(for source: MediaSource, access: RemoteSourceAccess) async throws -> [MediaItem] {
         try await Task.detached(priority: .userInitiated) {
             let includePhotos = (source.contentType == .homeMedia)
@@ -565,35 +567,50 @@ final class LibraryManager: ObservableObject {
                 ) else {
                     return []
                 }
-                var results: [MediaItem] = []
                 let basePrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+                var allLowerPaths: Set<String> = []
+                var mediaCandidates: [(relPath: String, name: String, size: Int64, modifiedAt: Date)] = []
+
                 while let fileURL = enumerator.nextObject() as? URL {
                     guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
                           values.isRegularFile == true else { continue }
                     let name = fileURL.lastPathComponent
-                    guard FilenameParser.isVideoFile(name) || (includePhotos && FilenameParser.isPhotoFile(name)) else { continue }
                     let relPath = fileURL.path.hasPrefix(basePrefix) ? String(fileURL.path.dropFirst(basePrefix.count)) : name
-                    let parsed = FilenameParser.parse(relativePath: relPath, contentType: source.contentType)
-                    results.append(MediaItem(
-                        id: UUID(), sourceId: source.id, relativePath: relPath, fileName: name,
-                        fileSize: Int64(values.fileSize ?? 0), modifiedAt: values.contentModificationDate ?? Date(),
+                    allLowerPaths.insert(relPath.lowercased())
+                    if FilenameParser.isVideoFile(name) || (includePhotos && FilenameParser.isPhotoFile(name)) {
+                        mediaCandidates.append((relPath, name, Int64(values.fileSize ?? 0), values.contentModificationDate ?? Date()))
+                    }
+                }
+
+                return mediaCandidates.map { c in
+                    let parsed = FilenameParser.parse(relativePath: c.relPath, contentType: source.contentType)
+                    let isDownloading = DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: c.relPath, allLowercasePaths: allLowerPaths)
+                    return MediaItem(
+                        id: UUID(), sourceId: source.id, relativePath: c.relPath, fileName: c.name,
+                        fileSize: c.size, modifiedAt: c.modifiedAt,
                         title: parsed.title, secondaryTitle: parsed.secondaryTitle, year: parsed.year,
                         mediaKind: parsed.mediaKind, seriesName: parsed.seriesName, seriesKey: parsed.seriesKey,
                         seasonNumber: parsed.seasonNumber, episodeNumber: parsed.episodeNumber,
                         qualityTags: parsed.qualityTags, duration: 0, width: 0, height: 0,
                         videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
-                        thumbnailPath: nil, probeStatus: .pending, playbackPosition: 0,
+                        thumbnailPath: nil, probeStatus: isDownloading ? .downloading : .pending, playbackPosition: 0,
                         isWatched: false, lastPlayedAt: nil, addedAt: Date()
-                    ))
+                    )
                 }
-                return results
             case .smb, .webdav, .ftp, .nfs:
                 let entries = try access.listFilesRecursive()
-                var results: [MediaItem] = []
+                var allLowerPaths: Set<String> = []
+                var mediaEntries: [SMBFileEntry] = []
                 for entry in entries where !entry.isDirectory {
-                    guard FilenameParser.isVideoFile(entry.name) || (includePhotos && FilenameParser.isPhotoFile(entry.name)) else { continue }
+                    allLowerPaths.insert(entry.relativePath.replacingOccurrences(of: "\\", with: "/").lowercased())
+                    if FilenameParser.isVideoFile(entry.name) || (includePhotos && FilenameParser.isPhotoFile(entry.name)) {
+                        mediaEntries.append(entry)
+                    }
+                }
+                return mediaEntries.map { entry in
                     let parsed = FilenameParser.parse(relativePath: entry.relativePath, contentType: source.contentType)
-                    results.append(MediaItem(
+                    let isDownloading = DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: entry.relativePath, allLowercasePaths: allLowerPaths)
+                    return MediaItem(
                         id: UUID(), sourceId: source.id, relativePath: entry.relativePath, fileName: entry.name,
                         fileSize: entry.size, modifiedAt: entry.modifiedAt,
                         title: parsed.title, secondaryTitle: parsed.secondaryTitle, year: parsed.year,
@@ -601,126 +618,22 @@ final class LibraryManager: ObservableObject {
                         seasonNumber: parsed.seasonNumber, episodeNumber: parsed.episodeNumber,
                         qualityTags: parsed.qualityTags, duration: 0, width: 0, height: 0,
                         videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
-                        thumbnailPath: nil, probeStatus: .pending, playbackPosition: 0,
+                        thumbnailPath: nil, probeStatus: isDownloading ? .downloading : .pending, playbackPosition: 0,
                         isWatched: false, lastPlayedAt: nil, addedAt: Date()
-                    ))
+                    )
                 }
-                return results
             }
         }.value
     }
 
     private func scanLocalSource(_ source: MediaSource) async throws -> [MediaItem] {
         guard let rootPath = source.localPath else { return [] }
-        return await Task.detached(priority: .userInitiated) {
-            let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true)
-            let fm = FileManager.default
-            guard let enumerator = fm.enumerator(
-                at: rootURL,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) else {
-                return []
-            }
-
-            var results: [MediaItem] = []
-            let basePrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
-
-            let includePhotos = (source.contentType == .homeMedia)
-            while let fileURL = enumerator.nextObject() as? URL {
-                guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
-                      values.isRegularFile == true else { continue }
-                let name = fileURL.lastPathComponent
-                let isSupported = FilenameParser.isVideoFile(name) || (includePhotos && FilenameParser.isPhotoFile(name))
-                guard isSupported else { continue }
-
-                let relPath = fileURL.path.hasPrefix(basePrefix)
-                    ? String(fileURL.path.dropFirst(basePrefix.count))
-                    : name
-                let parsed = FilenameParser.parse(relativePath: relPath, contentType: source.contentType)
-
-                results.append(
-                    MediaItem(
-                        id: UUID(),
-                        sourceId: source.id,
-                        relativePath: relPath,
-                        fileName: name,
-                        fileSize: Int64(values.fileSize ?? 0),
-                        modifiedAt: values.contentModificationDate ?? Date(),
-                        title: parsed.title,
-                        secondaryTitle: parsed.secondaryTitle,
-                        year: parsed.year,
-                        mediaKind: parsed.mediaKind,
-                        seriesName: parsed.seriesName,
-                        seriesKey: parsed.seriesKey,
-                        seasonNumber: parsed.seasonNumber,
-                        episodeNumber: parsed.episodeNumber,
-                        qualityTags: parsed.qualityTags,
-                        duration: 0,
-                        width: 0,
-                        height: 0,
-                        videoCodec: nil,
-                        audioCodec: nil,
-                        frameRate: nil,
-                        hdrType: nil,
-                        thumbnailPath: nil,
-                        probeStatus: .pending,
-                        playbackPosition: 0,
-                        isWatched: false,
-                        lastPlayedAt: nil,
-                        addedAt: Date()
-                    )
-                )
-            }
-            return results
-        }.value
+        return try await Self.scanItems(for: source, access: .local(rootPath: rootPath))
     }
 
     private func scanRemoteSource(_ source: MediaSource) async throws -> [MediaItem] {
         guard let access = remoteAccess(for: source) else { return [] }
-        return try await Task.detached(priority: .userInitiated) {
-            let entries = try access.listFilesRecursive()
-            let includePhotos = (source.contentType == .homeMedia)
-            var results: [MediaItem] = []
-            for entry in entries where !entry.isDirectory {
-                let isSupported = FilenameParser.isVideoFile(entry.name) || (includePhotos && FilenameParser.isPhotoFile(entry.name))
-                guard isSupported else { continue }
-                let parsed = FilenameParser.parse(relativePath: entry.relativePath, contentType: source.contentType)
-                results.append(
-                    MediaItem(
-                        id: UUID(),
-                        sourceId: source.id,
-                        relativePath: entry.relativePath,
-                        fileName: entry.name,
-                        fileSize: entry.size,
-                        modifiedAt: entry.modifiedAt,
-                        title: parsed.title,
-                        secondaryTitle: parsed.secondaryTitle,
-                        year: parsed.year,
-                        mediaKind: parsed.mediaKind,
-                        seriesName: parsed.seriesName,
-                        seriesKey: parsed.seriesKey,
-                        seasonNumber: parsed.seasonNumber,
-                        episodeNumber: parsed.episodeNumber,
-                        qualityTags: parsed.qualityTags,
-                        duration: 0,
-                        width: 0,
-                        height: 0,
-                        videoCodec: nil,
-                        audioCodec: nil,
-                        frameRate: nil,
-                        hdrType: nil,
-                        thumbnailPath: nil,
-                        probeStatus: .pending,
-                        playbackPosition: 0,
-                        isWatched: false,
-                        lastPlayedAt: nil,
-                        addedAt: Date()
-                    )
-                )
-            }
-            return results
-        }.value
+        return try await Self.scanItems(for: source, access: access)
     }
 
     // MARK: - Stage 2: Background Throttled Metadata Probe & Smart Thumbnailing
@@ -728,6 +641,7 @@ final class LibraryManager: ObservableObject {
     func startBackgroundProbing() {
         probeTask?.cancel()
         let pending = items.filter { item in
+            if item.probeStatus == .downloading { return false }
             let thumbExists = item.thumbnailPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
             return item.probeStatus == .pending
                 || item.thumbnailVersion < AppVersions.thumbnailVersion
@@ -818,7 +732,7 @@ final class LibraryManager: ObservableObject {
                             frameRate: result.frameRate,
                             hdrType: result.hdrType,
                             thumbnailPath: result.thumbnailPath,
-                            status: .done,
+                            status: result.isIncompleteDownload ? .downloading : .done,
                             needsTimelineFix: result.needsTimelineFix,
                             timelineIssue: result.timelineIssue,
                             capturedAt: result.capturedAt,

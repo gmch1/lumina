@@ -481,6 +481,7 @@
   }
   .pill.accent { background: rgba(255,255,255,0.94); color: #000; border-color: transparent; }
   .pill.cyan { background: var(--accent); color: #fff; border-color: transparent; }
+  .pill.downloading { background: rgba(245, 158, 11, 0.94); color: #000; border-color: transparent; }
   .hero-title {
     font-size: var(--fs-hero);
     font-weight: 800;

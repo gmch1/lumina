@@ -97,6 +97,7 @@ struct MediaCardView: View {
     var onToggleWatched: (() -> Void)? = nil
 
     @State private var isHovered = false
+    @State private var confirmPlayIncomplete = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -116,6 +117,18 @@ struct MediaCardView: View {
                 // Top row: resolution / HDR pills + subtle hover info icon
                 VStack {
                     HStack(spacing: 5) {
+                        if item.isIncompleteDownload {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("下载中")
+                                    .font(LuminaUI.Font.micro)
+                            }
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.95), in: Capsule())
+                        }
                         if let res = item.resolutionBadge {
                             TechPill(text: res, accent: res == "4K")
                         }
@@ -220,15 +233,20 @@ struct MediaCardView: View {
                     .lineLimit(1)
 
                 HStack(spacing: 5) {
-                    if let year = item.year {
-                        Text(String(year))
-                    }
-                    if let secondary = item.secondaryTitle {
-                        Text("· \(secondary)")
-                    } else if let codec = item.videoCodec {
-                        Text("· \(codec)")
-                    } else if !item.qualityTags.isEmpty {
-                        Text("· \(item.qualityTags.prefix(2).joined(separator: " "))")
+                    if item.isIncompleteDownload {
+                        Text("下载未完成")
+                            .foregroundStyle(Color.orange.opacity(0.9))
+                    } else {
+                        if let year = item.year {
+                            Text(String(year))
+                        }
+                        if let secondary = item.secondaryTitle {
+                            Text("· \(secondary)")
+                        } else if let codec = item.videoCodec {
+                            Text("· \(codec)")
+                        } else if !item.qualityTags.isEmpty {
+                            Text("· \(item.qualityTags.prefix(2).joined(separator: " "))")
+                        }
                     }
                 }
                 .font(.caption)
@@ -242,7 +260,17 @@ struct MediaCardView: View {
             isHovered = hovering
         }
         .onTapGesture {
-            onPlay()
+            if item.isIncompleteDownload {
+                confirmPlayIncomplete = true
+            } else {
+                onPlay()
+            }
+        }
+        .confirmationDialog("该视频可能尚未下载完成", isPresented: $confirmPlayIncomplete) {
+            Button("仍要尝试播放") { onPlay() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("检测到该文件仍在下载中或存在未写入数据块，播放可能中断或无法打开。下载完成后点刷新即可自动生成封面。")
         }
         .contextMenu {
             Button(item.isInProgress ? "继续播放" : "立即播放", systemImage: "play.fill", action: onPlay)
@@ -263,6 +291,7 @@ struct SeriesCardView: View {
     let series: SeriesGroup
     let onOpen: () -> Void
     @State private var isHovered = false
+    @State private var confirmPlayIncomplete = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

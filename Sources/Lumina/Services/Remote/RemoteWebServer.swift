@@ -626,9 +626,9 @@ final class RemoteWebServer: ObservableObject {
         }
 
         var heroItem: MediaItem? {
-            if let cw = continueWatchingItems.first { return cw }
-            if let withThumb = recentlyAddedItems.first(where: { $0.thumbnailPath != nil }) { return withThumb }
-            return recentlyAddedItems.first
+            if let cw = continueWatchingItems.first(where: { !$0.isIncompleteDownload }) { return cw }
+            if let withThumb = recentlyAddedItems.first(where: { $0.thumbnailPath != nil && !$0.isIncompleteDownload }) { return withThumb }
+            return recentlyAddedItems.first(where: { !$0.isIncompleteDownload }) ?? recentlyAddedItems.first
         }
 
         func items(for sourceId: UUID) -> [MediaItem] {
@@ -837,7 +837,7 @@ final class RemoteWebServer: ObservableObject {
         let isPriv = context.isPrivate
 
         if method == "GET" && segments == ["library"] {
-            let etag = "\"lib-v2-\(isPriv ? "p" : "n")-\(snap.dataVersion)\""
+            let etag = "\"lib-v3-\(isPriv ? "p" : "n")-\(snap.dataVersion)\""
             if !isPriv && ifNoneMatch == etag {
                 sendNotModified(connection, etag: etag, cacheControl: "no-cache")
                 return
@@ -1571,7 +1571,8 @@ final class RemoteWebServer: ObservableObject {
                 db.updateProbeResult(
                     itemId: item.id, duration: result.duration, width: result.width, height: result.height,
                     videoCodec: result.videoCodec, audioCodec: result.audioCodec, frameRate: result.frameRate,
-                    hdrType: result.hdrType, thumbnailPath: result.thumbnailPath, status: .done,
+                    hdrType: result.hdrType, thumbnailPath: result.thumbnailPath,
+                    status: result.isIncompleteDownload ? .downloading : .done,
                     needsTimelineFix: result.needsTimelineFix, timelineIssue: result.timelineIssue,
                     capturedAt: result.capturedAt, cameraModel: result.cameraModel
                 )
@@ -1614,6 +1615,7 @@ final class RemoteWebServer: ObservableObject {
                 "progress": item.progress,
                 "isInProgress": item.isInProgress,
                 "isWatched": item.isWatched,
+                "isDownloading": item.isIncompleteDownload,
                 "hasThumbnail": item.thumbnailPath != nil,
                 "thumbUrl": item.thumbnailPath != nil ? thumbURL(for: item.id) : "",
                 "technicalBadges": item.technicalBadges,
