@@ -12,7 +12,8 @@ struct AddSourceSheet: View {
         self.editingSource = editingSource
     }
 
-    private let protocolTabs: [SourceKind] = [.smb, .webdav, .ftps, .ftp, .nfs, .local]
+    private let primaryTabs: [SourceKind] = [.smb, .webdav, .local]
+    private let moreProtocols: [SourceKind] = [.ftps, .ftp, .nfs]
 
     @State private var selectedKind: SourceKind = .smb
     @State private var contentType: LibraryContentType = .mixed
@@ -62,30 +63,9 @@ struct AddSourceSheet: View {
             .padding(.bottom, 16)
 
             if editingSource == nil {
-                Picker("", selection: $selectedKind) {
-                    ForEach(protocolTabs) { kind in
-                        Text(kind.shortBadge).tag(kind)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 24)
-                .padding(.bottom, 18)
-                .onChange(of: selectedKind) { oldKind, newKind in
-                    errorMessage = nil
-                    let oldDefault = "\(oldKind.defaultPort)"
-                    if portText.isEmpty || portText == oldDefault || portText == "80" || portText == "443" {
-                        if newKind == .webdav {
-                            portText = useTLS ? "5006" : "5005"
-                        } else if newKind != .local {
-                            portText = "\(newKind.defaultPort)"
-                        }
-                    }
-                    if newKind == .ftps || newKind == .webdav {
-                        useTLS = true
-                    } else if newKind == .ftp {
-                        useTLS = false
-                    }
-                }
+                protocolSelectorBar
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 18)
             }
 
             Divider().opacity(0.25)
@@ -137,6 +117,91 @@ struct AddSourceSheet: View {
             }
         }
         .onDisappear { bonjour.stop() }
+    }
+
+    private var protocolSelectorBar: some View {
+        HStack(spacing: 6) {
+            ForEach(primaryTabs) { kind in
+                let isSelected = (selectedKind == kind)
+                Button {
+                    selectProtocol(kind)
+                } label: {
+                    Text(kind == .local ? "本地文件夹" : kind.shortBadge)
+                        .font(.callout.weight(isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? .white : .white.opacity(0.68))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(
+                            isSelected ? Color.white.opacity(0.18) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+
+            let isMoreSelected = moreProtocols.contains(selectedKind)
+            Menu {
+                ForEach(moreProtocols) { kind in
+                    Button {
+                        selectProtocol(kind)
+                    } label: {
+                        HStack {
+                            Text(moreProtocolLabel(kind))
+                            if selectedKind == kind {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(isMoreSelected ? selectedKind.shortBadge : "更多协议")
+                        .font(.callout.weight(isMoreSelected ? .semibold : .medium))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundStyle(isMoreSelected ? .white : .white.opacity(0.68))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(
+                    isMoreSelected ? Color.white.opacity(0.18) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+        }
+        .padding(3)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(.white.opacity(0.1), lineWidth: 0.7))
+    }
+
+    private func moreProtocolLabel(_ kind: SourceKind) -> String {
+        switch kind {
+        case .ftps: return "FTPS（TLS 加密）"
+        case .ftp: return "FTP"
+        case .nfs: return "NFS（免挂载）"
+        default: return kind.shortBadge
+        }
+    }
+
+    private func selectProtocol(_ newKind: SourceKind) {
+        let oldKind = selectedKind
+        selectedKind = newKind
+        errorMessage = nil
+        let oldDefault = "\(oldKind.defaultPort)"
+        if portText.isEmpty || portText == oldDefault || portText == "80" || portText == "443" || portText == "5006" || portText == "5005" {
+            if newKind == .webdav {
+                portText = useTLS ? "5006" : "5005"
+            } else if newKind != .local {
+                portText = "\(newKind.defaultPort)"
+            }
+        }
+        if newKind == .ftps || newKind == .webdav {
+            useTLS = true
+        } else if newKind == .ftp {
+            useTLS = false
+        }
     }
 
     private var headerSubtitle: String {
