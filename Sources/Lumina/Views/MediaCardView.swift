@@ -149,10 +149,12 @@ struct MediaCardView: View {
                             .help("查看影片详情")
                             .transition(.opacity)
                         } else if item.isWatched {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: LuminaUI.Icon.sm + 2))
-                                .foregroundStyle(.white.opacity(0.9))
-                                .shadow(radius: 4)
+                            Text("已看")
+                                .font(LuminaUI.Font.micro)
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Color.green.opacity(0.86), in: RoundedRectangle(cornerRadius: LuminaUI.Radius.xs, style: .continuous))
                         }
                     }
                     .padding(10)

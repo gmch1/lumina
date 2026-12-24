@@ -473,7 +473,7 @@
     if (item.isDownloading) badges.push(`<span class="pill downloading">下载中</span>`);
     if (item.resolutionBadge) badges.push(`<span class="pill ${item.resolutionBadge === '4K' ? 'accent' : ''}">${esc(item.resolutionBadge)}</span>`);
     if (item.hdrType) badges.push(`<span class="pill accent">${esc(item.hdrType)}</span>`);
-    const watchedDot = item.isWatched ? `<span class="watched-badge" title="已观看">✓</span>` : '';
+    const watchedDot = item.isWatched ? `<span class="watched-badge">已看</span>` : '';
     const moreBtn = item.mediaKind !== 'photo'
       ? `<button class="card-more-btn" type="button" data-more-id="${item.id}" title="更多操作" aria-label="更多操作"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>`
       : '';

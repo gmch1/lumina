@@ -753,15 +753,14 @@
   .card-more-btn:focus-visible { opacity: 1; }
   .card-more-btn:hover { background: rgba(255,255,255,0.22); }
   .watched-badge {
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    background: rgba(34, 197, 94, 0.92);
+    font-size: var(--fs-micro);
+    font-weight: 700;
+    padding: 3px 7px;
+    border-radius: var(--r-xs);
+    background: rgba(34, 197, 94, 0.85);
     color: #052e16;
-    display: inline-grid;
-    place-items: center;
-    font-size: 10px;
-    font-weight: 800;
+    line-height: 1.15;
+    white-space: nowrap;
   }
   .card-vignette {
     position: absolute;
