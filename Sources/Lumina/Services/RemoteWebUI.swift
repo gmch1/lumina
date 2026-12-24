@@ -27,6 +27,7 @@ enum RemoteWebUI {
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     height: 100%;
+    color-scheme: dark;
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Segoe UI", Roboto, sans-serif;
@@ -677,12 +678,11 @@ enum RemoteWebUI {
         <div class="player-subtitle" id="playerMeta"></div>
       </div>
       <select class="hud-select" id="qualitySelect" title="画质与码率">
-        <option value="auto">自动兼容 · 1080p 6M</option>
+        <option value="original" selected>原画</option>
         <option value="1080p_12m">1080p · 12 Mbps</option>
         <option value="1080p_6m">1080p · 6 Mbps</option>
         <option value="720p_3m">720p · 3 Mbps</option>
         <option value="480p_1.5m">480p · 1.5 Mbps</option>
-        <option value="direct">原画直连 (仅支持 MP4)</option>
       </select>
       <select class="hud-select" id="subtitleSelect" title="字幕">
         <option value="-1">字幕：关闭</option>
@@ -1021,7 +1021,7 @@ enum RemoteWebUI {
     $('nextEpBtn').style.display = nextEp ? 'inline-block' : 'none';
     $('nextEpBtn').onclick = () => nextEp && openPlayer(nextEp, false);
 
-    $('qualitySelect').value = item.directPlayable ? 'direct' : 'auto';
+    $('qualitySelect').value = 'original';
     const startAt = (!fromZero && item.isInProgress) ? Math.floor(item.playbackPosition) : 0;
 
     // Fetch available subtitles asynchronously
@@ -1044,13 +1044,26 @@ enum RemoteWebUI {
     const item = state.playingItem;
     if (!item) return;
     const q = $('qualitySelect').value;
-    const useDirect = (q === 'direct' && item.directPlayable);
+    const useDirect = (q === 'original' && item.directPlayable);
+    const useRemux = (q === 'original' && !useDirect && item.remuxable);
     state.isTranscoded = !useDirect;
     state.streamOffset = useDirect ? 0 : Math.max(0, seconds);
 
     $('playerLoading').classList.add('show');
-    $('playerLoadingText').textContent = useDirect ? '正在缓冲原画直连流...' : '正在由 Mac VideoToolbox 硬件实时转码...';
-    $('streamModeHint').textContent = useDirect ? '原画直连 (Direct Play)' : `Mac 硬件转码 (${q === 'auto' ? '1080p 6M' : q})`;
+    if (useDirect) {
+      $('playerLoadingText').textContent = '正在加载原画流...';
+      $('streamModeHint').textContent = '原画直连';
+    } else if (useRemux) {
+      $('playerLoadingText').textContent = '正在无损封装原画视频流...';
+      $('streamModeHint').textContent = '原画无损封装';
+    } else if (q === 'original') {
+      $('playerLoadingText').textContent = '正在由 Mac 硬件无损高码转码...';
+      $('streamModeHint').textContent = '原画 · Mac 硬件转码';
+    } else {
+      const labelMap = { '1080p_12m': '1080p 12M', '1080p_6m': '1080p 6M', '720p_3m': '720p 3M', '480p_1.5m': '480p 1.5M' };
+      $('playerLoadingText').textContent = '正在由 Mac 硬件实时转码...';
+      $('streamModeHint').textContent = `${labelMap[q] || q} · Mac 硬件转码`;
+    }
 
     // Remove existing text tracks
     videoEl.querySelectorAll('track').forEach(t => t.remove());

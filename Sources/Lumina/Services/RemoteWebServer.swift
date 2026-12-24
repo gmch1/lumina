@@ -730,7 +730,10 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        // GET/HEAD /api/transcode/<itemId>.mp4?ss=<sec>&q=<quality> — hardware VideoToolbox Fragmented MP4 for universal browser playback!
+        // GET/HEAD /api/transcode/<itemId>.mp4?ss=<sec>&q=<quality>
+        // Supports:
+        //  - q=original: zero-loss video Remux (-c:v copy + AAC) for H.264 MKV, or full original-res (up to 4K 25M) VideoToolbox HW transcode!
+        //  - q=1080p_12m / 1080p_6m / 720p_3m / 480p_1.5m: VideoToolbox HW bitrate transcode.
         if (method == "GET" || method == "HEAD") && segments.count == 2 && segments[0] == "transcode" {
             let idPart = segments[1].components(separatedBy: ".").first ?? segments[1]
             guard let itemId = UUID(uuidString: idPart),
@@ -741,14 +744,19 @@ final class RemoteWebServer: ObservableObject {
                 return
             }
             let startSec = max(0, Double(queryItems.first(where: { $0.name == "ss" })?.value ?? "0") ?? 0)
-            let qualityParam = queryItems.first(where: { $0.name == "q" })?.value ?? "1080p_6m"
+            let qualityParam = queryItems.first(where: { $0.name == "q" })?.value ?? "original"
+            let canRemuxVideo = (qualityParam == "original") && Self.isBrowserVideoRemuxable(item: item)
+
             let (maxH, bitrateKbps): (Int, Int) = {
                 switch qualityParam {
+                case "original", "auto":
+                    let is4K = item.height >= 2000 || item.width >= 3800
+                    return is4K ? (2160, 25000) : (1080, 16000)
                 case "1080p_12m": return (1080, 12000)
-                case "1080p_6m", "auto": return (1080, 6000)
+                case "1080p_6m": return (1080, 6000)
                 case "720p_3m": return (720, 3000)
                 case "480p_1.5m": return (480, 1500)
-                default: return (1080, 6000)
+                default: return (1080, 12000)
                 }
             }()
             let isHTTPInput = inputSource.hasPrefix("http://")
@@ -757,6 +765,7 @@ final class RemoteWebServer: ObservableObject {
                     method: method,
                     inputArg: inputSource,
                     isHTTPInput: isHTTPInput,
+                    remuxVideoCopy: canRemuxVideo,
                     maxHeight: maxH,
                     bitrateKbps: bitrateKbps,
                     startSeconds: startSec,
@@ -778,6 +787,7 @@ final class RemoteWebServer: ObservableObject {
         func serializeItem(_ item: MediaItem) -> [String: Any] {
             let src = sourceMap[item.sourceId]
             let directPlayable = Self.isBrowserDirectPlayable(item: item)
+            let remuxable = !directPlayable && Self.isBrowserVideoRemuxable(item: item)
             var dict: [String: Any] = [
                 "id": item.id.uuidString,
                 "sourceId": item.sourceId.uuidString,
@@ -800,6 +810,7 @@ final class RemoteWebServer: ObservableObject {
                 "technicalBadges": item.technicalBadges,
                 "resolutionBadge": item.resolutionBadge ?? "",
                 "directPlayable": directPlayable,
+                "remuxable": remuxable,
                 "needsTimelineFix": item.needsTimelineFix,
                 "modifiedAt": item.modifiedAt.timeIntervalSince1970
             ]
@@ -872,6 +883,15 @@ final class RemoteWebServer: ObservableObject {
         let videoOK = vc == "H.264" || vc == "AVC" || vc == "VP9" || vc == "AV1"
         let audioOK = ac.isEmpty || ac == "AAC" || ac == "OPUS" || ac == "MP3"
         return videoOK && audioOK
+    }
+
+    /// True when video stream can be copied losslessly (`-c:v copy`, ~0% CPU) into Fragmented MP4 while transcoding only incompatible audio (DTS/EAC3/AC3 -> AAC).
+    static func isBrowserVideoRemuxable(item: MediaItem) -> Bool {
+        if item.needsTimelineFix { return false }
+        let vc = (item.videoCodec ?? "").uppercased()
+        let isH264 = (vc == "H.264" || vc == "AVC")
+        let normalFPS = (item.frameRate ?? 30) <= 65
+        return isH264 && normalFPS
     }
 
     // MARK: - Direct Range Streaming (Local / SMB / WebDAV / FTP / NFS)
@@ -986,6 +1006,7 @@ final class RemoteWebServer: ObservableObject {
         method: String,
         inputArg: String,
         isHTTPInput: Bool,
+        remuxVideoCopy: Bool,
         maxHeight: Int,
         bitrateKbps: Int,
         startSeconds: Double,
@@ -1002,26 +1023,39 @@ final class RemoteWebServer: ObservableObject {
         process.executableURL = URL(fileURLWithPath: Self.ffmpegPath)
         var args: [String] = [
             "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-fflags", "+genpts+discardcorrupt",
-            "-hwaccel", "videotoolbox"
+            "-fflags", "+genpts+discardcorrupt"
         ]
+        if !remuxVideoCopy {
+            args += ["-hwaccel", "videotoolbox"]
+        }
         if startSeconds > 0.5 {
             args += ["-ss", String(format: "%.2f", startSeconds)]
         }
         if isHTTPInput {
             args += ["-multiple_requests", "0"]
         }
+        args += ["-i", inputArg, "-map", "0:v:0", "-map", "0:a:0?"]
+
+        if remuxVideoCopy {
+            // Lossless video remux (-c:v copy): 100% original picture quality, <1% CPU!
+            args += [
+                "-c:v", "copy",
+                "-avoid_negative_ts", "make_zero"
+            ]
+        } else {
+            args += [
+                "-vf", "scale=-2:'min(ih,\(maxHeight))':flags=fast_bilinear,fps=fps=min(source_fps\\,60)",
+                "-c:v", "h264_videotoolbox",
+                "-realtime", "1",
+                "-profile:v", "high",
+                "-pix_fmt", "yuv420p",
+                "-b:v", "\(bitrateKbps)k",
+                "-maxrate", "\(Int(Double(bitrateKbps) * 1.3))k",
+                "-bufsize", "\(bitrateKbps * 2)k"
+            ]
+        }
+
         args += [
-            "-i", inputArg,
-            "-map", "0:v:0", "-map", "0:a:0?",
-            "-vf", "scale=-2:'min(ih,\(maxHeight))':flags=fast_bilinear,fps=fps=min(source_fps\\,60)",
-            "-c:v", "h264_videotoolbox",
-            "-realtime", "1",
-            "-profile:v", "high",
-            "-pix_fmt", "yuv420p",
-            "-b:v", "\(bitrateKbps)k",
-            "-maxrate", "\(Int(Double(bitrateKbps) * 1.3))k",
-            "-bufsize", "\(bitrateKbps * 2)k",
             "-c:a", "aac",
             "-ac", "2",
             "-b:a", "192k",
