@@ -437,6 +437,9 @@ struct AddSourceSheet: View {
                                     .foregroundStyle(.secondary)
                                 TextField("如 /volume1/video", text: $shareOrExport)
                                     .textFieldStyle(.roundedBorder)
+                                    .onChange(of: shareOrExport) { _, _ in
+                                        if !isApplyingQuickURL && !quickURL.isEmpty { quickURL = "" }
+                                    }
                             }
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("子目录（可选）")
@@ -444,6 +447,9 @@ struct AddSourceSheet: View {
                                     .foregroundStyle(.secondary)
                                 TextField("可选", text: $subpath)
                                     .textFieldStyle(.roundedBorder)
+                                    .onChange(of: subpath) { _, _ in
+                                        if !isApplyingQuickURL && !quickURL.isEmpty { quickURL = "" }
+                                    }
                             }
                         }
                         Text("需在 NAS 中开启 insecure 权限并放行本机 IP")
@@ -456,6 +462,9 @@ struct AddSourceSheet: View {
                                 .foregroundStyle(.secondary)
                             TextField("可选，如 /download", text: $subpath)
                                 .textFieldStyle(.roundedBorder)
+                                .onChange(of: subpath) { _, _ in
+                                    if !isApplyingQuickURL && !quickURL.isEmpty { quickURL = "" }
+                                }
                         }
                     }
 

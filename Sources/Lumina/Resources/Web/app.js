@@ -574,7 +574,8 @@
       const matched = (lib.allItems || []).filter(i =>
         (i.title || '').toLowerCase().includes(q) ||
         (i.secondaryTitle || '').toLowerCase().includes(q) ||
-        (i.seriesName || '').toLowerCase().includes(q)
+        (i.seriesName || '').toLowerCase().includes(q) ||
+        (i.relativePath || '').toLowerCase().includes(q)
       );
       $('pageTitle').textContent = `搜索结果 (${matched.length})`;
       container.innerHTML = matched.length
@@ -832,6 +833,22 @@
     }
   }
 
+  function requestPlayItem(item, fromZero = false) {
+    if (!item) return;
+    if (item.mediaKind === 'photo') {
+      openPhotoLightbox(item);
+      return;
+    }
+    if (item.isTempDownload) {
+      showToast('该文件为下载临时文件，请等待下载完成后刷新', true);
+      return;
+    }
+    if (item.isDownloading && !confirm('该视频尚未下载完成，仍要播放吗？')) {
+      return;
+    }
+    openPlayer(item, fromZero);
+  }
+
   let cardMenuItem = null;
   function closeCardMenu() {
     $('cardMenu')?.classList.remove('open');
@@ -842,6 +859,7 @@
     cardMenuItem = item;
     const menu = $('cardMenu');
     if (!menu) return;
+    $('cmPlayStartBtn').style.display = item.isTempDownload ? 'none' : '';
     $('cmToggleWatchedBtn').textContent = item.isWatched ? '标记为未观看' : '标记为已观看';
     menu.classList.add('open');
     const r = anchorEl.getBoundingClientRect();
@@ -883,6 +901,11 @@
       ['观看状态', item.isWatched ? '已观看' : (item.isInProgress ? `已看 ${Math.round(item.progress * 100)}%` : '未观看')]
     ];
     $('infoGrid').innerHTML = rows.map(([k, v]) => `<div><div class="info-kv-k">${esc(k)}</div><div class="info-kv-v">${esc(v)}</div></div>`).join('');
+    const playBtn = $('infoPlayBtn');
+    if (playBtn) {
+      playBtn.disabled = !!item.isTempDownload;
+      playBtn.textContent = item.isTempDownload ? '文件下载中' : (item.isInProgress ? '继续播放' : '立即播放');
+    }
     $('infoToggleWatchedBtn').textContent = item.isWatched ? '标记为未观看' : '标记为已观看';
     $('infoModal').classList.add('open');
   }
@@ -891,12 +914,12 @@
     infoModalItem = null;
   }
 
-  $('cmPlayStartBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) openPlayer(it, true); };
+  $('cmPlayStartBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) requestPlayItem(it, true); };
   $('cmToggleWatchedBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) toggleWatchedItem(it); };
   $('cmDetailsBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) openInfoModal(it); };
   $('infoCloseBtn').onclick = closeInfoModal;
   $('infoModal').onclick = (e) => { if (e.target === $('infoModal')) closeInfoModal(); };
-  $('infoPlayBtn').onclick = () => { const it = infoModalItem; closeInfoModal(); if (it) openPlayer(it, false); };
+  $('infoPlayBtn').onclick = () => { const it = infoModalItem; closeInfoModal(); if (it) requestPlayItem(it, false); };
   $('infoToggleWatchedBtn').onclick = async () => { const it = infoModalItem; closeInfoModal(); if (it) await toggleWatchedItem(it); };
   document.addEventListener('click', (e) => {
     if (!e.target.closest?.('#cardMenu') && !e.target.closest?.('[data-more-id]')) {
@@ -1458,19 +1481,7 @@
         const id = el.dataset.playId;
         const fromZero = el.dataset.fromZero === '1';
         const item = state.lib?.byId?.get(id) || (state.lib.allItems || []).find(i => i.id === id);
-        if (!item) return;
-        if (item.mediaKind === 'photo') {
-          openPhotoLightbox(item);
-        } else {
-          if (item.isTempDownload) {
-            showToast('该文件为下载临时文件，请等待下载完成后刷新', true);
-            return;
-          }
-          if (item.isDownloading && !confirm('该视频尚未下载完成，仍要播放吗？')) {
-            return;
-          }
-          openPlayer(item, fromZero);
-        }
+        requestPlayItem(item, fromZero);
       };
     });
     root.querySelectorAll('[data-open-source]').forEach(el => {
@@ -1604,6 +1615,14 @@
     state.progressTimer = setInterval(() => reportProgress(false), 25000);
   }
 
+  let pendingDirectSeekHandler = null;
+  function clearPendingDirectSeek() {
+    if (pendingDirectSeekHandler) {
+      videoEl.removeEventListener('loadedmetadata', pendingDirectSeekHandler);
+      pendingDirectSeekHandler = null;
+    }
+  }
+
   function startStreamAt(seconds, silentLoading = false) {
     const item = state.playingItem;
     if (!item) return;
@@ -1618,16 +1637,30 @@
       $('playerLoading').classList.add('show');
     }
 
+    clearPendingDirectSeek();
     // Remove existing text tracks
     videoEl.querySelectorAll('track').forEach(t => t.remove());
 
     const ptQuery = state.isPrivate ? `&pt=${encodeURIComponent(state.privateToken)}` : '';
     const apiPrefix = state.isPrivate ? '/api/private' : '/api';
     if (useDirect) {
+      const targetSec = Math.max(0, seconds);
+      if (targetSec > 0.5) {
+        pendingDirectSeekHandler = () => {
+          clearPendingDirectSeek();
+          try {
+            if (Number.isFinite(videoEl.duration) && videoEl.duration > 1) {
+              videoEl.currentTime = Math.min(targetSec, Math.max(0, videoEl.duration - 1));
+            } else {
+              videoEl.currentTime = targetSec;
+            }
+          } catch {}
+        };
+        videoEl.addEventListener('loadedmetadata', pendingDirectSeekHandler, { once: true });
+      }
       videoEl.src = state.isPrivate
         ? `${apiPrefix}/direct/${item.id}.mp4?pt=${encodeURIComponent(state.privateToken)}`
         : `${apiPrefix}/direct/${item.id}.mp4`;
-      videoEl.currentTime = Math.max(0, seconds);
     } else {
       videoEl.src = `${apiPrefix}/transcode/${item.id}.mp4?ss=${state.streamOffset.toFixed(1)}&q=${encodeURIComponent(q)}${ptQuery}`;
     }
@@ -1687,6 +1720,7 @@
     reportProgress(true);
     lastReportedPos = -1;
     clearInterval(state.progressTimer);
+    clearPendingDirectSeek();
     clearTimeout(seekDebounceTimer);
     clearTimeout(previewDebounceTimer);
     pendingSeekTarget = null;
@@ -2104,6 +2138,10 @@
       state.nav = el.dataset.nav;
       state.sourceId = null;
       state.selectedSeries = null;
+      state.foldersRootSourceId = null;
+      state.foldersSubPath = '';
+      state.moviesFolderPath = '';
+      state.homeMediaFolderPath = '';
       state.search = '';
       $('searchInput').value = '';
       closeMobileDrawer();
@@ -2303,6 +2341,12 @@
     }
     $('lightbox').classList.remove('open');
     $('lightboxImg').src = '';
+    closeConsolePopover();
+    closeInfoModal();
+    closeCardMenu();
+    closeSourceMenu();
+    addSrcState.busy = false;
+    $('addSourceModal')?.classList.remove('open');
 
     const tok = state.privateToken;
     state.privateToken = '';
@@ -2311,6 +2355,11 @@
     sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
     state.nav = 'home';
     state.sourceId = null;
+    state.sourceFolderPath = '';
+    state.foldersRootSourceId = null;
+    state.foldersSubPath = '';
+    state.moviesFolderPath = '';
+    state.homeMediaFolderPath = '';
     state.selectedSeries = null;
     state.search = '';
     $('searchInput').value = '';
@@ -2363,11 +2412,29 @@
       lockPrivateSpace();
       return;
     }
+    if (e.key === 'Escape') {
+      if ($('addSourceModal')?.classList.contains('open')) { closeAddSourceModal(); return; }
+      if ($('infoModal')?.classList.contains('open')) { closeInfoModal(); return; }
+      if ($('cardMenu')?.classList.contains('open')) { closeCardMenu(); return; }
+      if ($('sourceMenu')?.classList.contains('open')) { closeSourceMenu(); return; }
+      if (consoleOpen) { closeConsolePopover(); return; }
+      if ($('lightbox')?.classList.contains('open')) {
+        $('lightbox').classList.remove('open');
+        $('lightboxImg').src = '';
+        return;
+      }
+      if ($('playerOverlay').classList.contains('open')) {
+        closePlayer({ updateUrl: true });
+        return;
+      }
+      return;
+    }
+    const tag = (document.activeElement?.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (!$('playerOverlay').classList.contains('open')) return;
     if (e.code === 'Space') { e.preventDefault(); $('playPauseBtn').click(); }
     else if (e.code === 'ArrowLeft') $('back10Btn').click();
     else if (e.code === 'ArrowRight') $('fwd10Btn').click();
-    else if (e.code === 'Escape') closePlayer({ updateUrl: true });
     else if (e.key === 'f' || e.key === 'F') $('fsBtn').click();
     else if (e.key === 'm' || e.key === 'M') $('muteBtn').click();
   });

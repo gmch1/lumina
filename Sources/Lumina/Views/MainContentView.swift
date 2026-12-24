@@ -153,6 +153,11 @@ struct MainContentView: View {
                 activePhotoLightbox = nil
                 selectedSeries = nil
                 inspectedItem = nil
+                showConsolePopover = false
+                showWebQRPopover = false
+                showAddSourceSheet = false
+                editingSource = nil
+                confirmQuickClearProgress = false
                 searchText = ""
                 selection = .home
             }
@@ -215,11 +220,14 @@ struct MainContentView: View {
                         Button("刷新", systemImage: "arrow.clockwise") {
                             Task { await library.scanSource(src) }
                         }
+                        Button("一键刮削", systemImage: "sparkles") {
+                            library.scrapeSource(src, forceRefresh: false)
+                        }
+                        Button("强制全部重刮", systemImage: "arrow.triangle.2.circlepath") {
+                            library.forceRescrapeSource(src)
+                        }
                         Button("编辑...", systemImage: "pencil") {
                             editingSource = src
-                        }
-                        Button("重新扫描封面", systemImage: "sparkles") {
-                            library.forceRescrapeSource(src)
                         }
                         Divider()
                         Button("移除媒体库", systemImage: "trash", role: .destructive) {
@@ -609,6 +617,7 @@ struct MainContentView: View {
                     onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
                     onInspect: { inspectedItem = $0 }
                 )
+                .id("movies")
 
             case .shows:
                 showsGrid(groups: library.seriesGroups)
@@ -640,6 +649,7 @@ struct MainContentView: View {
                     onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
                     onInspect: { inspectedItem = $0 }
                 )
+                .id("allVideos")
 
             case .source(let srcId):
                 if let src = library.sources.first(where: { $0.id == srcId }) {
@@ -828,6 +838,11 @@ struct MainContentView: View {
         activePhotoLightbox = nil
         selectedSeries = nil
         inspectedItem = nil
+        showConsolePopover = false
+        showWebQRPopover = false
+        showAddSourceSheet = false
+        editingSource = nil
+        confirmQuickClearProgress = false
         searchText = ""
         selection = .home
         library.exitPrivateMode()

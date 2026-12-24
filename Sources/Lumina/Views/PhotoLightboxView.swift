@@ -62,6 +62,7 @@ struct PhotoLightboxView: View {
                             .background(.ultraThinMaterial, in: Circle())
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
                     .padding(.leading, 24)
                 }
                 Spacer()
@@ -73,6 +74,7 @@ struct PhotoLightboxView: View {
                             .background(.ultraThinMaterial, in: Circle())
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
                     .padding(.trailing, 24)
                 }
             }
@@ -91,6 +93,7 @@ struct PhotoLightboxView: View {
                         .background(.ultraThinMaterial, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
 
                     if let item = currentItem {
                         VStack(alignment: .leading, spacing: 2) {
@@ -125,6 +128,7 @@ struct PhotoLightboxView: View {
                                 .background(.ultraThinMaterial, in: Circle())
                         }
                         .buttonStyle(.plain)
+                        .pointingHandCursor()
 
                         Button {
                             withAnimation { zoomScale = min(4.0, zoomScale + 0.5) }
@@ -134,6 +138,7 @@ struct PhotoLightboxView: View {
                                 .background(.ultraThinMaterial, in: Circle())
                         }
                         .buttonStyle(.plain)
+                        .pointingHandCursor()
                     }
                 }
                 .padding(.horizontal, 24)
@@ -161,7 +166,15 @@ struct PhotoLightboxView: View {
     private func loadCurrentPhoto() async {
         guard let item = currentItem, let src = library.source(for: item) else { return }
         isLoading = true
-        fullImage = item.thumbnailPath.flatMap { NSImage(contentsOfFile: $0) }
+        if let thumbPath = item.thumbnailPath, !thumbPath.isEmpty {
+            if thumbPath.hasSuffix(".enc") {
+                fullImage = PrivateSpaceManager.shared.loadDecryptedThumbnail(at: thumbPath)
+            } else {
+                fullImage = ThumbnailMemoryCache.shared.image(for: thumbPath) ?? NSImage(contentsOfFile: thumbPath)
+            }
+        } else {
+            fullImage = nil
+        }
         let access = library.remoteAccess(for: src)
 
         let loaded = await Task.detached(priority: .userInitiated) {

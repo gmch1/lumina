@@ -7,6 +7,8 @@ struct MediaDetailView: View {
     let onToggleWatched: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var confirmPlayIncomplete = false
+    @State private var pendingPlayFromStart = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -26,6 +28,9 @@ struct MediaDetailView: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 6) {
+                            if item.isIncompleteDownload {
+                                DownloadingStatusPill()
+                            }
                             ForEach(item.technicalBadges, id: \.self) { badge in
                                 TechPill(text: badge, accent: badge == "4K" || badge == "HDR10" || badge == "DV")
                             }
@@ -57,33 +62,45 @@ struct MediaDetailView: View {
             // Actions & technical metadata
             VStack(alignment: .leading, spacing: 20) {
                 HStack(spacing: 12) {
-                    Button {
-                        onPlay(false)
-                    } label: {
+                    if item.isTempDownloadFile {
                         HStack(spacing: 8) {
-                            Image(systemName: "play.fill")
-                            Text(item.isInProgress ? "继续播放 (\(TimeFormatHelper.format(item.playbackPosition)))" : "立即播放")
+                            Image(systemName: "arrow.down.circle")
+                            Text("文件下载中")
                                 .fontWeight(.semibold)
                         }
-                        .foregroundStyle(.black)
-                        .padding(.horizontal, 22)
+                        .foregroundStyle(.white.opacity(0.62))
+                        .padding(.horizontal, 20)
                         .padding(.vertical, 10)
-                        .background(.white, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .pointingHandCursor()
-
-                    if item.isInProgress {
+                        .background(.white.opacity(0.10), in: Capsule())
+                    } else {
                         Button {
-                            onPlay(true)
+                            triggerPlay(fromStart: false)
                         } label: {
-                            Label("从头播放", systemImage: "arrow.counterclockwise")
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .background(.white.opacity(0.12), in: Capsule())
+                            HStack(spacing: 8) {
+                                Image(systemName: "play.fill")
+                                Text(item.isInProgress ? "继续播放 (\(TimeFormatHelper.format(item.playbackPosition)))" : "立即播放")
+                                    .fontWeight(.semibold)
+                            }
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 10)
+                            .background(.white, in: Capsule())
                         }
                         .buttonStyle(.plain)
                         .pointingHandCursor()
+
+                        if item.isInProgress {
+                            Button {
+                                triggerPlay(fromStart: true)
+                            } label: {
+                                Label("从头播放", systemImage: "arrow.counterclockwise")
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 10)
+                                    .background(.white.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .pointingHandCursor()
+                        }
                     }
 
                     Button {
@@ -96,6 +113,15 @@ struct MediaDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .pointingHandCursor()
+                }
+                .confirmationDialog(
+                    "该视频可能尚未下载完成",
+                    isPresented: $confirmPlayIncomplete
+                ) {
+                    Button("继续播放") { onPlay(pendingPlayFromStart) }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("该文件可能尚未下载完成，播放容易中断。下载完成后刷新即可。")
                 }
 
                 // Technical specs grid
@@ -133,6 +159,15 @@ struct MediaDetailView: View {
         }
         .frame(width: 600)
         .background(Color(red: 0.08, green: 0.085, blue: 0.105))
+    }
+
+    private func triggerPlay(fromStart: Bool) {
+        if item.isIncompleteDownload {
+            pendingPlayFromStart = fromStart
+            confirmPlayIncomplete = true
+        } else {
+            onPlay(fromStart)
+        }
     }
 
     private func specCell(_ label: String, _ value: String) -> some View {

@@ -98,6 +98,7 @@ struct MediaCardView: View {
 
     @State private var isHovered = false
     @State private var confirmPlayIncomplete = false
+    @State private var pendingPlayFromStart = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -255,18 +256,20 @@ struct MediaCardView: View {
             isHovered = hovering
         }
         .onTapGesture {
-            if item.isIncompleteDownload {
-                confirmPlayIncomplete = true
-            } else {
-                onPlay()
-            }
+            triggerPlay(fromStart: false)
         }
         .confirmationDialog(
             item.isTempDownloadFile ? "该文件正在下载中，暂无法播放" : "该视频可能尚未下载完成",
             isPresented: $confirmPlayIncomplete
         ) {
             if !item.isTempDownloadFile {
-                Button("继续播放") { onPlay() }
+                Button("继续播放") {
+                    if pendingPlayFromStart, let onPlayFromStart {
+                        onPlayFromStart()
+                    } else {
+                        onPlay()
+                    }
+                }
             }
             Button(item.isTempDownloadFile ? "知道了" : "取消", role: .cancel) {}
         } message: {
@@ -275,15 +278,32 @@ struct MediaCardView: View {
                  : "该文件可能尚未下载完成，播放容易中断。下载完成后刷新即可。")
         }
         .contextMenu {
-            Button(item.isInProgress ? "继续播放" : "立即播放", systemImage: "play.fill", action: onPlay)
-            if item.isInProgress, let onPlayFromStart {
-                Button("从头播放", systemImage: "arrow.counterclockwise", action: onPlayFromStart)
+            if !item.isTempDownloadFile {
+                Button(item.isInProgress ? "继续播放" : "立即播放", systemImage: "play.fill") {
+                    triggerPlay(fromStart: false)
+                }
+                if item.isInProgress, onPlayFromStart != nil {
+                    Button("从头播放", systemImage: "arrow.counterclockwise") {
+                        triggerPlay(fromStart: true)
+                    }
+                }
             }
             Button("查看详情", systemImage: "info.circle", action: onInspect)
             if let onToggleWatched {
                 Divider()
                 Button(item.isWatched ? "标为未看" : "标为已看", systemImage: item.isWatched ? "eye.slash" : "checkmark.circle", action: onToggleWatched)
             }
+        }
+    }
+
+    private func triggerPlay(fromStart: Bool) {
+        if item.isIncompleteDownload {
+            pendingPlayFromStart = fromStart
+            confirmPlayIncomplete = true
+        } else if fromStart, let onPlayFromStart {
+            onPlayFromStart()
+        } else {
+            onPlay()
         }
     }
 }

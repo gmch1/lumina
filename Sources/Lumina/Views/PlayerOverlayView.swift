@@ -618,12 +618,14 @@ struct PlayerOverlayView: View {
                 hudIconPill(showStats ? "info.circle.fill" : "info.circle")
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
             .help("播放统计信息 (I)")
 
             Button(action: toggleFullscreen) {
                 hudIconPill("arrow.up.left.and.arrow.down.right")
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
             .help("全屏 (F)")
         }
         .padding(.horizontal, 26)
@@ -1212,7 +1214,7 @@ struct PlayerOverlayView: View {
                    database: library.activeDatabase
                ) {
                 player.addSubtitleFile(url: URL(fileURLWithPath: saved.localPath))
-                showOSD("已加载字幕 (UTF-8)")
+                showOSD("已加载字幕")
             } else {
                 player.addSubtitleFile(url: url)
             }
@@ -1245,6 +1247,12 @@ struct PlayerOverlayView: View {
 
     private func installMonitors() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Never hijack keystrokes while typing in a text field or while a modal sheet (e.g. Subtitle Search) is open.
+            if showSubtitleSearchSheet { return event }
+            if let keyWin = NSApp.keyWindow {
+                if !keyWin.sheets.isEmpty { return event }
+                if keyWin.firstResponder is NSTextView { return event }
+            }
             switch event.keyCode {
             case 49: // Space
                 let willPause = player.isPlaying
@@ -1323,7 +1331,7 @@ struct PlayerOverlayView: View {
 
     private var bufferingHeadline: String {
         if selectedQuality.isTranscoded {
-            return "正在本地转码加载 (\(selectedQuality.shortBadge))..."
+            return "正在加载 (\(selectedQuality.shortBadge))..."
         }
         if player.bufferingPercent > 0 && player.bufferingPercent < 100 {
             return "正在缓冲 \(player.bufferingPercent)%"
