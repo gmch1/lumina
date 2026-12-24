@@ -242,7 +242,7 @@ struct MainContentView: View {
             }
         }
         .listStyle(.sidebar)
-        .scrollIndicators(.hidden)
+        .luminaOverlayScrollbar()
         .safeAreaInset(edge: .bottom) {
             if let banner = library.statusBanner {
                 HStack(spacing: 8) {
@@ -637,7 +637,7 @@ struct MainContentView: View {
             .padding(.top, 12)
             .padding(.bottom, 40)
         }
-        .scrollIndicators(.hidden)
+        .luminaOverlayScrollbar()
     }
 
     private func mediaGrid(title: String, subtitle: String? = nil, items: [MediaItem]) -> some View {
@@ -673,7 +673,7 @@ struct MainContentView: View {
             .padding(.top, 12)
             .padding(.bottom, 40)
         }
-        .scrollIndicators(.hidden)
+        .luminaOverlayScrollbar()
     }
 
     private func showsGrid(groups: [SeriesGroup]) -> some View {
@@ -698,7 +698,7 @@ struct MainContentView: View {
             .padding(.top, 12)
             .padding(.bottom, 40)
         }
-        .scrollIndicators(.hidden)
+        .luminaOverlayScrollbar()
     }
 
     private func emptySectionView(message: String) -> some View {

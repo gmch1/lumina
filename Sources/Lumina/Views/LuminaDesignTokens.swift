@@ -1,4 +1,82 @@
 import SwiftUI
+import AppKit
+
+/// Forces macOS native `.overlay` floating scrollbars (slim translucent pill by default, smoothly expands on hover,
+/// zero opaque legacy gutter even when an external mouse is plugged in).
+private struct OverlayScrollbarEnforcer: NSViewRepresentable {
+    final class Coordinator {
+        weak var hostView: NSView?
+        var observer: NSObjectProtocol?
+
+        func attach(to view: NSView) {
+            hostView = view
+            DispatchQueue.main.async { [weak self] in
+                self?.enforceOverlayInWindow()
+            }
+            if observer == nil {
+                observer = NotificationCenter.default.addObserver(
+                    forName: NSScroller.preferredScrollerStyleDidChangeNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    self?.enforceOverlayInWindow()
+                }
+            }
+        }
+
+        private func enforceOverlayInWindow() {
+            guard let view = hostView else { return }
+            if let direct = view.enclosingScrollView {
+                Self.applyOverlayStyle(direct)
+            }
+            if let root = view.window?.contentView ?? view.superview {
+                Self.applyOverlayRecursively(in: root)
+            }
+        }
+
+        private static func applyOverlayStyle(_ sv: NSScrollView) {
+            if sv.scrollerStyle != .overlay {
+                sv.scrollerStyle = .overlay
+            }
+            sv.autohidesScrollers = true
+            sv.scrollerKnobStyle = .light
+        }
+
+        private static func applyOverlayRecursively(in view: NSView) {
+            if let sv = view as? NSScrollView {
+                applyOverlayStyle(sv)
+            }
+            for child in view.subviews {
+                applyOverlayRecursively(in: child)
+            }
+        }
+
+        deinit {
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.attach(to: nsView)
+    }
+}
+
+extension View {
+    /// Applies macOS floating overlay scrollbar styling (slim translucent pill, expands on hover, zero track).
+    func luminaOverlayScrollbar() -> some View {
+        self.background(OverlayScrollbarEnforcer().allowsHitTesting(false))
+    }
+}
 
 /// Unified visual design tokens for Lumina (Mac Native SwiftUI).
 /// Mirrored 1:1 with `:root` CSS custom properties in `RemoteWebUI.swift`.

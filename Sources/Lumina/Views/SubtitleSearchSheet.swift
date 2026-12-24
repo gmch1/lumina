@@ -178,7 +178,7 @@ struct SubtitleSearchSheet: View {
                         .padding(.vertical, 4)
                     }
                     .listStyle(.inset)
-                    .scrollIndicators(.hidden)
+                    .luminaOverlayScrollbar()
                 }
             }
         }

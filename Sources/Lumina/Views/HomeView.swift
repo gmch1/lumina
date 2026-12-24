@@ -41,7 +41,7 @@ struct HomeView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 48)
             }
-            .scrollIndicators(.hidden)
+            .luminaOverlayScrollbar()
         }
     }
 

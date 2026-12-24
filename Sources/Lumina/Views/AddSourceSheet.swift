@@ -551,7 +551,7 @@ struct AddSourceSheet: View {
             }
             .padding(24)
         }
-        .scrollIndicators(.hidden)
+        .luminaOverlayScrollbar()
     }
 
     private var canSubmitRemote: Bool {

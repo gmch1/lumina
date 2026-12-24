@@ -145,7 +145,7 @@ struct SettingsSheet: View {
                 }
                 .padding(24)
             }
-            .scrollIndicators(.hidden)
+            .luminaOverlayScrollbar()
         }
         .frame(width: 560, height: 500)
         .background(Color(red: 0.085, green: 0.09, blue: 0.11))
