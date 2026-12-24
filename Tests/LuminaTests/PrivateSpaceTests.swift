@@ -155,11 +155,32 @@ final class PrivateSpaceTests: XCTestCase {
         let rawDBBytes = try Data(contentsOf: mgr.privateRootDirectory.appendingPathComponent("private.sqlite"))
         XCTAssertNil(rawDBBytes.range(of: Data(uniqueSecretTitle.utf8)), "private.sqlite must NOT contain plaintext movie titles or paths")
 
-        // Verify 1-click clear private playback progress works cleanly
-        StorageManager.clearPlaybackHistory(database: privDB)
-        let afterClear = privDB.fetchAllItems().first(where: { $0.id == itemId })
-        XCTAssertEqual(afterClear?.playbackPosition ?? -1, 0, accuracy: 0.01)
-        XCTAssertEqual(afterClear?.isWatched, false)
-        XCTAssertNil(afterClear?.lastPlayedAt)
+        // Verify 1-click clear private playback progress works even while Private Space is LOCKED (from outside!)
+        privDB.updatePlaybackProgress(itemId: itemId, position: 888, duration: 3600, isWatched: false, playedAt: Date())
+        privDB.close()
+        mgr.lock()
+        XCTAssertFalse(mgr.isUnlocked)
+
+        StorageManager.clearPrivatePlaybackHistoryEvenWhileLocked()
+
+        try mgr.unlock(pin: "4826")
+        let privDB2 = DatabaseManager(baseDirectory: mgr.privateRootDirectory, dbFileName: "private.sqlite", isPrivate: true)
+        defer { privDB2.close() }
+        let afterLockedClear = privDB2.fetchAllItems().first(where: { $0.id == itemId })
+        XCTAssertEqual(afterLockedClear?.playbackPosition ?? -1, 0, accuracy: 0.01)
+        XCTAssertEqual(afterLockedClear?.isWatched, false)
+
+        // Verify deleting source synchronously deletes encrypted thumbnail AND subtitle cache directory
+        let subDir = privDB2.subtitlesCacheDirectory.appendingPathComponent(itemId.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        let subFile = subDir.appendingPathComponent("test.srt")
+        try Data("1\n00:00:01,000 --> 00:00:02,000\nHi\n".utf8).write(to: subFile)
+        privDB2.saveSubtitle(SavedSubtitle(id: UUID(), itemId: itemId, fileName: "test.srt", localPath: subFile.path, language: "ZH", provider: "local", createdAt: Date()))
+
+        let removedIds = privDB2.deleteSource(id: sourceId)
+        XCTAssertEqual(removedIds, [itemId])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: encThumbPath), "Deleting source must remove thumbnails")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: subFile.path), "Deleting source must remove saved subtitle files")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: subDir.path), "Deleting source must remove per-item subtitle directory")
     }
 }

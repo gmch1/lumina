@@ -35,6 +35,24 @@ final class SeekThumbnailService {
         return (Int(clamped) / step) * step
     }
 
+    func purgeItems(_ itemIds: [UUID], isPrivate: Bool) {
+        guard !itemIds.isEmpty else { return }
+        if isPrivate {
+            privateCache.removeAllObjects()
+        } else {
+            normalCache.removeAllObjects()
+        }
+        let prefix = isPrivate ? "prv:" : "pub:"
+        let idSet = Set(itemIds.map { prefix + $0.uuidString })
+        activeLock.lock()
+        for key in idSet {
+            if let p = activeProcessByKey.removeValue(forKey: key), p.isRunning {
+                p.terminate()
+            }
+        }
+        activeLock.unlock()
+    }
+
     func purgePrivateCache() {
         privateCache.removeAllObjects()
         activeLock.lock()

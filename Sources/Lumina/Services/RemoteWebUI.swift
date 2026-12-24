@@ -924,7 +924,7 @@ enum RemoteWebUI {
     <div class="sidebar-footer">
       <div><span class="status-dot"></span>Mac 硬件转码服务在线</div>
       <div id="serverVersionLine">Lumina Remote (IPv4)</div>
-      <button class="clear-priv-btn" id="clearPrivProgressBtn" style="display:none;">一键清理隐私观看进度</button>
+      <button class="clear-priv-btn" id="clearPrivProgressBtn">清理观看进度</button>
     </div>
   </aside>
 
@@ -1132,7 +1132,7 @@ enum RemoteWebUI {
     const webPrivOn = state.info?.webPrivateEnabled !== false;
     $('privateKeyBtn').style.display = (!state.isPrivate && webPrivOn) ? 'grid' : 'none';
     $('privateLockBtn').style.display = state.isPrivate ? 'inline-flex' : 'none';
-    $('clearPrivProgressBtn').style.display = state.isPrivate ? 'block' : 'none';
+    $('clearPrivProgressBtn').textContent = state.isPrivate ? '一键清理隐私观看进度' : '清理观看进度';
     if (state.info) {
       $('serverHostSub').textContent = state.isPrivate
         ? '隐私空间 · 独立加密'
@@ -1973,9 +1973,10 @@ enum RemoteWebUI {
     }
   };
   $('clearPrivProgressBtn').onclick = async () => {
-    if (!state.isPrivate) return;
-    if (!confirm('确定一键清理隐私空间的全部观看进度？')) return;
-    await fetch('/api/private/clear-progress', { method: 'POST', headers: apiHeaders() });
+    const label = state.isPrivate ? '隐私空间' : '当前媒体库';
+    if (!confirm(`确定一键清理${label}的全部观看进度？`)) return;
+    const endpoint = state.isPrivate ? '/api/private/clear-progress' : '/api/clear-progress';
+    await fetch(endpoint, { method: 'POST', headers: apiHeaders() });
     await loadAll();
   };
 

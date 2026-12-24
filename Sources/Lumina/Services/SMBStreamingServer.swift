@@ -209,6 +209,16 @@ final class SMBStreamingServer {
         return URL(string: "http://127.0.0.1:\(port)/transcode/\(sessionToken)/\(itemId.uuidString).ts?h=\(quality.maxHeight)&b=\(quality.bitrateKbps)&ss=\(ss)&sw=\(sw)")
     }
 
+    func unregister(itemIds: [UUID]) {
+        guard !itemIds.isEmpty else { return }
+        registryLock.lock()
+        for id in itemIds {
+            targets.removeValue(forKey: id)
+            transcodeTelemetry.removeValue(forKey: id)
+        }
+        registryLock.unlock()
+    }
+
     func purgePrivateTargets() {
         registryLock.lock()
         let privateIds = targets.filter { $0.value.isPrivate }.map(\.key)

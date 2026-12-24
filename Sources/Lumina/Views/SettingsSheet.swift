@@ -138,11 +138,26 @@ struct SettingsSheet: View {
             }
             Button("取消", role: .cancel) {}
         }
-        .confirmationDialog(library.isPrivateMode ? "确定清除隐私空间的观看进度？" : "确定清除全部观看历史？", isPresented: $confirmClearHistory) {
-            Button(library.isPrivateMode ? "一键清理隐私观看进度" : "清除全部播放进度与已看状态", role: .destructive) {
-                library.clearActivePlaybackHistory()
-                refreshStats()
-                feedbackMessage = library.isPrivateMode ? "已一键清理隐私空间全部观看进度" : "已清除全部加密播放记录"
+        .confirmationDialog(library.isPrivateMode ? "确定清除隐私空间的观看进度？" : "选择要清理的观看进度范围", isPresented: $confirmClearHistory) {
+            if library.isPrivateMode {
+                Button("一键清理隐私观看进度", role: .destructive) {
+                    library.clearActivePlaybackHistory(includeLockedPrivate: false)
+                    refreshStats()
+                    feedbackMessage = "已一键清理隐私空间全部观看进度"
+                }
+            } else {
+                Button("仅清理普通空间观看进度", role: .destructive) {
+                    library.clearActivePlaybackHistory(includeLockedPrivate: false)
+                    refreshStats()
+                    feedbackMessage = "已清除普通空间全部观看进度"
+                }
+                if PrivateSpaceManager.shared.isConfigured {
+                    Button("同时清理全部空间进度（含隐私空间，无需解锁）", role: .destructive) {
+                        library.clearActivePlaybackHistory(includeLockedPrivate: true)
+                        refreshStats()
+                        feedbackMessage = "已一键清理普通空间与隐私空间的全部观看进度"
+                    }
+                }
             }
             Button("取消", role: .cancel) {}
         }

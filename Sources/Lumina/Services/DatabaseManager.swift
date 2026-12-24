@@ -463,19 +463,79 @@ final class DatabaseManager {
         sqlite3_step(stmt)
     }
 
-    func deleteSource(id: UUID) {
+    /// Removes a media source AND synchronously cleans up all associated thumbnails,
+    /// saved/cached subtitle files & directories, and reclaims SQLite disk space via VACUUM.
+    /// Returns the deleted item UUIDs so callers can purge in-memory stream/preview caches.
+    @discardableResult
+    func deleteSource(id: UUID) -> [UUID] {
         queue.sync {
-            let paths = fetchThumbnailPathsUnsafe(sourceId: id)
-            for p in paths {
-                try? FileManager.default.removeItem(atPath: p)
+            let itemIds = fetchItemIdsUnsafe(sourceId: id)
+            let thumbPaths = fetchThumbnailPathsUnsafe(sourceId: id)
+            let subPaths = fetchSubtitlePathsUnsafe(sourceId: id)
+
+            let fm = FileManager.default
+            for p in thumbPaths {
+                try? fm.removeItem(atPath: p)
             }
+            for p in subPaths {
+                try? fm.removeItem(atPath: p)
+            }
+            for itemId in itemIds {
+                let subDir = subtitlesCacheDirectory.appendingPathComponent(itemId.uuidString, isDirectory: true)
+                try? fm.removeItem(at: subDir)
+                if isPrivate {
+                    let tmpSubDir = PrivateSpaceManager.shared.privateTempSubtitlesDirectory
+                        .appendingPathComponent(itemId.uuidString, isDirectory: true)
+                    try? fm.removeItem(at: tmpSubDir)
+                }
+            }
+
             let sql = "DELETE FROM media_sources WHERE id = ?;"
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, id.uuidString)
-            sqlite3_step(stmt)
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                bindText(stmt, 1, id.uuidString)
+                sqlite3_step(stmt)
+                sqlite3_finalize(stmt)
+            }
+
+            execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            execute("VACUUM;")
+            return itemIds
         }
+    }
+
+    private func fetchItemIdsUnsafe(sourceId: UUID) -> [UUID] {
+        var ids: [UUID] = []
+        let sql = "SELECT id FROM media_items WHERE source_id = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return ids }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, sourceId.uuidString)
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let s = columnText(stmt, 0), let uuid = UUID(uuidString: s) {
+                ids.append(uuid)
+            }
+        }
+        return ids
+    }
+
+    private func fetchSubtitlePathsUnsafe(sourceId: UUID) -> [String] {
+        var paths: [String] = []
+        let sql = """
+        SELECT s.local_path FROM saved_subtitles s
+        INNER JOIN media_items m ON s.item_id = m.id
+        WHERE m.source_id = ?;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return paths }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, sourceId.uuidString)
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let path = columnText(stmt, 0) {
+                paths.append(path)
+            }
+        }
+        return paths
     }
 
     private func fetchThumbnailPathsUnsafe(sourceId: UUID) -> [String] {

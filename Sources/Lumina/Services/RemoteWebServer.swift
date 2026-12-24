@@ -689,6 +689,16 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
+        // POST /api/clear-progress — 1-click clear normal watch history from browser
+        if method == "POST" && segments == ["clear-progress"] {
+            StorageManager.clearPlaybackHistory(database: .shared)
+            if let library, !library.isPrivateMode {
+                library.reloadFromDatabase()
+            }
+            sendJSON(connection, status: "200 OK", payload: ["ok": true])
+            return
+        }
+
         // GET /api/preview/<itemId>?t=<seconds> — fast RAM-cached hover seek preview thumbnail (240px JPEG)
         if method == "GET" && segments.count == 2 && segments[0] == "preview" {
             guard let itemId = UUID(uuidString: segments[1]),

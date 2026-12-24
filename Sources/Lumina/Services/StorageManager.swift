@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 struct StorageStats {
     var thumbnailBytes: Int64 = 0
@@ -153,5 +154,21 @@ enum StorageManager {
     static func clearPlaybackHistory(database db: DatabaseManager = .shared) {
         db.clearAllPlaybackHistory()
         db.vacuumDatabase()
+    }
+
+    /// Safely clears playback progress in Private Space (`private.sqlite`) EVEN WHILE LOCKED,
+    /// without needing the 4-digit PIN or reading/decrypting any private titles or paths.
+    static func clearPrivatePlaybackHistoryEvenWhileLocked() {
+        let dbURL = PrivateSpaceManager.shared.privateRootDirectory.appendingPathComponent("private.sqlite")
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return }
+        var db: OpaquePointer?
+        guard sqlite3_open(dbURL.path, &db) == SQLITE_OK, let db else { return }
+        defer { sqlite3_close(db) }
+        let sql = """
+        UPDATE media_items SET playback_position = 0, is_watched = 0, last_played_at = NULL, encrypted_playback = NULL;
+        PRAGMA wal_checkpoint(TRUNCATE);
+        VACUUM;
+        """
+        sqlite3_exec(db, sql, nil, nil, nil)
     }
 }

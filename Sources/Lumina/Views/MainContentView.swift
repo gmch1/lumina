@@ -20,6 +20,7 @@ struct MainContentView: View {
     @State private var showSettingsSheet = false
     @State private var settingsInitialTab: SettingsSheet.SettingsTab? = nil
     @State private var showPinSheet = false
+    @State private var confirmQuickClearProgress = false
     @State private var inspectedItem: MediaItem?
     @State private var selectedSeries: SeriesGroup?
     @State private var activePlaybackItem: MediaItem?
@@ -225,7 +226,7 @@ struct MainContentView: View {
                             library.forceRescrapeSource(src)
                         }
                         Divider()
-                        Button("移除媒体库", systemImage: "trash", role: .destructive) {
+                        Button("移除媒体库并清理缓存", systemImage: "trash", role: .destructive) {
                             if selection == .source(src.id) { selection = .home }
                             library.removeSource(src)
                         }
@@ -359,6 +360,24 @@ struct MainContentView: View {
 
             // Private Space key / lock button
             if library.isPrivateMode {
+                Button {
+                    confirmQuickClearProgress = true
+                } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 30, height: 30)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(Color.indigo.opacity(0.35), lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .help("一键清理隐私空间观看进度")
+                .confirmationDialog("一键清理隐私空间观看进度？", isPresented: $confirmQuickClearProgress) {
+                    Button("立即清理全部观看进度与已看状态", role: .destructive) {
+                        library.clearActivePlaybackHistory()
+                    }
+                    Button("取消", role: .cancel) {}
+                }
+
                 Button {
                     lockPrivateSpaceImmediately()
                 } label: {

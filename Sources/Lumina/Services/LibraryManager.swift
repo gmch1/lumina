@@ -77,8 +77,11 @@ final class LibraryManager: ObservableObject {
         startBackgroundProbing()
     }
 
-    func clearActivePlaybackHistory() {
+    func clearActivePlaybackHistory(includeLockedPrivate: Bool = false) {
         StorageManager.clearPlaybackHistory(database: activeDatabase)
+        if includeLockedPrivate && !isPrivateMode {
+            StorageManager.clearPrivatePlaybackHistoryEvenWhileLocked()
+        }
         reloadFromDatabase()
     }
 
@@ -422,6 +425,7 @@ final class LibraryManager: ObservableObject {
     }
 
     func removeSource(_ source: MediaSource) {
+        probeTask?.cancel()
         if let account = source.keychainAccount {
             if isPrivateMode {
                 PrivateSpaceManager.shared.deletePrivatePassword(account: account)
@@ -432,8 +436,21 @@ final class LibraryManager: ObservableObject {
         if let url = activeSecurityScopedURLs.removeValue(forKey: source.id) {
             url.stopAccessingSecurityScopedResource()
         }
-        activeDatabase.deleteSource(id: source.id)
+        let removedItemIds = activeDatabase.deleteSource(id: source.id)
+        SMBStreamingServer.shared.unregister(itemIds: removedItemIds)
+        SeekThumbnailService.shared.purgeItems(removedItemIds, isPrivate: isPrivateMode)
+        if isPrivateMode {
+            PrivateThumbnailCache.shared.clear()
+        }
         reloadFromDatabase()
+        if !isPrivateMode {
+            statusBanner = "已移除「\(source.name)」并清理关联缓存"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                if self?.statusBanner == "已移除「\(source.name)」并清理关联缓存" {
+                    self?.statusBanner = nil
+                }
+            }
+        }
     }
 
     func forceRescrapeSource(_ source: MediaSource) {
