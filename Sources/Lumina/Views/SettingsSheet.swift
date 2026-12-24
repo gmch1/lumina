@@ -7,7 +7,7 @@ struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     enum SettingsTab: String, CaseIterable, Identifiable {
-        case remote = "远程访问"
+        case remote = "网页服务"
         case storage = "存储与缓存"
         case subtitles = "字幕服务"
         case security = "安全与关于"
@@ -55,7 +55,7 @@ struct SettingsSheet: View {
                         .font(.title2.weight(.semibold))
                     Text(library.isPrivateMode
                          ? "仅管理当前隐私空间的独立加密存储、观看进度与 4 位密码"
-                         : "管理本地缓存、在线字幕源与端侧加密状态")
+                         : "管理局域网网页服务、本地缓存、在线字幕源与端侧安全")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -190,7 +190,7 @@ struct SettingsSheet: View {
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 8) {
-                            Text("局域网网页播放（远程模式）")
+                            Text("局域网网页服务")
                                 .font(.headline)
                             if remoteServer.isRunning {
                                 Text("运行中 · IPv4")
@@ -220,7 +220,7 @@ struct SettingsSheet: View {
                         get: { remoteServer.isEnabledPreference },
                         set: { enabled in
                             remoteServer.setEnabled(enabled)
-                            feedbackMessage = enabled ? "远程访问已开启（仅监听 IPv4）" : "远程访问已关闭"
+                            feedbackMessage = enabled ? "局域网网页服务已开启（仅监听 IPv4）" : "局域网网页服务已关闭"
                         }
                     ))
                     .labelsHidden()
@@ -233,7 +233,7 @@ struct SettingsSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("服务运行时阻止 Mac 空闲休眠")
                             .font(.callout.weight(.medium))
-                        Text("允许屏幕正常熄屏省电，仅保持系统与网络在线，避免其他设备观影中途断连（关闭远程访问或退出应用即自动恢复休眠）。")
+                        Text("允许屏幕正常熄屏省电，仅保持系统与网络在线，避免其他设备观影中途断连（关闭网页服务或退出应用即自动恢复休眠）。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -275,7 +275,7 @@ struct SettingsSheet: View {
                         remotePortText = "\(clamped)"
                         remoteServer.configuredPort = clamped
                         remoteServer.restartWithConfiguredPort()
-                        feedbackMessage = "远程访问端口已更新为 \(clamped)"
+                        feedbackMessage = "网页服务端口已更新为 \(clamped)"
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

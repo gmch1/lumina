@@ -893,7 +893,7 @@ enum RemoteWebUI {
       </div>
       <div>
         <div class="brand-title">Lumina</div>
-        <div class="brand-sub" id="serverHostSub">局域网远程访问</div>
+        <div class="brand-sub" id="serverHostSub">局域网网页端</div>
       </div>
     </div>
 
@@ -1136,7 +1136,7 @@ enum RemoteWebUI {
     if (state.info) {
       $('serverHostSub').textContent = state.isPrivate
         ? '隐私空间 · 独立加密'
-        : `${state.info.hostName} · 远程模式`;
+        : `${state.info.hostName} · 局域网服务`;
     }
   }
 

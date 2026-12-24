@@ -358,7 +358,7 @@ struct AddSourceSheet: View {
                             Text("端口")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
-                            TextField("\(selectedKind.defaultPort)", text: $portText)
+                            TextField(String(selectedKind.defaultPort), text: $portText)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 84)
                         }

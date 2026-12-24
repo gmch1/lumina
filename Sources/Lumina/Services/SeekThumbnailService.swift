@@ -5,7 +5,7 @@ import AppKit
 /// - Quantizes timestamps into 5s/10s buckets so scrubbing across pixels hits an in-memory `NSCache` (0 SSD writes!).
 /// - Uses fast keyframe-only `-ss ... -noaccurate_seek` + 240px JPEG (~7KB) for ~120ms LAN response.
 /// - Strictly privacy-safe: private space frames live only in RAM and are purged instantly on lock.
-final class SeekThumbnailService {
+final class SeekThumbnailService: @unchecked Sendable {
     static let shared = SeekThumbnailService()
 
     private let normalCache = NSCache<NSString, NSData>()
