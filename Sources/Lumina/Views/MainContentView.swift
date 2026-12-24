@@ -346,7 +346,7 @@ struct MainContentView: View {
                         Circle()
                             .fill(Color.green)
                             .frame(width: 6.5, height: 6.5)
-                        Text("远程 :\(remoteServer.activePort)")
+                        Text(verbatim: "网页端 :\(remoteServer.activePort)")
                             .font(.caption.monospacedDigit().weight(.medium))
                     }
                     .padding(.horizontal, 10)
@@ -355,7 +355,7 @@ struct MainContentView: View {
                     .overlay(Capsule().stroke(Color.green.opacity(0.38), lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
-                .help("局域网网页访问运行中，点击查看 IPv4 地址")
+                .help("局域网网页访问运行中 (IPv4 :\(String(remoteServer.activePort)))，点击查看地址")
             }
 
             // Private Space key / lock button

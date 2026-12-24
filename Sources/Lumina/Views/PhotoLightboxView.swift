@@ -103,7 +103,7 @@ struct PhotoLightboxView: View {
                                     Text("· \(cap.formatted(date: .abbreviated, time: .shortened))")
                                 }
                                 if item.width > 0 && item.height > 0 {
-                                    Text("· \(item.width)×\(item.height)")
+                                    Text(verbatim: "· \(item.width)×\(item.height)")
                                 }
                                 if let cam = item.cameraModel {
                                     Text("· \(cam)")
