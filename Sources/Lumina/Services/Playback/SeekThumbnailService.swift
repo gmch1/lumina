@@ -92,6 +92,24 @@ final class SeekThumbnailService: @unchecked Sendable {
         lock.unlock()
     }
 
+    func activeExtractionCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let interactive = activeInteractiveProcsByItem.values.reduce(0) { acc, list in
+            acc + list.filter(\.isRunning).count
+        }
+        let bg = activeBackgroundProcByItem.values.filter(\.isRunning).count
+        return interactive + bg
+    }
+
+    func trimMemoryCache(isPrivate: Bool) {
+        if isPrivate {
+            privateCache.removeAllObjects()
+        } else {
+            normalCache.removeAllObjects()
+        }
+    }
+
     /// Cancels all background timeline pre-warming (e.g. when MacBook switches to battery or Low Power Mode).
     func stopAllPrewarms() {
         lock.lock()

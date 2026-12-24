@@ -502,6 +502,7 @@
       });
       if (!res.ok) throw new Error();
       showToast('已开始刮削');
+      refreshConsole(true);
       setTimeout(() => loadAll(false), 1800);
       setTimeout(() => loadAll(false), 5000);
     } catch {
@@ -900,7 +901,142 @@
     if (!e.target.closest?.('.proto-more-wrap')) {
       $('asMoreProtoMenu')?.classList.remove('open');
     }
+    if (!e.target.closest?.('#consolePopover') && !e.target.closest?.('#consoleBtn')) {
+      closeConsolePopover();
+    }
   });
+
+  // --- Lightweight Web Console (On-Demand Memory Telemetry & Task Queue) ---
+  let consolePollTimer = null;
+  let consoleOpen = false;
+
+  function closeConsolePopover() {
+    if (!consoleOpen) return;
+    consoleOpen = false;
+    $('consolePopover')?.classList.remove('open');
+    clearInterval(consolePollTimer);
+    consolePollTimer = null;
+  }
+
+  async function refreshConsole(trackUntilIdle = false) {
+    const endpoint = state.isPrivate ? '/api/private/console' : '/api/console';
+    try {
+      const res = await fetch(endpoint, { headers: apiHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      renderConsole(data);
+      if (trackUntilIdle && data.hasActiveTasks && !consolePollTimer) {
+        consolePollTimer = setInterval(async () => {
+          const r = await fetch(endpoint, { headers: apiHeaders() }).catch(() => null);
+          if (!r || !r.ok) return;
+          const d = await r.json();
+          renderConsole(d);
+          if (!d.hasActiveTasks && !consoleOpen) {
+            clearInterval(consolePollTimer);
+            consolePollTimer = null;
+            loadAll(false);
+          }
+        }, 1500);
+      }
+    } catch {}
+  }
+
+  function renderConsole(data) {
+    if (!data) return;
+    const tasks = data.tasks || [];
+    const active = tasks.find(t => t.isActive);
+    const btn = $('consoleBtn');
+    const lbl = $('consoleBtnLabel');
+    if (btn && lbl) {
+      if (active) {
+        btn.classList.add('busy');
+        lbl.textContent = active.totalUnits > 0
+          ? `${active.shortLabel} ${active.completedUnits}/${active.totalUnits}`
+          : `${active.shortLabel}中`;
+      } else {
+        btn.classList.remove('busy');
+        lbl.textContent = '';
+      }
+    }
+
+    if (!consoleOpen) return;
+    $('consoleTitle').textContent = state.isPrivate ? '控制台 · 隐私空间' : '控制台';
+    $('consoleMemVal').textContent = data.memory?.appFormatted || '—';
+    const pct = Math.min(100, Math.max(4, ((data.memory?.appBytes || 0) / (1024 * 1024 * 1024)) * 100));
+    $('consoleMemBar').style.width = `${pct.toFixed(1)}%`;
+    $('consoleTranscodes').textContent = String(data.runtime?.activeTranscodes ?? 0);
+    $('consoleSMB').textContent = String(data.runtime?.pooledSMBHandles ?? 0);
+    $('consolePower').textContent = data.runtime?.powerLabel || '—';
+
+    const actionBtn = $('consoleTaskActionBtn');
+    if (data.hasActiveTasks) {
+      actionBtn.style.display = 'inline';
+      actionBtn.textContent = '全部取消';
+      actionBtn.classList.remove('muted');
+      actionBtn.onclick = async () => {
+        const ep = state.isPrivate ? '/api/private/tasks/cancel' : '/api/tasks/cancel';
+        await fetch(ep, { method: 'POST', headers: apiHeaders() }).catch(() => {});
+        refreshConsole(false);
+      };
+    } else if (tasks.length) {
+      actionBtn.style.display = 'inline';
+      actionBtn.textContent = '清空记录';
+      actionBtn.classList.add('muted');
+      actionBtn.onclick = async () => {
+        const ep = state.isPrivate ? '/api/private/tasks/clear' : '/api/tasks/clear';
+        await fetch(ep, { method: 'POST', headers: apiHeaders() }).catch(() => {});
+        refreshConsole(false);
+      };
+    } else {
+      actionBtn.style.display = 'none';
+    }
+
+    const listEl = $('consoleTaskList');
+    if (!tasks.length) {
+      listEl.innerHTML = '<div class="console-empty">当前无后台任务</div>';
+    } else {
+      listEl.innerHTML = tasks.map(t => {
+        const bar = (t.isActive && typeof t.progress === 'number')
+          ? `<div class="console-bar"><div class="console-bar-fill" style="width:${Math.round(t.progress * 100)}%"></div></div>`
+          : '';
+        return `
+          <div class="console-task ${t.isActive ? 'active' : ''}">
+            <div class="console-task-top">
+              <span class="console-task-title">${esc(t.title)}</span>
+              <span class="console-task-stat">${esc(t.statusLabel)}</span>
+            </div>
+            ${bar}
+            ${t.detail ? `<div class="console-task-detail">${esc(t.detail)}</div>` : ''}
+          </div>
+        `;
+      }).join('');
+    }
+  }
+
+  $('consoleBtn').onclick = (e) => {
+    e.stopPropagation();
+    if (consoleOpen) {
+      closeConsolePopover();
+    } else {
+      consoleOpen = true;
+      $('consolePopover').classList.add('open');
+      refreshConsole(false);
+      clearInterval(consolePollTimer);
+      consolePollTimer = setInterval(() => refreshConsole(false), 1500);
+    }
+  };
+  $('consoleCloseBtn').onclick = closeConsolePopover;
+  $('consoleTrimBtn').onclick = async () => {
+    const ep = state.isPrivate ? '/api/private/console/trim-memory' : '/api/console/trim-memory';
+    try {
+      const res = await fetch(ep, { method: 'POST', headers: apiHeaders() });
+      if (!res.ok) throw new Error();
+      showToast('已释放内存缓存');
+      refreshConsole(false);
+    } catch {
+      showToast('释放失败', true);
+    }
+  };
 
   // --- Web Library Management (Add / Rescan / Delete Sources in Normal & Private Space) ---
   let sourceMenuTarget = null;
@@ -1973,6 +2109,7 @@
       const res = await fetch(endpoint, { method: 'POST', headers: apiHeaders() });
       if (!res.ok) throw new Error();
       showToast('已开始刷新媒体库');
+      refreshConsole(true);
       setTimeout(() => loadAll(false), 800);
     } catch {
       showToast('刷新失败，请检查 Mac 连接', true);

@@ -41,6 +41,7 @@ struct SettingsSheet: View {
     @EnvironmentObject private var library: LibraryManager
     @ObservedObject private var remoteServer = RemoteWebServer.shared
     @ObservedObject private var powerMonitor = PowerStateMonitor.shared
+    @ObservedObject private var taskCenter = BackgroundTaskCenter.shared
     @Environment(\.dismiss) private var dismiss
 
     enum SettingsTab: String, CaseIterable, Identifiable {
@@ -473,6 +474,32 @@ struct SettingsSheet: View {
             .padding(16)
             .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(.white.opacity(0.1), lineWidth: 0.8))
+
+            if !library.isPrivateMode {
+                HStack(spacing: 12) {
+                    Image(systemName: "clock.arrow.2.circlepath")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("定时自动检测媒体库")
+                            .font(.callout.weight(.medium))
+                        Text("仅插电时增量扫描新文件与下载完成状态，未变化文件零写盘")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker("", selection: $taskCenter.autoScanInterval) {
+                        ForEach(AutoScanInterval.allCases) { opt in
+                            Text(opt.label).tag(opt)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 112)
+                }
+                .padding(12)
+                .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
 
             VStack(alignment: .leading, spacing: 10) {
                 Text("清理与维护")

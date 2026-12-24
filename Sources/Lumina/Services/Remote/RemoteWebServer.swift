@@ -320,12 +320,19 @@ final class RemoteWebServer: ObservableObject {
         }
     }
 
+    func activeTranscodeCount(includePrivate: Bool) -> Int {
+        let normal = transcoderRegistry.activeCount()
+        let priv = includePrivate ? privateTranscoderRegistry.activeCount() : 0
+        return normal + priv
+    }
+
     /// Immediately revokes all browser Private Space sessions, kills private web transcoders, and closes web private DB handle.
     func revokeAllPrivateSessions() {
         privateSessionTokens.removeAll()
         privateTranscoderRegistry.terminateAll()
         SeekThumbnailService.shared.purgePrivateCache()
         SubtitleService.purgePrivateCache()
+        BackgroundTaskCenter.shared.purgePrivateTasks()
         cachedPrivateSnapshot = nil
         cachedPrivateLibraryJSON = nil
         webPrivateDatabase?.close()
@@ -882,6 +889,76 @@ final class RemoteWebServer: ObservableObject {
                 library.reloadFromDatabase()
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
+            return
+        }
+
+        // GET /console — Live on-demand memory/runtime telemetry & space-isolated task queue
+        if method == "GET" && segments == ["console"] {
+            let res = BackgroundTaskCenter.shared.sampleResources(isPrivate: isPriv)
+            let tasks = BackgroundTaskCenter.shared.tasks(isPrivate: isPriv)
+            let serializedTasks: [[String: Any]] = tasks.prefix(10).map { t in
+                var d: [String: Any] = [
+                    "id": t.id.uuidString,
+                    "kind": t.kind.rawValue,
+                    "shortLabel": t.kind.shortLabel,
+                    "title": t.title,
+                    "status": t.status.rawValue,
+                    "statusLabel": t.statusLabel,
+                    "isActive": t.isActive,
+                    "completedUnits": t.completedUnits,
+                    "totalUnits": t.totalUnits,
+                    "failedUnits": t.failedUnits,
+                    "detail": t.currentDetail
+                ]
+                if let p = t.progress { d["progress"] = p }
+                return d
+            }
+            let payload: [String: Any] = [
+                "memory": [
+                    "appBytes": res.appMemoryBytes,
+                    "appFormatted": res.appMemoryFormatted,
+                    "systemBytes": res.systemTotalMemoryBytes,
+                    "systemFormatted": res.systemMemoryFormatted
+                ],
+                "runtime": [
+                    "activeTranscodes": res.activeTranscodes,
+                    "pooledSMBHandles": res.pooledSMBHandles,
+                    "activeSeekExtracts": res.activeSeekExtracts,
+                    "powerLabel": res.powerLabel,
+                    "isOnACPower": res.isOnACPower,
+                    "isLowPowerMode": res.isLowPowerMode,
+                    "isPreventingSleep": res.isPreventingSleep
+                ],
+                "tasks": serializedTasks,
+                "hasActiveTasks": tasks.contains(where: \.isActive)
+            ]
+            sendJSON(connection, status: "200 OK", payload: payload)
+            return
+        }
+
+        // POST /tasks/cancel — Cancels active scan/scrape tasks in the current space
+        if method == "POST" && segments == ["tasks", "cancel"] {
+            BackgroundTaskCenter.shared.cancelActiveTasks(isPrivate: isPriv)
+            sendJSON(connection, status: "200 OK", payload: ["ok": true])
+            return
+        }
+
+        // POST /tasks/clear — Clears completed task history in the current space
+        if method == "POST" && segments == ["tasks", "clear"] {
+            BackgroundTaskCenter.shared.clearCompletedHistory(isPrivate: isPriv)
+            sendJSON(connection, status: "200 OK", payload: ["ok": true])
+            return
+        }
+
+        // POST /console/trim-memory — Releases non-essential RAM caches cleanly
+        if method == "POST" && segments == ["console", "trim-memory"] {
+            BackgroundTaskCenter.shared.trimMemoryCaches(isPrivate: isPriv)
+            let res = BackgroundTaskCenter.shared.sampleResources(isPrivate: isPriv)
+            sendJSON(connection, status: "200 OK", payload: [
+                "ok": true,
+                "appFormatted": res.appMemoryFormatted,
+                "appBytes": res.appMemoryBytes
+            ])
             return
         }
 
@@ -1586,11 +1663,21 @@ final class RemoteWebServer: ObservableObject {
             invalidateSnapshotCache(isPrivate: isPriv)
         }
         guard let access = buildRemoteAccess(for: source, isPrivate: isPriv) else { return }
+        let scanTaskId = BackgroundTaskCenter.shared.registerTask(
+            kind: forceRefresh ? .forceScrape : .scan,
+            title: "\(forceRefresh ? "重刮" : "扫描")「\(source.name)」",
+            isPrivate: isPriv,
+            status: .running,
+            detail: "正在扫描目录..."
+        )
         if let scanned = try? await LibraryManager.scanItems(for: source, access: access) {
             db.updateSourceLastScannedAt(id: source.id, date: Date())
             db.upsertScannedItems(sourceId: source.id, items: scanned)
             invalidateSnapshotCache(isPrivate: isPriv)
+            BackgroundTaskCenter.shared.finishTask(id: scanTaskId, isPrivate: isPriv, status: .completed, detail: "共索引 \(scanned.count) 项")
             await probePendingHeadless(source: source, database: db, isPrivate: isPriv)
+        } else {
+            BackgroundTaskCenter.shared.finishTask(id: scanTaskId, isPrivate: isPriv, status: .failed, detail: "扫描失败")
         }
     }
 
@@ -1598,8 +1685,21 @@ final class RemoteWebServer: ObservableObject {
         let pending = db.fetchAllItems().filter { $0.sourceId == source.id && $0.probeStatus == .pending }
         guard !pending.isEmpty else { return }
         let access = buildRemoteAccess(for: source, isPrivate: isPriv)
+        var cancelled = false
+        let taskId = BackgroundTaskCenter.shared.registerTask(
+            kind: .probe,
+            title: "解析「\(source.name)」",
+            isPrivate: isPriv,
+            status: .running,
+            totalUnits: pending.count,
+            detail: "待处理 \(pending.count) 项"
+        ) {
+            cancelled = true
+        }
+        var done = 0
+        var failed = 0
         for item in pending {
-            if isPriv && !PrivateSpaceManager.shared.isUnlocked { break }
+            if cancelled || (isPriv && !PrivateSpaceManager.shared.isUnlocked) { break }
             guard let input = bridgeInputString(for: item, source: source, isPrivate: isPriv) else { continue }
             let result: MediaProbeResult? = await Task.detached(priority: .utility) {
                 if item.mediaKind == .photo {
@@ -1618,6 +1718,7 @@ final class RemoteWebServer: ObservableObject {
                     remoteAccess: remoteInfo, isPrivate: isPriv
                 )
             }.value
+            done += 1
             if let result {
                 db.updateProbeResult(
                     itemId: item.id, duration: result.duration, width: result.width, height: result.height,
@@ -1628,8 +1729,19 @@ final class RemoteWebServer: ObservableObject {
                     capturedAt: result.capturedAt, cameraModel: result.cameraModel
                 )
                 invalidateSnapshotCache(isPrivate: isPriv)
+            } else {
+                failed += 1
             }
+            BackgroundTaskCenter.shared.updateTask(
+                id: taskId, isPrivate: isPriv, completedUnits: done, totalUnits: pending.count, failedUnits: failed, detail: item.title
+            )
         }
+        BackgroundTaskCenter.shared.finishTask(
+            id: taskId,
+            isPrivate: isPriv,
+            status: cancelled ? .cancelled : .completed,
+            detail: cancelled ? "已取消" : "已处理 \(done) 项"
+        )
     }
 
     // MARK: - Library JSON Serialization (Zero Credentials Exposed)
@@ -2155,6 +2267,12 @@ private final class RemoteProcessRegistry: @unchecked Sendable {
         lock.lock()
         processes.removeValue(forKey: id)
         lock.unlock()
+    }
+
+    func activeCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return processes.values.filter(\.isRunning).count
     }
 
     func terminateAll() {

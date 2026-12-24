@@ -24,6 +24,9 @@ final class LibraryManager: ObservableObject {
     private var coverPathBySourceId: [UUID: String] = [:]
 
     private var probeTask: Task<Void, Never>?
+    private var activeProbeTaskId: UUID?
+    private var scanQueueTask: Task<Void, Never>?
+    private var queuedScanRequests: [(source: MediaSource, kind: LuminaTaskRecord.Kind, taskId: UUID, isPrivate: Bool)] = []
     private var activeSecurityScopedURLs: [UUID: URL] = [:]
     private var privateDatabase: DatabaseManager?
 
@@ -48,6 +51,7 @@ final class LibraryManager: ObservableObject {
         startBackgroundProbing()
         // Attach IPv4-only LAN Remote Web Server (auto-starts only if user previously enabled it)
         RemoteWebServer.shared.attach(library: self)
+        BackgroundTaskCenter.shared.attach(library: self)
     }
 
     // MARK: - Private Space Dual-Space Switching
@@ -76,6 +80,9 @@ final class LibraryManager: ObservableObject {
 
     func exitPrivateMode() {
         probeTask?.cancel()
+        scanQueueTask?.cancel()
+        queuedScanRequests.removeAll { $0.isPrivate }
+        BackgroundTaskCenter.shared.purgePrivateTasks()
         statusBanner = nil
         errorBanner = nil
 
@@ -100,6 +107,9 @@ final class LibraryManager: ObservableObject {
 
     func resetPrivateSpaceCompletely() {
         probeTask?.cancel()
+        scanQueueTask?.cancel()
+        queuedScanRequests.removeAll { $0.isPrivate }
+        BackgroundTaskCenter.shared.purgePrivateTasks()
         RemoteWebServer.shared.revokeAllPrivateSessions()
         SMBStreamingServer.shared.purgePrivateTargets()
         privateDatabase?.close()
@@ -485,38 +495,20 @@ final class LibraryManager: ObservableObject {
     /// One-click scrape for a single library: scans new/changed files, parses offline metadata
     /// (zero online lookups for Home Media), and extracts video frames / photo EXIF & thumbnails.
     func scrapeSource(_ source: MediaSource, forceRefresh: Bool = false) {
-        if forceRefresh {
-            activeDatabase.resetProbeCache(sourceId: source.id)
-            if isPrivateMode {
-                PrivateThumbnailCache.shared.clear()
-            } else {
-                ThumbnailMemoryCache.shared.clear()
-            }
-            reloadFromDatabase()
-        }
-        Task {
-            await scanSource(source)
-        }
+        enqueueScan(
+            sources: [source],
+            kind: forceRefresh ? .forceScrape : .scrape,
+            forceRefresh: forceRefresh
+        )
     }
 
     /// Global one-click scrape across all libraries in the current space.
     func scrapeAll(forceRefresh: Bool = false) {
-        if forceRefresh {
-            for src in sources {
-                activeDatabase.resetProbeCache(sourceId: src.id)
-            }
-            if isPrivateMode {
-                PrivateThumbnailCache.shared.clear()
-            } else {
-                ThumbnailMemoryCache.shared.clear()
-            }
-            reloadFromDatabase()
-        }
-        Task {
-            for src in sources {
-                await scanSource(src)
-            }
-        }
+        enqueueScan(
+            sources: sources,
+            kind: forceRefresh ? .forceScrape : .scrape,
+            forceRefresh: forceRefresh
+        )
     }
 
     /// Returns the cover thumbnail of the first media file (with a thumbnail) in the given library.
@@ -525,19 +517,80 @@ final class LibraryManager: ObservableObject {
     }
 
     func rescanAll() {
-        Task {
-            for src in sources {
-                await scanSource(src)
+        enqueueScan(sources: sources, kind: .scan, forceRefresh: false)
+    }
+
+    /// Deduplicated, cancellable serial scan queue backed by `BackgroundTaskCenter`.
+    private func enqueueScan(sources targetSources: [MediaSource], kind: LuminaTaskRecord.Kind, forceRefresh: Bool) {
+        guard !targetSources.isEmpty else { return }
+        let capturedPrivate = isPrivateMode
+        if forceRefresh {
+            for src in targetSources {
+                activeDatabase.resetProbeCache(sourceId: src.id)
             }
+            if capturedPrivate {
+                PrivateThumbnailCache.shared.clear()
+            } else {
+                ThumbnailMemoryCache.shared.clear()
+            }
+            reloadFromDatabase()
+        }
+
+        for src in targetSources {
+            // Skip duplicate queued scan for the same source in the same space
+            if queuedScanRequests.contains(where: { $0.source.id == src.id && $0.isPrivate == capturedPrivate }) {
+                continue
+            }
+            let title = "\(kind.shortLabel)「\(src.name)」"
+            let taskId = BackgroundTaskCenter.shared.registerTask(
+                kind: kind,
+                title: title,
+                isPrivate: capturedPrivate,
+                status: .queued,
+                detail: "等待扫描..."
+            ) { [weak self] in
+                self?.scanQueueTask?.cancel()
+                self?.queuedScanRequests.removeAll { $0.isPrivate == capturedPrivate }
+                self?.isScanning = false
+                self?.statusBanner = nil
+            }
+            queuedScanRequests.append((src, kind, taskId, capturedPrivate))
+        }
+
+        guard scanQueueTask == nil else { return }
+        scanQueueTask = Task { [weak self] in
+            guard let self else { return }
+            while !self.queuedScanRequests.isEmpty {
+                if Task.isCancelled { break }
+                let req = self.queuedScanRequests.removeFirst()
+                if req.isPrivate != self.isPrivateMode {
+                    BackgroundTaskCenter.shared.finishTask(id: req.taskId, isPrivate: req.isPrivate, status: .cancelled, detail: "已切换空间")
+                    continue
+                }
+                BackgroundTaskCenter.shared.updateTask(id: req.taskId, isPrivate: req.isPrivate, status: .running, detail: "正在扫描目录...")
+                await self.scanSource(req.source, existingTaskId: req.taskId)
+            }
+            self.scanQueueTask = nil
         }
     }
 
-    func scanSource(_ source: MediaSource) async {
+    func scanSource(_ source: MediaSource, existingTaskId: UUID? = nil) async {
         let targetDB = activeDatabase
         let capturedPrivate = isPrivateMode
         isScanning = true
         errorBanner = nil
         statusBanner = "正在扫描「\(source.name)」..."
+
+        let taskId = existingTaskId ?? BackgroundTaskCenter.shared.registerTask(
+            kind: .scan,
+            title: "扫描「\(source.name)」",
+            isPrivate: capturedPrivate,
+            status: .running,
+            detail: "正在扫描目录..."
+        ) { [weak self] in
+            self?.isScanning = false
+            self?.statusBanner = nil
+        }
 
         do {
             let scannedItems: [MediaItem]
@@ -549,7 +602,8 @@ final class LibraryManager: ObservableObject {
             }
 
             // Abort commit if user switched/locked space mid-scan!
-            guard self.isPrivateMode == capturedPrivate else {
+            guard !Task.isCancelled, self.isPrivateMode == capturedPrivate else {
+                BackgroundTaskCenter.shared.finishTask(id: taskId, isPrivate: capturedPrivate, status: .cancelled, detail: "已取消")
                 isScanning = false
                 statusBanner = nil
                 return
@@ -560,12 +614,15 @@ final class LibraryManager: ObservableObject {
 
             reloadFromDatabase()
             let unit = source.contentType == .homeMedia ? "个文件" : "个视频"
-            statusBanner = "「\(source.name)」已索引 \(scannedItems.count) \(unit)"
+            let summary = "共索引 \(scannedItems.count) \(unit)"
+            BackgroundTaskCenter.shared.finishTask(id: taskId, isPrivate: capturedPrivate, status: .completed, detail: summary)
+            statusBanner = "「\(source.name)」\(summary)"
             isScanning = false
             startBackgroundProbing()
         } catch {
             isScanning = false
             statusBanner = nil
+            BackgroundTaskCenter.shared.finishTask(id: taskId, isPrivate: capturedPrivate, status: .failed, detail: error.localizedDescription)
             errorBanner = "扫描「\(source.name)」失败：\(error.localizedDescription)"
         }
     }
@@ -687,6 +744,10 @@ final class LibraryManager: ObservableObject {
 
     func startBackgroundProbing() {
         probeTask?.cancel()
+        if let prevId = activeProbeTaskId {
+            BackgroundTaskCenter.shared.finishTask(id: prevId, isPrivate: isPrivateMode, status: .cancelled, detail: "已合并到新任务")
+            activeProbeTaskId = nil
+        }
         let snapshotItems = items
         guard !snapshotItems.isEmpty else { return }
 
@@ -722,8 +783,22 @@ final class LibraryManager: ObservableObject {
             guard !workItems.isEmpty else { return }
 
             let total = workItems.count
-            let maxConcurrency = 3
+            let maxConcurrency = PowerStateMonitor.canRunBackgroundWorkNow ? 3 : 1
             var completed = 0
+            var failed = 0
+
+            let probeTaskId = BackgroundTaskCenter.shared.registerTask(
+                kind: .probe,
+                title: "媒体解析与封面生成",
+                isPrivate: capturedPrivate,
+                status: .running,
+                totalUnits: total,
+                detail: "待处理 \(total) 项"
+            ) { [weak self] in
+                self?.probeTask?.cancel()
+                self?.statusBanner = nil
+            }
+            self.activeProbeTaskId = probeTaskId
 
             await withTaskGroup(of: (MediaItem, MediaProbeResult?).self) { group in
                 var nextIdx = 0
@@ -817,6 +892,7 @@ final class LibraryManager: ObservableObject {
                             self.rebuildDerivedShelves()
                         }
                     } else {
+                        failed += 1
                         targetDB.updateProbeResult(
                             itemId: item.id,
                             duration: item.duration,
@@ -834,11 +910,26 @@ final class LibraryManager: ObservableObject {
                             self.rebuildDerivedShelves()
                         }
                     }
+                    BackgroundTaskCenter.shared.updateTask(
+                        id: probeTaskId,
+                        isPrivate: capturedPrivate,
+                        completedUnits: completed,
+                        totalUnits: total,
+                        failedUnits: failed,
+                        detail: item.title
+                    )
                     enqueueNext()
                 }
             }
 
-            if !Task.isCancelled && self.isPrivateMode == capturedPrivate {
+            if self.activeProbeTaskId == probeTaskId {
+                self.activeProbeTaskId = nil
+            }
+            if Task.isCancelled || self.isPrivateMode != capturedPrivate {
+                BackgroundTaskCenter.shared.finishTask(id: probeTaskId, isPrivate: capturedPrivate, status: .cancelled, detail: "已取消")
+            } else {
+                let doneDetail = failed > 0 ? "完成 \(completed - failed) 项，\(failed) 项失败" : "已处理 \(completed) 项"
+                BackgroundTaskCenter.shared.finishTask(id: probeTaskId, isPrivate: capturedPrivate, status: .completed, detail: doneDetail)
                 self.statusBanner = nil
             }
         }

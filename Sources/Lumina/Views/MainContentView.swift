@@ -13,6 +13,7 @@ enum SidebarDestination: Hashable {
 struct MainContentView: View {
     @EnvironmentObject private var library: LibraryManager
     @ObservedObject private var remoteServer = RemoteWebServer.shared
+    @ObservedObject private var taskCenter = BackgroundTaskCenter.shared
 
     @State private var selection: SidebarDestination? = .home
     @State private var searchText = ""
@@ -22,6 +23,7 @@ struct MainContentView: View {
     @State private var settingsInitialTab: SettingsSheet.SettingsTab? = nil
     @State private var showPinSheet = false
     @State private var showWebQRPopover = false
+    @State private var showConsolePopover = false
     @State private var confirmQuickClearProgress = false
     @State private var inspectedItem: MediaItem?
     @State private var selectedSeries: SeriesGroup?
@@ -458,6 +460,39 @@ struct MainContentView: View {
                 .buttonStyle(.plain)
                 .pointingHandCursor()
                 .help("隐私空间")
+            }
+
+            // Compact Console & Task Queue pill (shows live progress when running, subtle icon when idle)
+            let activeTask = taskCenter.activeTask(isPrivate: library.isPrivateMode)
+            Button {
+                showConsolePopover.toggle()
+            } label: {
+                if let activeTask {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(activeTask.totalUnits > 0
+                             ? "\(activeTask.kind.shortLabel) \(activeTask.completedUnits)/\(activeTask.totalUnits)"
+                             : "\(activeTask.kind.shortLabel)中")
+                            .font(.caption.monospacedDigit().weight(.medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: LuminaUI.Control.topBarButton)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.cyan.opacity(0.45), lineWidth: 0.8))
+                } else {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
+                        .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
+                }
+            }
+            .buttonStyle(.plain)
+            .pointingHandCursor()
+            .help("控制台：内存状态与任务队列")
+            .popover(isPresented: $showConsolePopover, arrowEdge: .bottom) {
+                ConsolePopoverView()
+                    .environmentObject(library)
             }
 
             Button {

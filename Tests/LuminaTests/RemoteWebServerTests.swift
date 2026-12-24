@@ -180,5 +180,24 @@ final class RemoteWebServerTests: XCTestCase {
 
         let (_, afterLockResp) = try await session.data(for: privLibReq)
         XCTAssertEqual((afterLockResp as? HTTPURLResponse)?.statusCode, 401, "Revoked token must be rejected immediately")
+
+        // 8. /api/console returns valid app memory telemetry and NEVER leaks Private Space tasks
+        let tc = BackgroundTaskCenter.shared
+        let privTaskId = tc.registerTask(kind: .scrape, title: "PRIV_TASK_\(secretMarker)", isPrivate: true, totalUnits: 5)
+        let normTaskId = tc.registerTask(kind: .scan, title: "扫描普通库", isPrivate: false, totalUnits: 3)
+        defer {
+            tc.finishTask(id: normTaskId, isPrivate: false)
+            tc.clearCompletedHistory(isPrivate: false)
+            tc.purgePrivateTasks()
+        }
+        XCTAssertGreaterThan(BackgroundTaskCenter.currentAppFootprintBytes(), 0)
+        let (consoleData, consoleResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(testPort)/api/console")!)
+        XCTAssertEqual((consoleResp as? HTTPURLResponse)?.statusCode, 200)
+        let consoleStr = String(data: consoleData, encoding: .utf8) ?? ""
+        XCTAssertTrue(consoleStr.contains("扫描普通库"))
+        XCTAssertFalse(consoleStr.contains(secretMarker), "Normal /api/console must NEVER leak Private Space task titles")
+        tc.purgePrivateTasks()
+        XCTAssertTrue(tc.tasks(isPrivate: true).isEmpty)
+        _ = privTaskId
     }
 }

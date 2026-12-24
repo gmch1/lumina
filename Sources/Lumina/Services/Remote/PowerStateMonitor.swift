@@ -131,6 +131,7 @@ final class PowerStateMonitor: ObservableObject {
 
     private func handleSystemWillSleep() {
         isSystemSleeping = true
+        BackgroundTaskCenter.shared.handleSystemWillSleep()
         SeekThumbnailService.shared.suspendAllActivity()
         SMBStreamingServer.shared.suspendForSystemSleep()
         RemoteWebServer.shared.handleSystemWillSleep()

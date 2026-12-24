@@ -1687,3 +1687,117 @@
     .seekbar-wrap:hover .seekbar-preview { opacity: 0; }
     .seekbar-wrap.scrubbing .seekbar-preview { opacity: 1; }
   }
+
+  /* Lightweight Console / Activity Monitor Popover */
+  .console-trigger-btn.busy {
+    width: auto;
+    padding: 0 11px;
+    gap: 6px;
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #e0f2fe;
+  }
+  .console-trigger-label {
+    display: none;
+    font-size: var(--fs-caption);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .console-trigger-btn.busy .console-trigger-label { display: inline; }
+  .console-popover {
+    position: fixed;
+    top: 60px;
+    right: 20px;
+    width: 344px;
+    max-width: calc(100vw - 24px);
+    z-index: 210;
+    display: none;
+    flex-direction: column;
+    gap: 12px;
+    padding: 15px;
+    border-radius: 14px;
+    background: rgba(18, 21, 30, 0.96);
+    border: 1px solid rgba(255,255,255,0.14);
+    box-shadow: 0 18px 46px rgba(0,0,0,0.62);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+  }
+  .console-popover.open { display: flex; }
+  .console-head { display: flex; align-items: center; justify-content: space-between; }
+  .console-head-title { font-size: 14px; font-weight: 700; color: var(--text); }
+  .console-box {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    border-radius: 11px;
+    background: rgba(255,255,255,0.045);
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .console-mem-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .console-k { font-size: 11px; color: var(--muted); }
+  .console-mem-val { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; color: #fff; margin-top: 2px; }
+  .console-pill-btn {
+    border: 1px solid rgba(255,255,255,0.15);
+    background: rgba(255,255,255,0.09);
+    color: var(--text);
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .console-pill-btn:hover { background: rgba(255,255,255,0.16); }
+  .console-bar { height: 4px; border-radius: 999px; background: rgba(255,255,255,0.1); overflow: hidden; }
+  .console-bar-fill { height: 100%; border-radius: 999px; background: rgba(56, 189, 248, 0.85); transition: width 0.25s ease; }
+  .console-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+  .console-metric {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 7px 8px;
+    border-radius: 8px;
+    background: rgba(255,255,255,0.045);
+  }
+  .console-v { font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.92); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .console-sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .console-link-btn {
+    border: none;
+    background: transparent;
+    color: #fb923c;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 0;
+  }
+  .console-link-btn.muted { color: var(--muted); }
+  .console-task-list { display: flex; flex-direction: column; gap: 7px; max-height: 220px; overflow-y: auto; }
+  .console-empty {
+    font-size: 12px;
+    color: var(--muted);
+    padding: 12px;
+    border-radius: 9px;
+    background: rgba(255,255,255,0.035);
+  }
+  .console-task {
+    padding: 9px 10px;
+    border-radius: 9px;
+    background: rgba(255,255,255,0.04);
+    border: 1px solid rgba(255,255,255,0.06);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .console-task.active { border-color: rgba(56, 189, 248, 0.32); background: rgba(56, 189, 248, 0.08); }
+  .console-task-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; font-weight: 600; }
+  .console-task-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .console-task-stat { font-size: 11px; color: var(--muted); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .console-task.active .console-task-stat { color: #38bdf8; }
+  .console-task-detail { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

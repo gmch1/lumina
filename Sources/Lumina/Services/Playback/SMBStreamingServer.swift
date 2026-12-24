@@ -280,6 +280,31 @@ final class SMBStreamingServer {
         purgeAllSMBHandles()
     }
 
+    func activeTranscodeCount(includePrivate: Bool) -> Int {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        return activeTranscodeProcesses.values.filter { entry in
+            entry.process.isRunning && (includePrivate || !entry.isPrivate)
+        }.count
+    }
+
+    func pooledSMBHandleCount() -> Int {
+        smbPoolLock.lock()
+        defer { smbPoolLock.unlock() }
+        return smbHandlePool.values.reduce(0) { $0 + $1.count }
+    }
+
+    /// Releases idle pooled SMB handles and RAM edge cache without interrupting active playback streams.
+    func trimMemoryCaches(isPrivate: Bool) {
+        if isPrivate {
+            privateEdgeCache.removeAllObjects()
+            purgePrivateSMBHandles()
+        } else {
+            normalEdgeCache.removeAllObjects()
+            purgeAllSMBHandles()
+        }
+    }
+
     private func cachedEdgeSlice(key: String, isPrivate: Bool, start: Int64, endInclusive: Int64) -> (fileSize: Int64, data: Data)? {
         let cache = isPrivate ? privateEdgeCache : normalEdgeCache
         edgeCacheLock.lock()
