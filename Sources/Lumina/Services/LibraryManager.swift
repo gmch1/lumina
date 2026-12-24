@@ -8,9 +8,18 @@ final class LibraryManager: ObservableObject {
     @Published var isScanning = false
     @Published var statusBanner: String?
     @Published var errorBanner: String?
+    @Published private(set) var isPrivateMode = false
 
     private var probeTask: Task<Void, Never>?
     private var activeSecurityScopedURLs: [UUID: URL] = [:]
+    private var privateDatabase: DatabaseManager?
+
+    var activeDatabase: DatabaseManager {
+        if isPrivateMode, let privateDatabase {
+            return privateDatabase
+        }
+        return DatabaseManager.shared
+    }
 
     init() {
         SMBStreamingServer.shared.startIfNeeded()
@@ -26,9 +35,66 @@ final class LibraryManager: ObservableObject {
         startBackgroundProbing()
     }
 
+    // MARK: - Private Space Dual-Space Switching
+
+    func enterPrivateMode() {
+        guard PrivateSpaceManager.shared.isUnlocked else { return }
+        probeTask?.cancel()
+        statusBanner = nil
+        errorBanner = nil
+
+        if privateDatabase == nil {
+            let db = DatabaseManager(
+                baseDirectory: PrivateSpaceManager.shared.privateRootDirectory,
+                dbFileName: "private.sqlite",
+                isPrivate: true
+            )
+            _ = db.upgradeOutdatedScraperMetadata()
+            privateDatabase = db
+        }
+
+        isPrivateMode = true
+        reloadFromDatabase()
+        restoreLocalBookmarks()
+        startBackgroundProbing()
+    }
+
+    func exitPrivateMode() {
+        probeTask?.cancel()
+        statusBanner = nil
+        errorBanner = nil
+
+        SMBStreamingServer.shared.purgePrivateTargets()
+        privateDatabase?.close()
+        privateDatabase = nil
+        PrivateSpaceManager.shared.lock()
+
+        isPrivateMode = false
+        reloadFromDatabase()
+        startBackgroundProbing()
+    }
+
+    func clearActivePlaybackHistory() {
+        StorageManager.clearPlaybackHistory(database: activeDatabase)
+        reloadFromDatabase()
+    }
+
+    func resetPrivateSpaceCompletely() {
+        probeTask?.cancel()
+        SMBStreamingServer.shared.purgePrivateTargets()
+        privateDatabase?.close()
+        privateDatabase = nil
+        PrivateSpaceManager.shared.resetAndEraseSpace()
+        if isPrivateMode {
+            isPrivateMode = false
+            reloadFromDatabase()
+            startBackgroundProbing()
+        }
+    }
+
     func reloadFromDatabase() {
-        sources = DatabaseManager.shared.fetchSources()
-        items = DatabaseManager.shared.fetchAllItems()
+        sources = activeDatabase.fetchSources()
+        items = activeDatabase.fetchAllItems()
     }
 
     // MARK: - Computed Shelves (Apple TV Layout)
@@ -138,7 +204,7 @@ final class LibraryManager: ObservableObject {
         if didAccess {
             activeSecurityScopedURLs[source.id] = url
         }
-        DatabaseManager.shared.saveSource(source)
+        activeDatabase.saveSource(source)
         reloadFromDatabase()
         Task {
             await scanSource(source)
@@ -153,7 +219,7 @@ final class LibraryManager: ObservableObject {
         }
         let typeChanged = updated.contentType != contentType
         updated.contentType = contentType
-        DatabaseManager.shared.saveSource(updated)
+        activeDatabase.saveSource(updated)
         reloadFromDatabase()
         if typeChanged {
             Task {
@@ -247,10 +313,14 @@ final class LibraryManager: ObservableObject {
         }.value
 
         if !password.isEmpty {
-            try KeychainService.savePassword(password, account: keychainAccount)
+            if isPrivateMode {
+                try PrivateSpaceManager.shared.savePrivatePassword(password, account: keychainAccount)
+            } else {
+                try KeychainService.savePassword(password, account: keychainAccount)
+            }
         }
 
-        DatabaseManager.shared.saveSource(candidate)
+        activeDatabase.saveSource(candidate)
         reloadFromDatabase()
         await scanSource(candidate)
     }
@@ -281,7 +351,7 @@ final class LibraryManager: ObservableObject {
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveTLS = (kind == .ftps) ? true : ((kind == .webdav) ? useTLS : false)
 
-        let existingPassword = existing.keychainAccount.flatMap { KeychainService.loadPassword(account: $0) } ?? ""
+        let existingPassword = existing.keychainAccount.flatMap { loadSourcePassword(account: $0) } ?? ""
         let effectivePassword = password.isEmpty ? existingPassword : password
         let account = existing.keychainAccount ?? "\(kind.rawValue)-\(existing.id.uuidString)"
 
@@ -309,10 +379,14 @@ final class LibraryManager: ObservableObject {
         }.value
 
         if !effectivePassword.isEmpty {
-            try KeychainService.savePassword(effectivePassword, account: account)
+            if isPrivateMode {
+                try PrivateSpaceManager.shared.savePrivatePassword(effectivePassword, account: account)
+            } else {
+                try KeychainService.savePassword(effectivePassword, account: account)
+            }
         }
 
-        DatabaseManager.shared.saveSource(updated)
+        activeDatabase.saveSource(updated)
         reloadFromDatabase()
         await scanSource(updated)
     }
@@ -345,17 +419,21 @@ final class LibraryManager: ObservableObject {
 
     func removeSource(_ source: MediaSource) {
         if let account = source.keychainAccount {
-            KeychainService.deletePassword(account: account)
+            if isPrivateMode {
+                PrivateSpaceManager.shared.deletePrivatePassword(account: account)
+            } else {
+                KeychainService.deletePassword(account: account)
+            }
         }
         if let url = activeSecurityScopedURLs.removeValue(forKey: source.id) {
             url.stopAccessingSecurityScopedResource()
         }
-        DatabaseManager.shared.deleteSource(id: source.id)
+        activeDatabase.deleteSource(id: source.id)
         reloadFromDatabase()
     }
 
     func forceRescrapeSource(_ source: MediaSource) {
-        DatabaseManager.shared.resetProbeCache(sourceId: source.id)
+        activeDatabase.resetProbeCache(sourceId: source.id)
         reloadFromDatabase()
         Task {
             await scanSource(source)
@@ -371,6 +449,8 @@ final class LibraryManager: ObservableObject {
     }
 
     func scanSource(_ source: MediaSource) async {
+        let targetDB = activeDatabase
+        let capturedPrivate = isPrivateMode
         isScanning = true
         errorBanner = nil
         statusBanner = "正在扫描「\(source.name)」..."
@@ -384,10 +464,17 @@ final class LibraryManager: ObservableObject {
                 scannedItems = try await scanRemoteSource(source)
             }
 
+            // Abort commit if user switched/locked space mid-scan!
+            guard self.isPrivateMode == capturedPrivate else {
+                isScanning = false
+                statusBanner = nil
+                return
+            }
+
             var updatedSource = source
             updatedSource.lastScannedAt = Date()
-            DatabaseManager.shared.saveSource(updatedSource)
-            DatabaseManager.shared.upsertScannedItems(sourceId: source.id, items: scannedItems)
+            targetDB.saveSource(updatedSource)
+            targetDB.upsertScannedItems(sourceId: source.id, items: scannedItems)
 
             reloadFromDatabase()
             let unit = source.contentType == .homeMedia ? "个文件" : "个视频"
@@ -534,6 +621,9 @@ final class LibraryManager: ObservableObject {
         }
         guard !workItems.isEmpty else { return }
 
+        let targetDB = activeDatabase
+        let capturedPrivate = isPrivateMode
+
         probeTask = Task { [weak self] in
             guard let self else { return }
             let total = workItems.count
@@ -551,9 +641,9 @@ final class LibraryManager: ObservableObject {
                         if item.mediaKind == .photo {
                             let photoRes: PhotoProbeResult?
                             if let access {
-                                photoRes = PhotoProbeService.probe(access: access, relativePath: item.relativePath, itemId: item.id)
+                                photoRes = PhotoProbeService.probe(access: access, relativePath: item.relativePath, itemId: item.id, isPrivate: capturedPrivate)
                             } else {
-                                photoRes = PhotoProbeService.probeLocal(path: inputTarget, itemId: item.id)
+                                photoRes = PhotoProbeService.probeLocal(path: inputTarget, itemId: item.id, isPrivate: capturedPrivate)
                             }
                             if let pr = photoRes {
                                 let mapped = MediaProbeResult(
@@ -579,7 +669,8 @@ final class LibraryManager: ObservableObject {
                             input: inputTarget,
                             itemId: item.id,
                             fileName: item.fileName,
-                            remoteAccess: remoteInfo
+                            remoteAccess: remoteInfo,
+                            isPrivate: capturedPrivate
                         )
                         return (item, result)
                     }
@@ -590,12 +681,12 @@ final class LibraryManager: ObservableObject {
                 }
 
                 for await (item, probeResult) in group {
-                    if Task.isCancelled { break }
+                    if Task.isCancelled || self.isPrivateMode != capturedPrivate { break }
                     completed += 1
                     self.statusBanner = "正在解析媒体与生成封面 (\(completed)/\(total))：\(item.title)"
 
                     if let result = probeResult {
-                        DatabaseManager.shared.updateProbeResult(
+                        targetDB.updateProbeResult(
                             itemId: item.id,
                             duration: result.duration,
                             width: result.width,
@@ -612,7 +703,7 @@ final class LibraryManager: ObservableObject {
                             cameraModel: result.cameraModel
                         )
                     } else {
-                        DatabaseManager.shared.updateProbeResult(
+                        targetDB.updateProbeResult(
                             itemId: item.id,
                             duration: item.duration,
                             width: item.width,
@@ -630,7 +721,7 @@ final class LibraryManager: ObservableObject {
                 }
             }
 
-            if !Task.isCancelled {
+            if !Task.isCancelled && self.isPrivateMode == capturedPrivate {
                 self.statusBanner = nil
             }
         }
@@ -638,11 +729,18 @@ final class LibraryManager: ObservableObject {
 
     // MARK: - Playback URL & Sidecar Subtitles
 
+    private func loadSourcePassword(account: String) -> String? {
+        if isPrivateMode {
+            return PrivateSpaceManager.shared.loadPrivatePassword(account: account)
+        }
+        return KeychainService.loadPassword(account: account)
+    }
+
     func smbConfig(for source: MediaSource) -> SMBConfig? {
         guard source.kind == .smb,
               let host = source.smbHost,
               let share = source.smbShare else { return nil }
-        let password = source.keychainAccount.flatMap { KeychainService.loadPassword(account: $0) }
+        let password = source.keychainAccount.flatMap { loadSourcePassword(account: $0) }
         return SMBConfig(
             host: host,
             port: source.smbPort,
@@ -654,7 +752,7 @@ final class LibraryManager: ObservableObject {
     }
 
     func remoteAccess(for source: MediaSource) -> RemoteSourceAccess? {
-        let password = source.keychainAccount.flatMap { KeychainService.loadPassword(account: $0) }
+        let password = source.keychainAccount.flatMap { loadSourcePassword(account: $0) }
         return buildRemoteAccess(for: source, passwordOverride: password)
     }
 
@@ -710,37 +808,42 @@ final class LibraryManager: ObservableObject {
     func streamTarget(for item: MediaItem) -> SMBStreamingServer.StreamTarget? {
         guard let src = source(for: item),
               let access = remoteAccess(for: src) else { return nil }
+        let priv = isPrivateMode
         switch access {
         case .local(let base):
             let full = URL(fileURLWithPath: base).appendingPathComponent(item.relativePath).path
-            return SMBStreamingServer.StreamTarget(localPath: full, fileName: item.fileName)
+            return SMBStreamingServer.StreamTarget(localPath: full, fileName: item.fileName, isPrivate: priv)
         case .smb(let config):
             return SMBStreamingServer.StreamTarget(
                 config: config,
                 relativePath: item.relativePath,
                 fileName: item.fileName,
-                fileSize: item.fileSize
+                fileSize: item.fileSize,
+                isPrivate: priv
             )
         case .webdav(let config):
             return SMBStreamingServer.StreamTarget(
                 webdavConfig: config,
                 relativePath: item.relativePath,
                 fileName: item.fileName,
-                fileSize: item.fileSize
+                fileSize: item.fileSize,
+                isPrivate: priv
             )
         case .ftp(let config):
             return SMBStreamingServer.StreamTarget(
                 ftpConfig: config,
                 relativePath: item.relativePath,
                 fileName: item.fileName,
-                fileSize: item.fileSize
+                fileSize: item.fileSize,
+                isPrivate: priv
             )
         case .nfs(let config):
             return SMBStreamingServer.StreamTarget(
                 nfsConfig: config,
                 relativePath: item.relativePath,
                 fileName: item.fileName,
-                fileSize: item.fileSize
+                fileSize: item.fileSize,
+                isPrivate: priv
             )
         }
     }
@@ -776,8 +879,10 @@ final class LibraryManager: ObservableObject {
         guard let src = source(for: item) else { return [] }
         let access = remoteAccess(for: src)
         let prefix = src.kind.rawValue
+        let db = activeDatabase
+        let priv = isPrivateMode
         return await Task.detached(priority: .utility) {
-            SubtitleService.discoverSidecarSubtitles(item: item, access: access, prefix: prefix)
+            SubtitleService.discoverSidecarSubtitles(item: item, access: access, prefix: prefix, database: db, isPrivate: priv)
         }.value
     }
 
@@ -786,7 +891,7 @@ final class LibraryManager: ObservableObject {
     func savePlaybackProgress(itemId: UUID, position: Double, duration: Double) {
         let watched = duration > 10 && (position / duration) >= 0.94
         let storedPos = watched ? 0 : position
-        DatabaseManager.shared.updatePlaybackProgress(
+        activeDatabase.updatePlaybackProgress(
             itemId: itemId,
             position: storedPos,
             duration: duration > 1 ? duration : nil,
@@ -803,7 +908,7 @@ final class LibraryManager: ObservableObject {
 
     func toggleWatched(item: MediaItem) {
         let newWatched = !item.isWatched
-        DatabaseManager.shared.updatePlaybackProgress(
+        activeDatabase.updatePlaybackProgress(
             itemId: item.id,
             position: newWatched ? 0 : item.playbackPosition,
             duration: nil,

@@ -27,9 +27,8 @@ struct StorageStats {
 
 enum StorageManager {
     /// Calculates exact on-disk cache footprint across thumbnails, orphan files, subtitles (recursive), and SQLite.
-    static func inspectStorage() -> StorageStats {
+    static func inspectStorage(database db: DatabaseManager = .shared) -> StorageStats {
         let fm = FileManager.default
-        let db = DatabaseManager.shared
         let referencedThumbs = db.allReferencedThumbnailPaths()
         let savedSubPaths = db.allSavedSubtitlePaths()
 
@@ -66,7 +65,8 @@ enum StorageManager {
             }
         }
 
-        for name in ["lumina.sqlite", "lumina.sqlite-wal", "lumina.sqlite-shm"] {
+        let dbPrefix = db.isPrivate ? "private.sqlite" : "lumina.sqlite"
+        for name in [dbPrefix, "\(dbPrefix)-wal", "\(dbPrefix)-shm"] {
             let url = db.appSupportDirectory.appendingPathComponent(name)
             if let sz = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
                 stats.databaseBytes += Int64(sz)
@@ -79,9 +79,8 @@ enum StorageManager {
     /// Removes unreferenced orphan thumbnails and temporary cached sidecar subtitles, then compacts SQLite.
     /// Strictly preserves all active thumbnails, user-downloaded/imported subtitles (`saved_subtitles`), and watch history.
     @discardableResult
-    static func pruneOrphansAndOptimize(clearSubtitles: Bool = true) -> (removedFiles: Int, freedBytes: Int64) {
+    static func pruneOrphansAndOptimize(clearSubtitles: Bool = true, database db: DatabaseManager = .shared) -> (removedFiles: Int, freedBytes: Int64) {
         let fm = FileManager.default
-        let db = DatabaseManager.shared
         let referencedThumbs = db.allReferencedThumbnailPaths()
         let savedSubPaths = db.allSavedSubtitlePaths()
 
@@ -136,21 +135,23 @@ enum StorageManager {
     }
 
     /// Clears all cached thumbnails from disk and marks items for lazy regeneration.
-    static func clearAllThumbnails() {
+    static func clearAllThumbnails(database db: DatabaseManager = .shared) {
         let fm = FileManager.default
-        let db = DatabaseManager.shared
         if let thumbFiles = try? fm.contentsOfDirectory(at: db.thumbnailsDirectory, includingPropertiesForKeys: nil) {
             for url in thumbFiles {
                 try? fm.removeItem(at: url)
             }
+        }
+        if db.isPrivate {
+            PrivateThumbnailCache.shared.clear()
         }
         db.clearAllThumbnailReferences()
         db.vacuumDatabase()
     }
 
     /// Clears all encrypted playback positions and watched states while keeping libraries and thumbnails.
-    static func clearPlaybackHistory() {
-        DatabaseManager.shared.clearAllPlaybackHistory()
-        DatabaseManager.shared.vacuumDatabase()
+    static func clearPlaybackHistory(database db: DatabaseManager = .shared) {
+        db.clearAllPlaybackHistory()
+        db.vacuumDatabase()
     }
 }

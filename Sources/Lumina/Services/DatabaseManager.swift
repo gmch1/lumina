@@ -12,7 +12,12 @@ struct SavedSubtitle: Identifiable, Hashable, Codable {
 }
 
 final class DatabaseManager {
-    static let shared = DatabaseManager()
+    static let shared: DatabaseManager = {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let appDir = base.appendingPathComponent("Lumina", isDirectory: true)
+        return DatabaseManager(baseDirectory: appDir, dbFileName: "lumina.sqlite", isPrivate: false)
+    }()
 
     private struct EncryptedPlaybackPayload: Codable {
         let position: Double
@@ -20,9 +25,10 @@ final class DatabaseManager {
         let lastPlayedAt: Double?
     }
 
-    private let queue = DispatchQueue(label: "com.lumina.database", qos: .userInitiated)
+    private let queue: DispatchQueue
     private var db: OpaquePointer?
 
+    let isPrivate: Bool
     let appSupportDirectory: URL
     let thumbnailsDirectory: URL
     let subtitlesCacheDirectory: URL
@@ -31,18 +37,24 @@ final class DatabaseManager {
         queue.sync { readUserVersionUnsafe() }
     }
 
-    private init() {
+    init(baseDirectory: URL, dbFileName: String, isPrivate: Bool) {
+        self.isPrivate = isPrivate
+        self.queue = DispatchQueue(label: isPrivate ? "com.lumina.database.private" : "com.lumina.database", qos: .userInitiated)
         let fm = FileManager.default
-        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        self.appSupportDirectory = base.appendingPathComponent("Lumina", isDirectory: true)
-        self.thumbnailsDirectory = appSupportDirectory.appendingPathComponent("Thumbnails", isDirectory: true)
-        self.subtitlesCacheDirectory = appSupportDirectory.appendingPathComponent("Subtitles", isDirectory: true)
+        self.appSupportDirectory = baseDirectory
+        self.thumbnailsDirectory = baseDirectory.appendingPathComponent(isPrivate ? "thumbs" : "Thumbnails", isDirectory: true)
+        self.subtitlesCacheDirectory = baseDirectory.appendingPathComponent(isPrivate ? "subs" : "Subtitles", isDirectory: true)
 
         try? fm.createDirectory(at: appSupportDirectory, withIntermediateDirectories: true)
         try? fm.createDirectory(at: thumbnailsDirectory, withIntermediateDirectories: true)
         try? fm.createDirectory(at: subtitlesCacheDirectory, withIntermediateDirectories: true)
+        if isPrivate {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: appSupportDirectory.path)
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: thumbnailsDirectory.path)
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: subtitlesCacheDirectory.path)
+        }
 
-        let dbURL = appSupportDirectory.appendingPathComponent("lumina.sqlite")
+        let dbURL = appSupportDirectory.appendingPathComponent(dbFileName)
         if sqlite3_open(dbURL.path, &db) != SQLITE_OK {
             fatalError("Unable to open SQLite database at \(dbURL.path)")
         }
@@ -53,8 +65,54 @@ final class DatabaseManager {
         runMigrations()
     }
 
+    func close() {
+        queue.sync {
+            if let db {
+                sqlite3_close(db)
+                self.db = nil
+            }
+        }
+    }
+
     deinit {
         if let db { sqlite3_close(db) }
+    }
+
+    // MARK: - Space-Aware Field Encryption Helpers
+
+    private func encSensitive(_ plain: String) -> String {
+        isPrivate ? PrivateSpaceManager.shared.encryptString(plain) : KeychainService.encryptField(plain)
+    }
+
+    private func decSensitive(_ stored: String) -> String {
+        isPrivate ? PrivateSpaceManager.shared.decryptString(stored) : KeychainService.decryptField(stored)
+    }
+
+    private func encOptSensitive(_ plain: String?) -> String? {
+        isPrivate ? PrivateSpaceManager.shared.encryptOptionalString(plain) : KeychainService.encryptOptionalField(plain)
+    }
+
+    private func decOptSensitive(_ stored: String?) -> String? {
+        isPrivate ? PrivateSpaceManager.shared.decryptOptionalString(stored) : KeychainService.decryptOptionalField(stored)
+    }
+
+    /// Encrypts display/path metadata strictly in Private Space; leaves plaintext in Normal Space for fast indexing.
+    private func encPrivateOnly(_ plain: String) -> String {
+        isPrivate ? PrivateSpaceManager.shared.encryptString(plain) : plain
+    }
+
+    private func decPrivateOnly(_ stored: String) -> String {
+        isPrivate ? PrivateSpaceManager.shared.decryptString(stored) : stored
+    }
+
+    private func encOptPrivateOnly(_ plain: String?) -> String? {
+        guard let plain else { return nil }
+        return isPrivate ? PrivateSpaceManager.shared.encryptString(plain) : plain
+    }
+
+    private func decOptPrivateOnly(_ stored: String?) -> String? {
+        guard let stored else { return nil }
+        return isPrivate ? PrivateSpaceManager.shared.decryptString(stored) : stored
     }
 
     // MARK: - Versioned Schema Migrations (PRAGMA user_version + schema_migrations)
@@ -290,7 +348,9 @@ final class DatabaseManager {
         if sqlite3_exec(db, sql, nil, nil, &errMsg) != SQLITE_OK {
             let msg = errMsg.map { String(cString: $0) } ?? "unknown"
             sqlite3_free(errMsg)
-            print("[DB] SQL error: \(msg)")
+            if !isPrivate {
+                print("[DB] SQL error: \(msg)")
+            }
         }
     }
 
@@ -326,16 +386,16 @@ final class DatabaseManager {
 
             let source = MediaSource(
                 id: id,
-                name: name,
+                name: decPrivateOnly(name),
                 kind: kind,
                 contentType: contentType,
-                localPath: KeychainService.decryptOptionalField(columnText(stmt, 3)),
+                localPath: decOptSensitive(columnText(stmt, 3)),
                 bookmarkData: columnBlob(stmt, 4),
-                smbHost: KeychainService.decryptOptionalField(columnText(stmt, 5)),
+                smbHost: decOptSensitive(columnText(stmt, 5)),
                 smbPort: Int(sqlite3_column_int(stmt, 6)),
-                smbShare: KeychainService.decryptOptionalField(columnText(stmt, 7)),
-                smbSubpath: KeychainService.decryptField(columnText(stmt, 8) ?? ""),
-                smbUsername: KeychainService.decryptOptionalField(columnText(stmt, 9)),
+                smbShare: decOptSensitive(columnText(stmt, 7)),
+                smbSubpath: decSensitive(columnText(stmt, 8) ?? ""),
+                smbUsername: decOptSensitive(columnText(stmt, 9)),
                 keychainAccount: columnText(stmt, 10),
                 useTLS: useTLS,
                 allowInsecureTLS: allowInsecureTLS,
@@ -381,15 +441,15 @@ final class DatabaseManager {
         defer { sqlite3_finalize(stmt) }
 
         bindText(stmt, 1, source.id.uuidString)
-        bindText(stmt, 2, source.name)
+        bindText(stmt, 2, encPrivateOnly(source.name))
         bindText(stmt, 3, source.kind.rawValue)
-        bindOptionalText(stmt, 4, KeychainService.encryptOptionalField(source.localPath))
+        bindOptionalText(stmt, 4, encOptSensitive(source.localPath))
         bindOptionalBlob(stmt, 5, source.bookmarkData)
-        bindOptionalText(stmt, 6, KeychainService.encryptOptionalField(source.smbHost))
+        bindOptionalText(stmt, 6, encOptSensitive(source.smbHost))
         sqlite3_bind_int(stmt, 7, Int32(source.smbPort))
-        bindOptionalText(stmt, 8, KeychainService.encryptOptionalField(source.smbShare))
-        bindText(stmt, 9, KeychainService.encryptField(source.smbSubpath))
-        bindOptionalText(stmt, 10, KeychainService.encryptOptionalField(source.smbUsername))
+        bindOptionalText(stmt, 8, encOptSensitive(source.smbShare))
+        bindText(stmt, 9, encSensitive(source.smbSubpath))
+        bindOptionalText(stmt, 10, encOptSensitive(source.smbUsername))
         bindOptionalText(stmt, 11, source.keychainAccount)
         sqlite3_bind_double(stmt, 12, source.createdAt.timeIntervalSince1970)
         if let lastScanned = source.lastScannedAt {
@@ -699,13 +759,13 @@ final class DatabaseManager {
             bindText(stmt, 9, status.rawValue)
             sqlite3_bind_int(stmt, 10, Int32(status == .done ? AppVersions.thumbnailVersion : 0))
             sqlite3_bind_int(stmt, 11, needsTimelineFix ? 1 : 0)
-            bindOptionalText(stmt, 12, timelineIssue)
+            bindOptionalText(stmt, 12, encOptPrivateOnly(timelineIssue))
             if let capturedAt {
                 sqlite3_bind_double(stmt, 13, capturedAt.timeIntervalSince1970)
             } else {
                 sqlite3_bind_null(stmt, 13)
             }
-            bindOptionalText(stmt, 14, cameraModel)
+            bindOptionalText(stmt, 14, encOptPrivateOnly(cameraModel))
             bindText(stmt, 15, itemId.uuidString)
             sqlite3_step(stmt)
         }
@@ -809,12 +869,12 @@ final class DatabaseManager {
               let jsonStr = String(data: jsonData, encoding: .utf8) else {
             return ""
         }
-        return KeychainService.encryptField(jsonStr)
+        return encSensitive(jsonStr)
     }
 
     private func decodeEncryptedPlayback(_ raw: String?) -> EncryptedPlaybackPayload? {
         guard let raw, !raw.isEmpty else { return nil }
-        let plain = KeychainService.decryptField(raw)
+        let plain = decSensitive(raw)
         guard !plain.isEmpty, let data = plain.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(EncryptedPlaybackPayload.self, from: data)
     }
@@ -838,16 +898,16 @@ final class DatabaseManager {
 
         bindText(stmt, 1, item.id.uuidString)
         bindText(stmt, 2, item.sourceId.uuidString)
-        bindText(stmt, 3, item.relativePath)
-        bindText(stmt, 4, item.fileName)
+        bindText(stmt, 3, encPrivateOnly(item.relativePath))
+        bindText(stmt, 4, encPrivateOnly(item.fileName))
         sqlite3_bind_int64(stmt, 5, item.fileSize)
         sqlite3_bind_double(stmt, 6, item.modifiedAt.timeIntervalSince1970)
-        bindText(stmt, 7, item.title)
-        bindOptionalText(stmt, 8, item.secondaryTitle)
+        bindText(stmt, 7, encPrivateOnly(item.title))
+        bindOptionalText(stmt, 8, encOptPrivateOnly(item.secondaryTitle))
         bindOptionalInt(stmt, 9, item.year)
         bindText(stmt, 10, item.mediaKind.rawValue)
-        bindOptionalText(stmt, 11, item.seriesName)
-        bindOptionalText(stmt, 12, item.seriesKey)
+        bindOptionalText(stmt, 11, encOptPrivateOnly(item.seriesName))
+        bindOptionalText(stmt, 12, encOptPrivateOnly(item.seriesKey))
         bindOptionalInt(stmt, 13, item.seasonNumber)
         bindOptionalInt(stmt, 14, item.episodeNumber)
         let tagsJSON = (try? String(data: JSONEncoder().encode(item.qualityTags), encoding: .utf8)) ?? "[]"
@@ -887,13 +947,13 @@ final class DatabaseManager {
             sqlite3_bind_null(stmt, 32)
         }
         sqlite3_bind_int(stmt, 33, item.needsTimelineFix ? 1 : 0)
-        bindOptionalText(stmt, 34, item.timelineIssue)
+        bindOptionalText(stmt, 34, encOptPrivateOnly(item.timelineIssue))
         if let cap = item.capturedAt {
             sqlite3_bind_double(stmt, 35, cap.timeIntervalSince1970)
         } else {
             sqlite3_bind_null(stmt, 35)
         }
-        bindOptionalText(stmt, 36, item.cameraModel)
+        bindOptionalText(stmt, 36, encOptPrivateOnly(item.cameraModel))
 
         sqlite3_step(stmt)
     }
@@ -928,16 +988,16 @@ final class DatabaseManager {
         return MediaItem(
             id: id,
             sourceId: sourceId,
-            relativePath: relPath,
-            fileName: fileName,
+            relativePath: decPrivateOnly(relPath),
+            fileName: decPrivateOnly(fileName),
             fileSize: sqlite3_column_int64(stmt, 4),
             modifiedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5)),
-            title: title,
-            secondaryTitle: columnText(stmt, 7),
+            title: decPrivateOnly(title),
+            secondaryTitle: decOptPrivateOnly(columnText(stmt, 7)),
             year: columnOptionalInt(stmt, 8),
             mediaKind: mediaKind,
-            seriesName: columnText(stmt, 10),
-            seriesKey: columnText(stmt, 11),
+            seriesName: decOptPrivateOnly(columnText(stmt, 10)),
+            seriesKey: decOptPrivateOnly(columnText(stmt, 11)),
             seasonNumber: columnOptionalInt(stmt, 12),
             episodeNumber: columnOptionalInt(stmt, 13),
             qualityTags: tags,
@@ -951,9 +1011,9 @@ final class DatabaseManager {
             thumbnailPath: columnText(stmt, 22),
             probeStatus: probeStatus,
             needsTimelineFix: sqlite3_column_int(stmt, 32) != 0,
-            timelineIssue: columnText(stmt, 33),
+            timelineIssue: decOptPrivateOnly(columnText(stmt, 33)),
             capturedAt: sqlite3_column_type(stmt, 34) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 34)),
-            cameraModel: columnText(stmt, 35),
+            cameraModel: decOptPrivateOnly(columnText(stmt, 35)),
             scraperVersion: Int(sqlite3_column_int(stmt, 28)),
             thumbnailVersion: Int(sqlite3_column_int(stmt, 29)),
             fileFingerprint: columnText(stmt, 30) ?? "",

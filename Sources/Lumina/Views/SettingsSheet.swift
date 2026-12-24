@@ -19,6 +19,8 @@ struct SettingsSheet: View {
     @State private var feedbackMessage: String?
     @State private var confirmClearThumbnails = false
     @State private var confirmClearHistory = false
+    @State private var confirmResetPrivate = false
+    @State private var showChangePinSheet = false
 
     private var videoCount: Int {
         library.items.filter { $0.mediaKind != .photo }.count
@@ -33,9 +35,11 @@ struct SettingsSheet: View {
             // Header
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("偏好设置")
+                    Text(library.isPrivateMode ? "隐私空间偏好设置" : "偏好设置")
                         .font(.title2.weight(.semibold))
-                    Text("管理本地缓存、在线字幕源与端侧加密状态")
+                    Text(library.isPrivateMode
+                         ? "仅管理当前隐私空间的独立加密存储、观看进度与 4 位密码"
+                         : "管理本地缓存、在线字幕源与端侧加密状态")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -103,7 +107,7 @@ struct SettingsSheet: View {
         }
         .confirmationDialog("确定清空全部封面缓存？", isPresented: $confirmClearThumbnails) {
             Button("清空并在后台重新抽帧", role: .destructive) {
-                StorageManager.clearAllThumbnails()
+                StorageManager.clearAllThumbnails(database: library.activeDatabase)
                 library.reloadFromDatabase()
                 library.startBackgroundProbing()
                 refreshStats()
@@ -111,14 +115,27 @@ struct SettingsSheet: View {
             }
             Button("取消", role: .cancel) {}
         }
-        .confirmationDialog("确定清除全部观看历史？", isPresented: $confirmClearHistory) {
-            Button("清除全部播放进度与已看状态", role: .destructive) {
-                StorageManager.clearPlaybackHistory()
-                library.reloadFromDatabase()
+        .confirmationDialog(library.isPrivateMode ? "确定清除隐私空间的观看进度？" : "确定清除全部观看历史？", isPresented: $confirmClearHistory) {
+            Button(library.isPrivateMode ? "一键清理隐私观看进度" : "清除全部播放进度与已看状态", role: .destructive) {
+                library.clearActivePlaybackHistory()
                 refreshStats()
-                feedbackMessage = "已清除全部加密播放记录"
+                feedbackMessage = library.isPrivateMode ? "已一键清理隐私空间全部观看进度" : "已清除全部加密播放记录"
             }
             Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("确定彻底重置并抹除隐私空间？", isPresented: $confirmResetPrivate) {
+            Button("清空隐私空间全部数据", role: .destructive) {
+                library.resetPrivateSpaceCompletely()
+                dismiss()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("该操作将永久删除隐私空间内的所有媒体库、加密封面与播放进度，不影响普通媒体库。")
+        }
+        .sheet(isPresented: $showChangePinSheet) {
+            PrivatePinSheet(mode: .changePin) {
+                feedbackMessage = "4 位数字密码已修改"
+            }
         }
     }
 
@@ -177,14 +194,14 @@ struct SettingsSheet: View {
                     buttonTitle: "立即清理",
                     prominent: true
                 ) {
-                    let res = StorageManager.pruneOrphansAndOptimize(clearSubtitles: true)
+                    let res = StorageManager.pruneOrphansAndOptimize(clearSubtitles: true, database: library.activeDatabase)
                     refreshStats()
                     feedbackMessage = "已清理 \(res.removedFiles) 个冗余文件（释放 \(StorageStats.format(res.freedBytes))）并完成数据库压缩"
                 }
 
                 actionRow(
                     icon: "photo.on.rectangle.angled",
-                    title: "清空全部封面缩略图缓存",
+                    title: library.isPrivateMode ? "清空隐私空间加密封面缓存" : "清空全部封面缩略图缓存",
                     subtitle: "删除所有本地封面图，并在后台按需重新抽帧生成",
                     buttonTitle: "清空封面",
                     prominent: false
@@ -194,9 +211,11 @@ struct SettingsSheet: View {
 
                 actionRow(
                     icon: "clock.arrow.circlepath",
-                    title: "清除全部观看历史与断点进度",
-                    subtitle: "清除已加密的播放进度与已看状态，保留媒体库与封面",
-                    buttonTitle: "清除记录",
+                    title: library.isPrivateMode ? "一键清理隐私空间观看进度" : "清除全部观看历史与断点进度",
+                    subtitle: library.isPrivateMode
+                        ? "仅清除隐私空间内的播放进度与已看状态，保留媒体库和封面（不影响普通空间）"
+                        : "清除已加密的播放进度与已看状态，保留媒体库与封面",
+                    buttonTitle: library.isPrivateMode ? "一键清理" : "清除记录",
                     prominent: false
                 ) {
                     confirmClearHistory = true
@@ -266,6 +285,57 @@ struct SettingsSheet: View {
 
     private var securityTabView: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if library.isPrivateMode {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("隐私空间管理（已解锁 · 不限时）", systemImage: "lock.shield.fill")
+                        .font(.headline)
+                        .foregroundStyle(Color.indigo.opacity(0.95))
+
+                    actionRow(
+                        icon: "clock.arrow.circlepath",
+                        title: "一键清理隐私观看进度",
+                        subtitle: "立即抹除隐私空间内所有播放断点与已看状态，不影响普通空间",
+                        buttonTitle: "一键清理",
+                        prominent: true
+                    ) {
+                        library.clearActivePlaybackHistory()
+                        refreshStats()
+                        feedbackMessage = "已一键清理隐私空间全部观看进度"
+                    }
+
+                    actionRow(
+                        icon: "key.fill",
+                        title: "修改 4 位数字密码",
+                        subtitle: "重新封装隐私主密钥，无需重新加密媒体库与封面",
+                        buttonTitle: "修改密码",
+                        prominent: false
+                    ) {
+                        showChangePinSheet = true
+                    }
+
+                    actionRow(
+                        icon: "lock.fill",
+                        title: "立即锁定并退出隐私空间",
+                        subtitle: "销毁内存密钥与封面缓存，立即切回普通模式（快捷键 ⌘⇧L）",
+                        buttonTitle: "立即锁定",
+                        prominent: false
+                    ) {
+                        dismiss()
+                        library.exitPrivateMode()
+                    }
+
+                    actionRow(
+                        icon: "trash",
+                        title: "重置并清空隐私空间",
+                        subtitle: "永久删除整个隐私数据库与加密封面（不影响普通空间）",
+                        buttonTitle: "重置空间",
+                        prominent: false
+                    ) {
+                        confirmResetPrivate = true
+                    }
+                }
+            }
+
             VStack(alignment: .leading, spacing: 10) {
                 Label("端侧隐私与零挂载架构", systemImage: "checkmark.shield.fill")
                     .font(.headline)
@@ -367,6 +437,6 @@ struct SettingsSheet: View {
     }
 
     private func refreshStats() {
-        stats = StorageManager.inspectStorage()
+        stats = StorageManager.inspectStorage(database: library.activeDatabase)
     }
 }

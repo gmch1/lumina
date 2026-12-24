@@ -20,23 +20,23 @@ enum PhotoProbeService {
         return df
     }()
 
-    static func probeLocal(path: String, itemId: UUID) -> PhotoProbeResult? {
+    static func probeLocal(path: String, itemId: UUID, isPrivate: Bool = false) -> PhotoProbeResult? {
         let url = URL(fileURLWithPath: path)
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return extract(from: source, itemId: itemId)
+        return extract(from: source, itemId: itemId, isPrivate: isPrivate)
     }
 
-    static func probe(access: RemoteSourceAccess, relativePath: String, itemId: UUID) -> PhotoProbeResult? {
+    static func probe(access: RemoteSourceAccess, relativePath: String, itemId: UUID, isPrivate: Bool = false) -> PhotoProbeResult? {
         switch access {
         case .local(let rootPath):
             let full = URL(fileURLWithPath: rootPath).appendingPathComponent(relativePath).path
-            return probeLocal(path: full, itemId: itemId)
+            return probeLocal(path: full, itemId: itemId, isPrivate: isPrivate)
         default:
             guard let data = try? access.readSmallFile(relativePath: relativePath, maxBytes: 40 * 1024 * 1024),
                   let source = CGImageSourceCreateWithData(data as CFData, nil) else {
                 return nil
             }
-            return extract(from: source, itemId: itemId)
+            return extract(from: source, itemId: itemId, isPrivate: isPrivate)
         }
     }
 
@@ -45,7 +45,7 @@ enum PhotoProbeService {
         return try? access.readSmallFile(relativePath: item.relativePath, maxBytes: 50 * 1024 * 1024)
     }
 
-    private static func extract(from source: CGImageSource, itemId: UUID) -> PhotoProbeResult? {
+    private static func extract(from source: CGImageSource, itemId: UUID, isPrivate: Bool) -> PhotoProbeResult? {
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let width = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
         let height = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
@@ -79,12 +79,22 @@ enum PhotoProbeService {
         ]
         var thumbPath: String?
         if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-            let outURL = DatabaseManager.shared.thumbnailsDirectory
-                .appendingPathComponent("\(itemId.uuidString).jpg")
-            if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
-                CGImageDestinationAddImage(dest, cgThumb, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
-                if CGImageDestinationFinalize(dest) {
-                    thumbPath = outURL.path
+            if isPrivate {
+                let mutableData = NSMutableData()
+                if let dest = CGImageDestinationCreateWithData(mutableData, UTType.jpeg.identifier as CFString, 1, nil) {
+                    CGImageDestinationAddImage(dest, cgThumb, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
+                    if CGImageDestinationFinalize(dest) {
+                        thumbPath = PrivateSpaceManager.shared.writeEncryptedThumbnail(mutableData as Data, itemId: itemId)
+                    }
+                }
+            } else {
+                let outURL = DatabaseManager.shared.thumbnailsDirectory
+                    .appendingPathComponent("\(itemId.uuidString).jpg")
+                if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
+                    CGImageDestinationAddImage(dest, cgThumb, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
+                    if CGImageDestinationFinalize(dest) {
+                        thumbPath = outURL.path
+                    }
                 }
             }
         }

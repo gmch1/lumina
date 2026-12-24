@@ -111,15 +111,23 @@ enum SubtitleService {
 
     private static let subtitleSubdirs = ["Subs", "Subtitles", "subs", "subtitles", "字幕"]
 
-    static func discoverSidecarSubtitles(item: MediaItem, access: RemoteSourceAccess?, prefix: String = "remote") -> [URL] {
+    static func discoverSidecarSubtitles(
+        item: MediaItem,
+        access: RemoteSourceAccess?,
+        prefix: String = "remote",
+        database: DatabaseManager = .shared,
+        isPrivate: Bool = false
+    ) -> [URL] {
         // 1. Saved local subtitles previously downloaded or imported for this item
-        var results: [URL] = DatabaseManager.shared.fetchSavedSubtitles(itemId: item.id).map {
+        var results: [URL] = database.fetchSavedSubtitles(itemId: item.id).map {
             URL(fileURLWithPath: $0.localPath)
         }
         guard let access else { return results }
 
-        let itemSubDir = DatabaseManager.shared.subtitlesCacheDirectory
-            .appendingPathComponent(item.id.uuidString, isDirectory: true)
+        let baseSubDir = isPrivate
+            ? PrivateSpaceManager.shared.privateTempSubtitlesDirectory
+            : database.subtitlesCacheDirectory
+        let itemSubDir = baseSubDir.appendingPathComponent(item.id.uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: itemSubDir, withIntermediateDirectories: true)
 
         let parentRelDir = (item.relativePath as NSString).deletingLastPathComponent
@@ -458,9 +466,10 @@ enum SubtitleService {
         suggestedFileName: String,
         language: String,
         provider: String,
-        for item: MediaItem
+        for item: MediaItem,
+        database: DatabaseManager = .shared
     ) throws -> SavedSubtitle {
-        let itemSubDir = DatabaseManager.shared.subtitlesCacheDirectory
+        let itemSubDir = database.subtitlesCacheDirectory
             .appendingPathComponent(item.id.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: itemSubDir, withIntermediateDirectories: true)
 
@@ -521,7 +530,7 @@ enum SubtitleService {
             provider: provider,
             createdAt: Date()
         )
-        DatabaseManager.shared.saveSubtitle(saved)
+        database.saveSubtitle(saved)
         return saved
     }
 

@@ -42,7 +42,8 @@ enum MediaProbeService {
         input: String,
         itemId: UUID,
         fileName: String = "",
-        remoteAccess: (RemoteSourceAccess, String, Int64)? = nil
+        remoteAccess: (RemoteSourceAccess, String, Int64)? = nil,
+        isPrivate: Bool = false
     ) -> MediaProbeResult? {
         guard let probeData = runProcess(
             executable: ffprobePath,
@@ -117,7 +118,7 @@ enum MediaProbeService {
         }
 
         // Multi-point intelligent thumbnail selection (skips intros/black frames)
-        let thumbPath = extractSmartThumbnail(input: input, duration: duration, itemId: itemId)
+        let thumbPath = extractSmartThumbnail(input: input, duration: duration, itemId: itemId, isPrivate: isPrivate)
 
         return MediaProbeResult(
             duration: duration,
@@ -135,7 +136,7 @@ enum MediaProbeService {
         )
     }
 
-    private static func extractSmartThumbnail(input: String, duration: Double, itemId: UUID) -> String? {
+    private static func extractSmartThumbnail(input: String, duration: Double, itemId: UUID, isPrivate: Bool) -> String? {
         // Sample 2-3 timestamps across 15%-35% to avoid studio logos / black transitions
         let timestamps: [Double]
         if duration > 120 {
@@ -183,6 +184,9 @@ enum MediaProbeService {
         }
 
         guard let finalJPEG = bestJPEG else { return nil }
+        if isPrivate {
+            return PrivateSpaceManager.shared.writeEncryptedThumbnail(finalJPEG, itemId: itemId)
+        }
         let outURL = DatabaseManager.shared.thumbnailsDirectory
             .appendingPathComponent("\(itemId.uuidString).jpg")
         do {

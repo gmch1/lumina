@@ -31,6 +31,10 @@ struct AddSourceSheet: View {
 
     @State private var isTesting = false
     @State private var errorMessage: String?
+    @State private var saveToPrivateSpace = false
+    @State private var showPrivateAuthSheet = false
+    @State private var pendingLocalURL: URL?
+    @State private var pendingRemoteSubmit = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -92,9 +96,29 @@ struct AddSourceSheet: View {
                 remoteFormView
             }
         }
-        .frame(width: 590, height: editingSource?.kind == .local ? 420 : 660)
+        .frame(width: 590, height: editingSource?.kind == .local ? 420 : 690)
         .background(Color(red: 0.09, green: 0.095, blue: 0.115))
+        .sheet(isPresented: $showPrivateAuthSheet) {
+            PrivatePinSheet(
+                mode: PrivateSpaceManager.shared.isConfigured ? .unlock : .setup,
+                onSuccess: {
+                    library.enterPrivateMode()
+                    if let localURL = pendingLocalURL {
+                        pendingLocalURL = nil
+                        library.addLocalSource(url: localURL, name: displayName, contentType: contentType)
+                        dismiss()
+                    } else if pendingRemoteSubmit {
+                        pendingRemoteSubmit = false
+                        executeRemoteSave()
+                    }
+                },
+                onResetSpace: {
+                    library.resetPrivateSpaceCompletely()
+                }
+            )
+        }
         .onAppear {
+            saveToPrivateSpace = library.isPrivateMode
             if let existing = editingSource {
                 selectedKind = existing.kind
                 contentType = existing.contentType
@@ -173,6 +197,30 @@ struct AddSourceSheet: View {
                     text: $displayName
                 )
                 .textFieldStyle(.roundedBorder)
+            }
+
+            if editingSource == nil {
+                Divider().opacity(0.18)
+                HStack(spacing: 10) {
+                    Image(systemName: saveToPrivateSpace ? "lock.shield.fill" : "key")
+                        .font(.callout)
+                        .foregroundStyle(saveToPrivateSpace ? Color.indigo : .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("隐私空间媒体库")
+                            .font(.caption.weight(.semibold))
+                        Text(saveToPrivateSpace
+                             ? "数据、封面与播放进度独立加密存储，需 4 位密码解锁访问且不记日志"
+                             : "开启后将隔离存入独立隐私空间，不会出现在普通首页与搜索中")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $saveToPrivateSpace)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(library.isPrivateMode)
+                }
             }
         }
         .padding(14)
@@ -483,6 +531,16 @@ struct AddSourceSheet: View {
     }
 
     private func connectAndSaveRemote() {
+        if editingSource == nil && saveToPrivateSpace && !library.isPrivateMode {
+            PrivateSpaceManager.shared.refreshConfiguredState()
+            pendingRemoteSubmit = true
+            showPrivateAuthSheet = true
+            return
+        }
+        executeRemoteSave()
+    }
+
+    private func executeRemoteSave() {
         isTesting = true
         errorMessage = nil
         let port = Int(portText.trimmingCharacters(in: .whitespaces)) ?? selectedKind.defaultPort
@@ -533,8 +591,14 @@ struct AddSourceSheet: View {
         panel.allowsMultipleSelection = false
         panel.prompt = "添加到媒体库"
         if panel.runModal() == .OK, let url = panel.url {
-            library.addLocalSource(url: url, name: displayName, contentType: contentType)
-            dismiss()
+            if saveToPrivateSpace && !library.isPrivateMode {
+                PrivateSpaceManager.shared.refreshConfiguredState()
+                pendingLocalURL = url
+                showPrivateAuthSheet = true
+            } else {
+                library.addLocalSource(url: url, name: displayName, contentType: contentType)
+                dismiss()
+            }
         }
     }
 }

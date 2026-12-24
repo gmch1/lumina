@@ -1096,7 +1096,8 @@ struct PlayerOverlayView: View {
     }
 
     private var allowsOnlineSubtitles: Bool {
-        library.source(for: item)?.contentType.allowsOnlineMetadata ?? true
+        if library.isPrivateMode { return false }
+        return library.source(for: item)?.contentType.allowsOnlineMetadata ?? true
     }
 
     private func pickLocalSubtitle() {
@@ -1112,7 +1113,8 @@ struct PlayerOverlayView: View {
                    suggestedFileName: url.lastPathComponent,
                    language: "本地导入",
                    provider: "本地导入",
-                   for: item
+                   for: item,
+                   database: library.activeDatabase
                ) {
                 player.addSubtitleFile(url: URL(fileURLWithPath: saved.localPath))
                 showOSD("已加载字幕 (UTF-8)")

@@ -82,30 +82,36 @@ final class SMBStreamingServer {
     struct StreamTarget {
         let source: TargetSource
         let fileName: String
+        let isPrivate: Bool
 
-        init(config: SMBConfig, relativePath: String, fileName: String, fileSize: Int64) {
+        init(config: SMBConfig, relativePath: String, fileName: String, fileSize: Int64, isPrivate: Bool = false) {
             self.source = .smb(config: config, relativePath: relativePath, fileSize: fileSize)
             self.fileName = fileName
+            self.isPrivate = isPrivate
         }
 
-        init(webdavConfig: WebDAVConfig, relativePath: String, fileName: String, fileSize: Int64) {
+        init(webdavConfig: WebDAVConfig, relativePath: String, fileName: String, fileSize: Int64, isPrivate: Bool = false) {
             self.source = .webdav(config: webdavConfig, relativePath: relativePath, fileSize: fileSize)
             self.fileName = fileName
+            self.isPrivate = isPrivate
         }
 
-        init(ftpConfig: FTPConfig, relativePath: String, fileName: String, fileSize: Int64) {
+        init(ftpConfig: FTPConfig, relativePath: String, fileName: String, fileSize: Int64, isPrivate: Bool = false) {
             self.source = .ftp(config: ftpConfig, relativePath: relativePath, fileSize: fileSize)
             self.fileName = fileName
+            self.isPrivate = isPrivate
         }
 
-        init(nfsConfig: NFSConfig, relativePath: String, fileName: String, fileSize: Int64) {
+        init(nfsConfig: NFSConfig, relativePath: String, fileName: String, fileSize: Int64, isPrivate: Bool = false) {
             self.source = .nfs(config: nfsConfig, relativePath: relativePath, fileSize: fileSize)
             self.fileName = fileName
+            self.isPrivate = isPrivate
         }
 
-        init(localPath: String, fileName: String) {
+        init(localPath: String, fileName: String, isPrivate: Bool = false) {
             self.source = .local(path: localPath)
             self.fileName = fileName
+            self.isPrivate = isPrivate
         }
     }
 
@@ -113,6 +119,7 @@ final class SMBStreamingServer {
     private let registryLock = NSLock()
     private var targets: [UUID: StreamTarget] = [:]
     private var transcodeTelemetry: [UUID: TranscodeTelemetry] = [:]
+    private var activePrivateProcesses: [UUID: Process] = [:]
     private let throughputLock = NSLock()
     private var recentBytesWindow: [(Date, Int)] = []
 
@@ -197,6 +204,22 @@ final class SMBStreamingServer {
         let ss = String(format: "%.2f", max(0, startSeconds))
         let sw = preferSoftwareEncoder ? "1" : "0"
         return URL(string: "http://127.0.0.1:\(port)/transcode/\(sessionToken)/\(itemId.uuidString).ts?h=\(quality.maxHeight)&b=\(quality.bitrateKbps)&ss=\(ss)&sw=\(sw)")
+    }
+
+    func purgePrivateTargets() {
+        registryLock.lock()
+        let privateIds = targets.filter { $0.value.isPrivate }.map(\.key)
+        for id in privateIds {
+            targets.removeValue(forKey: id)
+            transcodeTelemetry.removeValue(forKey: id)
+        }
+        let procs = Array(activePrivateProcesses.values)
+        activePrivateProcesses.removeAll()
+        registryLock.unlock()
+
+        for proc in procs where proc.isRunning {
+            proc.terminate()
+        }
     }
 
     private func lookup(itemId: UUID) -> StreamTarget? {
@@ -1080,10 +1103,19 @@ final class SMBStreamingServer {
             t.isActive = true
         }
 
+        let isPrivateTarget = target.isPrivate
+        let procId = UUID()
         do {
             try process.run()
+            if isPrivateTarget {
+                registryLock.lock()
+                activePrivateProcesses[procId] = process
+                registryLock.unlock()
+            }
         } catch {
-            print("[SMBBridge] Failed to launch transcoder: \(error)")
+            if !isPrivateTarget {
+                print("[SMBBridge] Failed to launch transcoder: \(error)")
+            }
             updateTranscodeTelemetry(itemId: itemId) { $0.isActive = false }
             sendError(connection, status: "500 Internal Server Error")
             return
@@ -1127,6 +1159,11 @@ final class SMBStreamingServer {
             }
             if process.isRunning {
                 process.terminate()
+            }
+            if isPrivateTarget {
+                self?.registryLock.lock()
+                self?.activePrivateProcesses.removeValue(forKey: procId)
+                self?.registryLock.unlock()
             }
             try? pipe.fileHandleForReading.close()
             try? progressPipe.fileHandleForReading.close()

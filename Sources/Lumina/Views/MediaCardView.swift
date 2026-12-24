@@ -35,7 +35,10 @@ struct LocalThumbnailImage: View {
                 return
             }
             let loaded = await Task.detached(priority: .userInitiated) {
-                NSImage(contentsOfFile: path)
+                if path.hasSuffix(".enc") {
+                    return PrivateSpaceManager.shared.loadDecryptedThumbnail(at: path)
+                }
+                return NSImage(contentsOfFile: path)
             }.value
             nsImage = loaded
         }

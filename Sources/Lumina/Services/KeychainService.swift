@@ -48,7 +48,7 @@ enum KeychainService {
 
     // MARK: - Hardware-Bound Master Key Derivation
 
-    private static func hardwarePlatformUUID() -> String {
+    static func hardwarePlatformUUID() -> String {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
         guard service != 0 else { return Host.current().localizedName ?? "mac-arm64" }
         defer { IOObjectRelease(service) }

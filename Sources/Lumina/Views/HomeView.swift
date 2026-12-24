@@ -284,9 +284,11 @@ struct HomeView: View {
                 .shadow(color: Color.cyan.opacity(0.28), radius: 28, y: 10)
 
             VStack(spacing: 8) {
-                Text("欢迎使用 Lumina")
+                Text(library.isPrivateMode ? "隐私空间已解锁" : "欢迎使用 Lumina")
                     .font(.system(size: 30, weight: .bold, design: .rounded))
-                Text("专为 Apple Silicon 打造的原生影音中心\n支持本地文件夹与免挂载 SMB / WebDAV / FTP(S) / NFS，本地智能刮削与 VideoToolbox 硬件直解")
+                Text(library.isPrivateMode
+                     ? "独立加密数据库与封面存储，不记录任何日志，默认不限时\n点击右上角「锁定退出」或关闭应用即自动回到锁定状态"
+                     : "专为 Apple Silicon 打造的原生影音中心\n支持本地文件夹与免挂载 SMB / WebDAV / FTP(S) / NFS，本地智能刮削与 VideoToolbox 硬件直解")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -298,7 +300,7 @@ struct HomeView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "plus.circle.fill")
-                    Text("添加第一个媒体库")
+                    Text(library.isPrivateMode ? "添加隐私媒体库" : "添加第一个媒体库")
                         .fontWeight(.semibold)
                 }
                 .foregroundStyle(.black)

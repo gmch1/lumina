@@ -17,13 +17,18 @@ struct MainContentView: View {
     @State private var showAddSourceSheet = false
     @State private var editingSource: MediaSource?
     @State private var showSettingsSheet = false
+    @State private var showPinSheet = false
     @State private var inspectedItem: MediaItem?
     @State private var selectedSeries: SeriesGroup?
     @State private var activePlaybackItem: MediaItem?
     @State private var activePlaybackStartFromZero = false
     @State private var activePhotoLightbox: (photos: [MediaItem], index: Int)? = nil
 
-    private let backgroundCanvas = Color(red: 0.047, green: 0.052, blue: 0.068)
+    private var backgroundCanvas: Color {
+        library.isPrivateMode
+            ? Color(red: 0.052, green: 0.045, blue: 0.088)
+            : Color(red: 0.047, green: 0.052, blue: 0.068)
+    }
 
     var body: some View {
         ZStack {
@@ -35,7 +40,10 @@ struct MainContentView: View {
                     // Deep Apple TV ambient dark background
                     backgroundCanvas.ignoresSafeArea()
                     RadialGradient(
-                        colors: [Color.white.opacity(0.05), .clear],
+                        colors: [
+                            library.isPrivateMode ? Color.indigo.opacity(0.16) : Color.white.opacity(0.05),
+                            .clear
+                        ],
                         center: .top,
                         startRadius: 20,
                         endRadius: 640
@@ -68,6 +76,21 @@ struct MainContentView: View {
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsSheet()
                     .environmentObject(library)
+            }
+            .sheet(isPresented: $showPinSheet) {
+                PrivatePinSheet(
+                    mode: PrivateSpaceManager.shared.isConfigured ? .unlock : .setup,
+                    onSuccess: {
+                        selectedSeries = nil
+                        inspectedItem = nil
+                        searchText = ""
+                        selection = .home
+                        library.enterPrivateMode()
+                    },
+                    onResetSpace: {
+                        library.resetPrivateSpaceCompletely()
+                    }
+                )
             }
             .sheet(item: $inspectedItem) { item in
                 MediaDetailView(
@@ -119,6 +142,17 @@ struct MainContentView: View {
         .onChange(of: selection) { _, _ in
             selectedSeries = nil
         }
+        .onChange(of: library.isPrivateMode) { wasPrivate, nowPrivate in
+            if wasPrivate && !nowPrivate {
+                // Instant zero-trace exit from Private Space
+                activePlaybackItem = nil
+                activePhotoLightbox = nil
+                selectedSeries = nil
+                inspectedItem = nil
+                searchText = ""
+                selection = .home
+            }
+        }
         .task {
             await VerificationRunner.shared.runIfRequested(
                 library: library,
@@ -141,9 +175,9 @@ struct MainContentView: View {
                     Text("Lumina")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
                         .foregroundStyle(.white.opacity(0.96))
-                    Text("原生影音中心")
+                    Text(library.isPrivateMode ? "隐私空间 · 独立加密" : "原生影音中心")
                         .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(library.isPrivateMode ? Color.indigo.opacity(0.95) : .secondary)
                 }
             }
             .padding(.vertical, 6)
@@ -298,6 +332,41 @@ struct MainContentView: View {
             .padding(.vertical, 6)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 0.8))
+
+            // Private Space key / lock button
+            if library.isPrivateMode {
+                Button {
+                    lockPrivateSpaceImmediately()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "lock.open.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("锁定退出")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Color.indigo.opacity(0.75), in: Capsule())
+                    .overlay(Capsule().stroke(Color.indigo.opacity(0.95), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+                .help("立即锁定并退出隐私空间 (⌘⇧L)")
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+            } else {
+                Button {
+                    PrivateSpaceManager.shared.refreshConfiguredState()
+                    showPinSheet = true
+                } label: {
+                    Image(systemName: "key")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 30, height: 30)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .help("隐私空间")
+            }
 
             Button {
                 showSettingsSheet = true
@@ -603,5 +672,15 @@ struct MainContentView: View {
     private func startPlayback(_ item: MediaItem, fromStart: Bool) {
         activePlaybackStartFromZero = fromStart
         activePlaybackItem = refreshedItem(item)
+    }
+
+    private func lockPrivateSpaceImmediately() {
+        activePlaybackItem = nil
+        activePhotoLightbox = nil
+        selectedSeries = nil
+        inspectedItem = nil
+        searchText = ""
+        selection = .home
+        library.exitPrivateMode()
     }
 }
