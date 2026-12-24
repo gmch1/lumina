@@ -31,6 +31,10 @@ struct PlayerOverlayView: View {
     @State private var isDraggingScrubber = false
     @State private var dragProgress: Double = 0
     @State private var hoverScrubRatio: Double? = nil
+    @State private var hoverPreviewImage: NSImage? = nil
+    @State private var hoverPreviewBucket: Int = -1
+    @State private var hoverPreviewWorkItem: DispatchWorkItem?
+    @State private var seekBlurPreviewImage: NSImage? = nil
     @State private var hideHUDWorkItem: DispatchWorkItem?
     @State private var osdText: String?
     @State private var osdWorkItem: DispatchWorkItem?
@@ -167,8 +171,20 @@ struct PlayerOverlayView: View {
                     }
                 }
 
+            // Blur-to-sharp keyframe transition backdrop during out-of-buffer transcoded seeks
+            if let blurImg = seekBlurPreviewImage, (player.isBuffering || pendingDebouncedSeekTarget != nil) {
+                Image(nsImage: blurImg)
+                    .resizable()
+                    .scaledToFit()
+                    .blur(radius: 7)
+                    .overlay(Color.black.opacity(0.18))
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .transition(.opacity.animation(.easeOut(duration: 0.22)))
+            }
+
             // Buffering / loading indicator with live speed, percentage, and transcode speed
-            if player.isBuffering && player.errorMessage == nil {
+            if player.isBuffering && player.errorMessage == nil && seekBlurPreviewImage == nil {
                 VStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.large)
@@ -291,6 +307,13 @@ struct PlayerOverlayView: View {
             startPlayback()
             revealHUD()
         }
+        .onChange(of: player.isBuffering) { _, buffering in
+            if !buffering && pendingDebouncedSeekTarget == nil {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    seekBlurPreviewImage = nil
+                }
+            }
+        }
         .onChange(of: player.reachedEOF) { _, reached in
             if reached, !upNextDismissed, library.nextEpisode(after: item) != nil {
                 startUpNextCountdown()
@@ -301,6 +324,7 @@ struct PlayerOverlayView: View {
         .onDisappear {
             cancelUpNext()
             debouncedSeekWorkItem?.cancel()
+            hoverPreviewWorkItem?.cancel()
             NSCursor.setHiddenUntilMouseMoves(false)
             removeMonitors()
             player.shutdown()
@@ -606,21 +630,47 @@ struct PlayerOverlayView: View {
                             .shadow(radius: 4)
                             .offset(x: max(0, min(geo.size.width - 12, geo.size.width * playRatio - 6)))
 
-                        // Hover timestamp preview bubble
-                        if let hoverRatio = hoverScrubRatio, player.duration > 0, !isDraggingScrubber {
-                            let hoverTime = hoverRatio * player.duration
-                            Text(formatTime(hoverTime))
-                                .font(.caption2.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(.black.opacity(0.82), in: Capsule())
-                                .overlay(Capsule().stroke(.white.opacity(0.2), lineWidth: 0.6))
-                                .offset(
-                                    x: max(0, min(geo.size.width - 54, geo.size.width * hoverRatio - 27)),
-                                    y: -22
+                        // Hover / Drag thumbnail preview card + timestamp bubble (YouTube / Apple TV style)
+                        if let activeRatio = isDraggingScrubber ? dragProgress : hoverScrubRatio, player.duration > 0 {
+                            let previewTime = activeRatio * player.duration
+                            let cardW: CGFloat = 176
+                            let cardH: CGFloat = 99
+                            let clampedX = max(cardW / 2, min(geo.size.width - cardW / 2, geo.size.width * activeRatio))
+
+                            VStack(spacing: 4) {
+                                ZStack(alignment: .bottom) {
+                                    if let img = hoverPreviewImage {
+                                        Image(nsImage: img)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: cardW, height: cardH)
+                                            .clipped()
+                                    } else {
+                                        Color(red: 0.1, green: 0.11, blue: 0.15)
+                                            .frame(width: cardW, height: cardH)
+                                            .overlay {
+                                                ProgressView().controlSize(.small).tint(.white.opacity(0.6))
+                                            }
+                                    }
+
+                                    Text(formatTime(previewTime))
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(.black.opacity(0.76), in: Capsule())
+                                        .padding(.bottom, 6)
+                                }
+                                .frame(width: cardW, height: cardH)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(.white.opacity(0.28), lineWidth: 1)
                                 )
-                                .allowsHitTesting(false)
+                                .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
+                            }
+                            .position(x: clampedX, y: -(cardH / 2 + 12))
+                            .allowsHitTesting(false)
                         }
                     }
                     .frame(maxHeight: .infinity)
@@ -628,16 +678,25 @@ struct PlayerOverlayView: View {
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let loc):
-                            hoverScrubRatio = min(max(loc.x / max(1, geo.size.width), 0), 1)
+                            let r = min(max(loc.x / max(1, geo.size.width), 0), 1)
+                            hoverScrubRatio = r
+                            if player.duration > 0 {
+                                requestHoverPreview(at: r * player.duration)
+                            }
                         case .ended:
                             hoverScrubRatio = nil
+                            hoverPreviewWorkItem?.cancel()
                         }
                     }
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { val in
                                 isDraggingScrubber = true
-                                dragProgress = min(max(val.location.x / max(1, geo.size.width), 0), 1)
+                                let r = min(max(val.location.x / max(1, geo.size.width), 0), 1)
+                                dragProgress = r
+                                if player.duration > 0 {
+                                    requestHoverPreview(at: r * player.duration)
+                                }
                                 revealHUD()
                             }
                             .onEnded { val in
@@ -1007,6 +1066,44 @@ struct PlayerOverlayView: View {
         }
     }
 
+    private func requestHoverPreview(at seconds: Double) {
+        let dur = player.duration > 1 ? player.duration : item.duration
+        guard dur > 1 else { return }
+        let bucket = SeekThumbnailService.quantizedBucket(seconds: seconds, duration: dur)
+        if bucket == hoverPreviewBucket && hoverPreviewImage != nil { return }
+
+        let isPriv = library.isPrivateMode
+        // Instant 0ms hit from RAM cache
+        if let cached = SeekThumbnailService.shared.cachedJPEG(itemId: item.id, bucketSeconds: bucket, isPrivate: isPriv),
+           let img = NSImage(data: cached) {
+            hoverPreviewBucket = bucket
+            hoverPreviewImage = img
+            return
+        }
+
+        hoverPreviewWorkItem?.cancel()
+        guard let inputStr = library.mediaInputString(for: item, quality: .original) else { return }
+        let itemId = item.id
+        let work = DispatchWorkItem { [self] in
+            Task {
+                if let data = await SeekThumbnailService.shared.fetchPreviewJPEG(
+                    itemId: itemId,
+                    input: inputStr,
+                    seconds: seconds,
+                    duration: dur,
+                    isPrivate: isPriv
+                ), let img = NSImage(data: data) {
+                    await MainActor.run {
+                        hoverPreviewBucket = bucket
+                        hoverPreviewImage = img
+                    }
+                }
+            }
+        }
+        hoverPreviewWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
+    }
+
     private func seekPlayback(to targetSeconds: Double) {
         let clamped = max(0, player.duration > 0 ? min(targetSeconds, player.duration) : targetSeconds)
         if selectedQuality.isTranscoded {
@@ -1014,12 +1111,36 @@ struct PlayerOverlayView: View {
             if player.canSeekInRAMCache(to: clamped) {
                 debouncedSeekWorkItem?.cancel()
                 pendingDebouncedSeekTarget = nil
+                seekBlurPreviewImage = nil
                 player.seek(to: clamped)
                 return
             }
-            // 2. Outside RAM cache window (untranscoded region) -> debounced clean ffmpeg restart at new keyframe
+            // 2. Outside RAM cache window -> show soft-blurred keyframe preview immediately ("blur -> sharp")
+            //    and coalesce rapid keyboard taps before restarting ffmpeg cleanly!
             pendingDebouncedSeekTarget = clamped
             player.currentTime = clamped
+
+            let dur = player.duration > 1 ? player.duration : item.duration
+            let isPriv = library.isPrivateMode
+            let bucket = SeekThumbnailService.quantizedBucket(seconds: clamped, duration: dur)
+            if let cached = SeekThumbnailService.shared.cachedJPEG(itemId: item.id, bucketSeconds: bucket, isPrivate: isPriv),
+               let img = NSImage(data: cached) {
+                seekBlurPreviewImage = img
+            } else if let inputStr = library.mediaInputString(for: item, quality: .original) {
+                let itemId = item.id
+                Task {
+                    if let data = await SeekThumbnailService.shared.fetchPreviewJPEG(
+                        itemId: itemId,
+                        input: inputStr,
+                        seconds: clamped,
+                        duration: dur,
+                        isPrivate: isPriv
+                    ), let img = NSImage(data: data), pendingDebouncedSeekTarget != nil || player.isBuffering {
+                        await MainActor.run { seekBlurPreviewImage = img }
+                    }
+                }
+            }
+
             debouncedSeekWorkItem?.cancel()
             let work = DispatchWorkItem { [self] in
                 if let target = pendingDebouncedSeekTarget {
@@ -1028,7 +1149,7 @@ struct PlayerOverlayView: View {
                 }
             }
             debouncedSeekWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.26, execute: work)
         } else {
             player.seek(to: clamped)
         }

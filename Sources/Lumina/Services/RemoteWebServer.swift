@@ -689,6 +689,41 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
+        // GET /api/preview/<itemId>?t=<seconds> — fast RAM-cached hover seek preview thumbnail (240px JPEG)
+        if method == "GET" && segments.count == 2 && segments[0] == "preview" {
+            guard let itemId = UUID(uuidString: segments[1]),
+                  let item = snap.items.first(where: { $0.id == itemId }),
+                  let src = snap.source(for: item),
+                  let inputSource = bridgeInputString(for: item, source: src, isPrivate: false) else {
+                sendPlain(connection, status: "404 Not Found", body: "Not found")
+                return
+            }
+            let t = max(0, Double(queryItems.first(where: { $0.name == "t" })?.value ?? "0") ?? 0)
+            let dur = item.duration
+            Task { [weak self] in
+                guard let self else { return }
+                if let jpeg = await SeekThumbnailService.shared.fetchPreviewJPEG(
+                    itemId: itemId,
+                    input: inputSource,
+                    seconds: t,
+                    duration: dur,
+                    isPrivate: false,
+                    cancelPrevious: true
+                ) {
+                    self.sendData(
+                        connection,
+                        status: "200 OK",
+                        contentType: "image/jpeg",
+                        data: jpeg,
+                        extraHeaders: "Cache-Control: public, max-age=3600\r\n"
+                    )
+                } else {
+                    self.sendPlain(connection, status: "404 Not Found", body: "Preview unavailable")
+                }
+            }
+            return
+        }
+
         // GET /api/thumb/<itemId>
         if method == "GET" && segments.count == 2 && segments[0] == "thumb" {
             guard let itemId = UUID(uuidString: segments[1]),
@@ -1029,6 +1064,41 @@ final class RemoteWebServer: ObservableObject {
                 library.reloadFromDatabase()
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
+            return
+        }
+
+        // GET /api/private/preview/<itemId>?t=<seconds>&pt=<token> — RAM-only private hover preview (no browser cache)
+        if method == "GET" && subSegments.count == 2 && subSegments[0] == "preview" {
+            guard let itemId = UUID(uuidString: subSegments[1]),
+                  let item = snap.items.first(where: { $0.id == itemId }),
+                  let src = snap.source(for: item),
+                  let inputSource = bridgeInputString(for: item, source: src, isPrivate: true) else {
+                sendPlain(connection, status: "404 Not Found", body: "Not found")
+                return
+            }
+            let t = max(0, Double(queryItems.first(where: { $0.name == "t" })?.value ?? "0") ?? 0)
+            let dur = item.duration
+            Task { [weak self] in
+                guard let self else { return }
+                if let jpeg = await SeekThumbnailService.shared.fetchPreviewJPEG(
+                    itemId: itemId,
+                    input: inputSource,
+                    seconds: t,
+                    duration: dur,
+                    isPrivate: true,
+                    cancelPrevious: true
+                ) {
+                    self.sendData(
+                        connection,
+                        status: "200 OK",
+                        contentType: "image/jpeg",
+                        data: jpeg,
+                        extraHeaders: "Cache-Control: no-store, private\r\n"
+                    )
+                } else {
+                    self.sendPlain(connection, status: "404 Not Found", body: "Not found")
+                }
+            }
             return
         }
 
@@ -1485,7 +1555,11 @@ final class RemoteWebServer: ObservableObject {
         process.executableURL = URL(fileURLWithPath: Self.ffmpegPath)
         var args: [String] = [
             "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-fflags", "+genpts+discardcorrupt"
+            "-fflags", "+genpts+discardcorrupt",
+            // Burst first 12s at full speed for instant playback start, then pace at 1.6x so transcode
+            // doesn't run far ahead and bloat browser memory!
+            "-readrate", "1.6",
+            "-readrate_initial_burst", "12"
         ]
         if !remuxVideoCopy {
             args += ["-hwaccel", "videotoolbox"]
@@ -1509,6 +1583,8 @@ final class RemoteWebServer: ObservableObject {
                 "-vf", "scale=-2:'min(ih,\(maxHeight))':flags=fast_bilinear,fps=fps=min(source_fps\\,60)",
                 "-c:v", "h264_videotoolbox",
                 "-realtime", "1",
+                "-g", "48",
+                "-keyint_min", "24",
                 "-profile:v", "high",
                 "-pix_fmt", "yuv420p",
                 "-b:v", "\(bitrateKbps)k",

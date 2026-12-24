@@ -241,6 +241,7 @@ final class PrivateSpaceManager: ObservableObject {
         lockObj.unlock()
 
         PrivateThumbnailCache.shared.clear()
+        SeekThumbnailService.shared.purgePrivateCache()
         publishState(configured: FileManager.default.fileExists(atPath: headerURL.path), unlocked: false)
     }
 

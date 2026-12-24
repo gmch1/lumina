@@ -539,6 +539,17 @@ final class MPVPlayerController: ObservableObject {
     private func loadMediaInternal(url: String, startPosition: Double, externalSubtitles: [URL]) {
         guard mpv != nil, !isShuttingDown else { return }
         pendingResumeAfterLoad = startPosition
+        if isTranscodedStream {
+            // Hard-cap rolling transcode RAM window (~90s forward + ~30s backward <= 128 MB RAM).
+            // Kernel pipe backpressure automatically pauses ffmpeg once window is full.
+            setProperty("demuxer-readahead-secs", "90")
+            setProperty("demuxer-max-bytes", "96MiB")
+            setProperty("demuxer-max-back-bytes", "32MiB")
+        } else {
+            setProperty("demuxer-readahead-secs", bufferPreset.readaheadSecs)
+            setProperty("demuxer-max-bytes", bufferPreset.rawValue)
+            setProperty("demuxer-max-back-bytes", "40MiB")
+        }
         setProperty("start", "0")
         runCommand(["loadfile", url, "replace"])
         setFlagProperty("pause", false)
@@ -618,12 +629,12 @@ final class MPVPlayerController: ObservableObject {
             guard canSeekInRAMCache(to: clamped) else { return }
             let streamRelative = max(0, clamped - timelineBaseOffset)
             mpvQueue.async { [weak self] in
-                self?.runCommand(["seek", String(format: "%.2f", streamRelative), "absolute"])
+                self?.runCommand(["seek", String(format: "%.2f", streamRelative), "absolute+keyframes"])
             }
             return
         }
         mpvQueue.async { [weak self] in
-            self?.runCommand(["seek", String(format: "%.2f", clamped), "absolute"])
+            self?.runCommand(["seek", String(format: "%.2f", clamped), "absolute+keyframes"])
         }
     }
 
@@ -636,7 +647,8 @@ final class MPVPlayerController: ObservableObject {
             return
         }
         mpvQueue.async { [weak self] in
-            self?.runCommand(["seek", String(format: "%.2f", delta), "relative"])
+            // Keyframe-snapped relative seek avoids decoding whole 4K GOPs and eliminates loading spinners
+            self?.runCommand(["seek", String(format: "%.2f", delta), "relative+keyframes"])
         }
     }
 

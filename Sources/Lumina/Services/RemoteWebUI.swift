@@ -690,23 +690,76 @@ enum RemoteWebUI {
     pointer-events: none;
   }
   .seekbar-wrap:hover .seekbar-thumb { transform: translate(-50%, -50%) scale(1); }
-  .seekbar-tip {
+  .seekbar-preview {
     position: absolute;
-    bottom: 20px;
+    bottom: 24px;
     transform: translateX(-50%);
-    padding: 3px 8px;
-    border-radius: 6px;
-    background: rgba(12,15,22,0.88);
-    border: 1px solid rgba(255,255,255,0.16);
+    width: 176px;
+    height: 99px;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #10131c;
+    border: 1px solid rgba(255,255,255,0.26);
+    box-shadow: 0 12px 30px rgba(0,0,0,0.68);
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.14s ease;
+    display: grid;
+    place-items: center;
+  }
+  .seekbar-wrap:hover .seekbar-preview { opacity: 1; }
+  .seekbar-preview img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: none;
+  }
+  .seekbar-preview img.loaded { display: block; }
+  .seekbar-preview-time {
+    position: absolute;
+    bottom: 6px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 2px 7px;
+    border-radius: 99px;
+    background: rgba(0,0,0,0.78);
     color: #fff;
     font-size: 11px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
+  }
+  .seek-blur-backdrop {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    filter: blur(8px) brightness(0.85);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.22s ease;
+    z-index: 4;
+  }
+  .seek-blur-backdrop.show { opacity: 1; }
+  .web-osd {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    padding: 9px 18px;
+    border-radius: 99px;
+    background: rgba(15,18,26,0.78);
+    border: 1px solid rgba(255,255,255,0.18);
+    backdrop-filter: blur(12px);
+    color: #fff;
+    font-size: 15px;
+    font-weight: 600;
     pointer-events: none;
     opacity: 0;
-    transition: opacity 0.12s;
+    transition: opacity 0.16s ease;
+    z-index: 12;
   }
-  .seekbar-wrap:hover .seekbar-tip { opacity: 1; }
+  .web-osd.show { opacity: 1; }
 
   .controls-row {
     display: flex;
@@ -909,6 +962,8 @@ enum RemoteWebUI {
 <div class="player-overlay" id="playerOverlay">
   <div class="player-stage" id="playerStage">
     <video id="videoEl" playsinline crossorigin="anonymous"></video>
+    <img class="seek-blur-backdrop" id="seekBlurBackdrop" alt="" />
+    <div class="web-osd" id="webOsd"></div>
 
     <div class="player-loading" id="playerLoading">
       <div class="spinner"></div>
@@ -947,7 +1002,10 @@ enum RemoteWebUI {
           <div class="seekbar-played" id="seekbarPlayed" style="width:0%"></div>
           <div class="seekbar-thumb" id="seekbarThumb" style="left:0%"></div>
         </div>
-        <div class="seekbar-tip" id="seekbarTip" style="left:0%">0:00</div>
+        <div class="seekbar-preview" id="seekbarPreview" style="left:88px">
+          <img id="seekbarPreviewImg" alt="" />
+          <div class="seekbar-preview-time" id="seekbarPreviewTime">0:00</div>
+        </div>
       </div>
       <div class="controls-row">
         <div class="ctrl-group">
@@ -1379,7 +1437,7 @@ enum RemoteWebUI {
     state.progressTimer = setInterval(reportProgress, 5000);
   }
 
-  function startStreamAt(seconds) {
+  function startStreamAt(seconds, silentLoading = false) {
     const item = state.playingItem;
     if (!item) return;
     const q = $('qualitySelect').value;
@@ -1388,7 +1446,9 @@ enum RemoteWebUI {
     state.isTranscoded = !useDirect;
     state.streamOffset = useDirect ? 0 : Math.max(0, seconds);
 
-    $('playerLoading').classList.add('show');
+    if (!silentLoading || !$('seekBlurBackdrop').classList.contains('show')) {
+      $('playerLoading').classList.add('show');
+    }
     if (useDirect) {
       $('playerLoadingText').textContent = '正在加载原画流...';
       $('streamModeHint').textContent = '原画直连';
@@ -1441,6 +1501,14 @@ enum RemoteWebUI {
   function closePlayer() {
     reportProgress();
     clearInterval(state.progressTimer);
+    clearTimeout(seekDebounceTimer);
+    clearTimeout(previewDebounceTimer);
+    pendingSeekTarget = null;
+    lastPreviewBucket = -1;
+    $('seekBlurBackdrop').classList.remove('show');
+    $('seekBlurBackdrop').removeAttribute('src');
+    $('seekbarPreviewImg').classList.remove('loaded');
+    $('seekbarPreviewImg').removeAttribute('src');
     videoEl.pause();
     videoEl.removeAttribute('src');
     videoEl.load();
@@ -1455,6 +1523,90 @@ enum RemoteWebUI {
   const ICON_MUTE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" stroke="none"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>';
 
   let hudTimer = null;
+  let osdTimer = null;
+  let seekDebounceTimer = null;
+  let pendingSeekTarget = null;
+  let previewDebounceTimer = null;
+  let lastPreviewBucket = -1;
+  const previewCache = new Map();
+
+  function showWebOSD(text) {
+    const el = $('webOsd');
+    el.textContent = text;
+    el.classList.add('show');
+    clearTimeout(osdTimer);
+    osdTimer = setTimeout(() => el.classList.remove('show'), 950);
+  }
+
+  function quantizedBucket(sec, dur) {
+    const step = (dur > 0 && dur < 600) ? 5 : 10;
+    const c = Math.max(0, dur > 1 ? Math.min(sec, dur - 1) : sec);
+    return Math.floor(c / step) * step;
+  }
+
+  function previewURLFor(item, bucket) {
+    return state.isPrivate
+      ? `/api/private/preview/${item.id}?t=${bucket}&pt=${encodeURIComponent(state.privateToken)}`
+      : `/api/preview/${item.id}?t=${bucket}`;
+  }
+
+  function isTargetInVideoBuffer(targetAbsSec) {
+    const rel = state.isTranscoded ? (targetAbsSec - state.streamOffset) : targetAbsSec;
+    if (rel < 0) return false;
+    for (let i = 0; i < videoEl.buffered.length; i++) {
+      const s = videoEl.buffered.start(i);
+      const e = videoEl.buffered.end(i);
+      if (rel >= s && rel <= e - 0.35) return true;
+    }
+    return false;
+  }
+
+  function seekSmart(targetAbsSec, osdLabel) {
+    const item = state.playingItem;
+    if (!item) return;
+    const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
+    const clamped = Math.max(0, dur > 1 ? Math.min(targetAbsSec, dur - 0.5) : targetAbsSec);
+
+    if (osdLabel) showWebOSD(osdLabel);
+
+    // 1. Direct Play or inside transcoded browser RAM buffer -> INSTANT 0ms seek, ZERO loading spinner!
+    if (!state.isTranscoded || isTargetInVideoBuffer(clamped)) {
+      clearTimeout(seekDebounceTimer);
+      pendingSeekTarget = null;
+      $('seekBlurBackdrop').classList.remove('show');
+      videoEl.currentTime = state.isTranscoded ? Math.max(0, clamped - state.streamOffset) : clamped;
+      return;
+    }
+
+    // 2. Outside browser RAM buffer -> show blurred keyframe preview immediately ("blur -> sharp")
+    //    and coalesce rapid arrow-key presses so only ONE backend ffmpeg restart runs!
+    pendingSeekTarget = clamped;
+    const pct = dur > 0 ? `${((clamped / dur) * 100).toFixed(2)}%` : '0%';
+    $('seekbarPlayed').style.width = pct;
+    $('seekbarThumb').style.left = pct;
+    $('timeElapsed').innerHTML = `${fmtTime(clamped)} <span class="time-muted">/ ${fmtTime(dur)}</span>`;
+
+    const bucket = quantizedBucket(clamped, dur);
+    const pUrl = previewURLFor(item, bucket);
+    const blurEl = $('seekBlurBackdrop');
+    blurEl.onload = () => {
+      if (pendingSeekTarget !== null || videoEl.readyState < 3) {
+        blurEl.classList.add('show');
+        $('playerLoading').classList.remove('show');
+      }
+    };
+    blurEl.src = pUrl;
+
+    clearTimeout(seekDebounceTimer);
+    seekDebounceTimer = setTimeout(() => {
+      if (pendingSeekTarget !== null) {
+        const finalTarget = pendingSeekTarget;
+        pendingSeekTarget = null;
+        startStreamAt(finalTarget, true);
+      }
+    }, 240);
+  }
+
   function revealHUD() {
     $('playerStage').classList.remove('hud-hidden');
     clearTimeout(hudTimer);
@@ -1473,11 +1625,14 @@ enum RemoteWebUI {
 
   videoEl.addEventListener('playing', () => {
     $('playerLoading').classList.remove('show');
+    $('seekBlurBackdrop').classList.remove('show');
     $('playPauseBtn').innerHTML = ICON_PAUSE;
     revealHUD();
   });
   videoEl.addEventListener('waiting', () => {
-    $('playerLoading').classList.add('show');
+    if (!$('seekBlurBackdrop').classList.contains('show')) {
+      $('playerLoading').classList.add('show');
+    }
   });
   videoEl.addEventListener('pause', () => {
     $('playPauseBtn').innerHTML = ICON_PLAY;
@@ -1486,7 +1641,7 @@ enum RemoteWebUI {
   });
   videoEl.addEventListener('timeupdate', () => {
     const item = state.playingItem;
-    if (!item) return;
+    if (!item || pendingSeekTarget !== null) return;
     const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
     const cur = effectiveCurrentTime();
     const ratio = dur > 0 ? Math.min(1, Math.max(0, cur / dur)) : 0;
@@ -1506,9 +1661,36 @@ enum RemoteWebUI {
     const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
     if (!dur) return;
     const rect = $('seekbarWrap').getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    $('seekbarTip').style.left = `${(ratio * 100).toFixed(2)}%`;
-    $('seekbarTip').textContent = fmtTime(ratio * dur);
+    const x = Math.min(rect.width, Math.max(0, e.clientX - rect.left));
+    const ratio = x / rect.width;
+    const hoverSec = ratio * dur;
+    const clampedLeft = Math.max(88, Math.min(rect.width - 88, x));
+    $('seekbarPreview').style.left = `${clampedLeft.toFixed(1)}px`;
+    $('seekbarPreviewTime').textContent = fmtTime(hoverSec);
+
+    const bucket = quantizedBucket(hoverSec, dur);
+    if (bucket === lastPreviewBucket) return;
+    const cacheKey = `${item.id}:${bucket}`;
+    const imgEl = $('seekbarPreviewImg');
+    if (previewCache.has(cacheKey)) {
+      lastPreviewBucket = bucket;
+      imgEl.src = previewCache.get(cacheKey);
+      imgEl.classList.add('loaded');
+      return;
+    }
+
+    clearTimeout(previewDebounceTimer);
+    previewDebounceTimer = setTimeout(() => {
+      const url = previewURLFor(item, bucket);
+      const loader = new Image();
+      loader.onload = () => {
+        previewCache.set(cacheKey, url);
+        lastPreviewBucket = bucket;
+        imgEl.src = url;
+        imgEl.classList.add('loaded');
+      };
+      loader.src = url;
+    }, 100);
   });
 
   $('seekbarWrap').onclick = (e) => {
@@ -1518,25 +1700,19 @@ enum RemoteWebUI {
     if (!dur) return;
     const rect = $('seekbarWrap').getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    const target = ratio * dur;
-    if (state.isTranscoded) {
-      startStreamAt(target);
-    } else {
-      videoEl.currentTime = target;
-    }
+    seekSmart(ratio * dur);
   };
 
   $('closePlayerBtn').onclick = closePlayer;
   $('playPauseBtn').onclick = () => { videoEl.paused ? videoEl.play() : videoEl.pause(); revealHUD(); };
   $('back10Btn').onclick = () => {
-    const target = Math.max(0, effectiveCurrentTime() - 10);
-    state.isTranscoded ? startStreamAt(target) : (videoEl.currentTime = target);
+    const base = pendingSeekTarget !== null ? pendingSeekTarget : effectiveCurrentTime();
+    seekSmart(Math.max(0, base - 10), '快退 10 秒');
     revealHUD();
   };
   $('fwd10Btn').onclick = () => {
-    const dur = state.playingItem?.duration || videoEl.duration || 0;
-    const target = dur ? Math.min(dur, effectiveCurrentTime() + 10) : effectiveCurrentTime() + 10;
-    state.isTranscoded ? startStreamAt(target) : (videoEl.currentTime = target);
+    const base = pendingSeekTarget !== null ? pendingSeekTarget : effectiveCurrentTime();
+    seekSmart(base + 10, '快进 10 秒');
     revealHUD();
   };
   $('muteBtn').onclick = () => {
@@ -1766,6 +1942,8 @@ enum RemoteWebUI {
     const tok = state.privateToken;
     state.privateToken = '';
     state.isPrivate = false;
+    previewCache.clear();
+    lastPreviewBucket = -1;
     sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
     state.nav = 'home';
     state.sourceId = null;

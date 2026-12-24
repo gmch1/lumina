@@ -1064,16 +1064,20 @@ final class SMBStreamingServer {
                 "-c:v", "libx264",
                 "-preset", "veryfast",
                 "-tune", "zerolatency",
+                "-g", "48",
+                "-keyint_min", "24",
                 "-pix_fmt", "yuv420p",
                 "-b:v", "\(bitrateKbps)k",
                 "-maxrate", "\(Int(Double(bitrateKbps) * 1.25))k",
                 "-bufsize", "\(bitrateKbps * 2)k"
             ]
         } else {
-            // Apple Silicon VideoToolbox hardware H.264 encoder (ultra-low CPU!)
+            // Apple Silicon VideoToolbox hardware H.264 encoder (ultra-low CPU, fast first keyframe!)
             args += [
                 "-c:v", "h264_videotoolbox",
                 "-realtime", "1",
+                "-g", "48",
+                "-keyint_min", "24",
                 "-pix_fmt", "yuv420p",
                 "-b:v", "\(bitrateKbps)k",
                 "-maxrate", "\(Int(Double(bitrateKbps) * 1.3))k",
