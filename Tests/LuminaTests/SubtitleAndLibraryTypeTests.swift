@@ -143,13 +143,21 @@ final class SubtitleAndLibraryTypeTests: XCTestCase {
         XCTAssertNotNil(nestedListing.folders[0].singleItem, "Single-file folder with no subfolders should expose singleItem for direct play")
         XCTAssertEqual(nestedListing.folders[0].singleItem?.fileName, "拉面.mp4")
 
-        // Folder where all files are downloading -> isAllDownloading == true
-        var dlItem = makeItem("正在下/movie.mkv", thumb: nil)
+        // Folder directly containing a downloading file shows `下载中`,
+        // while ancestor folders do NOT bubble up the downloading badge!
+        var dlItem = makeItem("incomplete/正在下/movie.mkv", thumb: nil)
         dlItem.probeStatus = .downloading
-        let dlListing = MediaFolderListing.build(items: [dlItem], currentPath: "")
-        XCTAssertEqual(dlListing.folders.count, 1)
-        XCTAssertTrue(dlListing.folders[0].isAllDownloading)
-        XCTAssertEqual(dlListing.folders[0].downloadingCount, 1)
+        let topListing = MediaFolderListing.build(items: [dlItem], currentPath: "")
+        XCTAssertEqual(topListing.folders.count, 1)
+        XCTAssertEqual(topListing.folders[0].name, "incomplete")
+        XCTAssertEqual(topListing.folders[0].downloadingCount, 0, "Ancestor folders must NOT bubble up downloading status")
+        XCTAssertFalse(topListing.folders[0].isAllDownloading)
+
+        let parentListing = MediaFolderListing.build(items: [dlItem], currentPath: "incomplete")
+        XCTAssertEqual(parentListing.folders.count, 1)
+        XCTAssertEqual(parentListing.folders[0].name, "正在下")
+        XCTAssertTrue(parentListing.folders[0].isAllDownloading)
+        XCTAssertEqual(parentListing.folders[0].downloadingCount, 1)
     }
 
     func testDownloadCompletenessDetectorCompanionAndZeroHoleSampling() {

@@ -376,6 +376,7 @@
     const sorted = [...items].sort((a, b) => (a.relativePath || a.title || '').localeCompare(b.relativePath || b.title || '', undefined, { numeric: true }));
     const folderMap = new Map();
     const subdirMap = new Map();
+    const directDlMap = new Map();
     const files = [];
 
     for (const item of sorted) {
@@ -391,7 +392,10 @@
         const childPath = prefix ? `${prefix}${childName}` : childName;
         if (!folderMap.has(childPath)) folderMap.set(childPath, []);
         folderMap.get(childPath).push(item);
-        if (parts.length > 2) {
+        if (parts.length === 2 && item.isDownloading) {
+          // Only mark the immediate parent folder directly containing the downloading file
+          directDlMap.set(childPath, (directDlMap.get(childPath) || 0) + 1);
+        } else if (parts.length > 2) {
           if (!subdirMap.has(childPath)) subdirMap.set(childPath, new Set());
           subdirMap.get(childPath).add(parts[1]);
         }
@@ -401,7 +405,7 @@
     const folders = [...folderMap.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map(path => {
       const list = folderMap.get(path) || [];
       const subCount = subdirMap.get(path)?.size || 0;
-      const dlCount = list.filter(i => i.isDownloading).length;
+      const dlCount = directDlMap.get(path) || 0;
       const firstCover = list.find(i => i.thumbUrl && !i.isDownloading)?.thumbUrl || list.find(i => i.thumbUrl)?.thumbUrl || '';
       const segs = path.split('/');
       const singleItem = (list.length === 1 && subCount === 0) ? list[0] : null;
@@ -419,8 +423,8 @@
   }
 
   function folderCardHTML(folder, scope) {
-    const isAllDl = folder.itemCount > 0 && (folder.downloadingCount || 0) >= folder.itemCount;
-    const isPartialDl = (folder.downloadingCount || 0) > 0 && folder.downloadingCount < folder.itemCount;
+    const isAllDl = (folder.subfolderCount || 0) === 0 && folder.itemCount > 0 && (folder.downloadingCount || 0) >= folder.itemCount;
+    const isPartialDl = (folder.downloadingCount || 0) > 0 && !isAllDl;
     const single = folder.singleItem || null;
 
     // Single-file folders (no subfolders) play directly on click!
@@ -434,7 +438,10 @@
     } else {
       leftBadge = `<span class="folder-badge"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>文件夹</span>`;
       if (isPartialDl) {
-        leftBadge += `<span class="pill downloading">下载中 ${folder.downloadingCount}/${folder.itemCount}</span>`;
+        const dlLabel = (folder.subfolderCount || 0) === 0
+          ? `下载中 ${folder.downloadingCount}/${folder.itemCount}`
+          : `下载中 ${folder.downloadingCount}`;
+        leftBadge += `<span class="pill downloading">${dlLabel}</span>`;
       }
     }
 
@@ -722,7 +729,7 @@
             name: src.name,
             itemCount: srcItems.length,
             subfolderCount: sub.folders.length,
-            downloadingCount: srcItems.filter(i => i.isDownloading).length,
+            downloadingCount: sub.files.filter(i => i.isDownloading).length,
             coverUrl: src.thumbUrl || '',
             singleItem: null
           };

@@ -3,7 +3,7 @@ import SwiftUI
 /// Represents a virtual subfolder derived from indexed `MediaItem.relativePath` entries.
 /// - Uses the first sorted media file's thumbnail inside this folder (recursively) as its cover image.
 /// - Tracks `singleItem` when the folder contains exactly 1 file and 0 subfolders so clicking plays directly.
-/// - Tracks `downloadingCount` so folders whose files are downloading display a clear orange status badge.
+/// - Tracks `downloadingCount` strictly for direct child files (never bubbles up to ancestor folders).
 struct MediaFolderEntry: Identifiable, Hashable {
     let path: String
     let name: String
@@ -14,8 +14,8 @@ struct MediaFolderEntry: Identifiable, Hashable {
     let singleItem: MediaItem?
 
     var id: String { path }
-    var isAllDownloading: Bool { itemCount > 0 && downloadingCount >= itemCount }
-    var hasPartialDownloading: Bool { downloadingCount > 0 && downloadingCount < itemCount }
+    var isAllDownloading: Bool { subfolderCount == 0 && itemCount > 0 && downloadingCount >= itemCount }
+    var hasPartialDownloading: Bool { downloadingCount > 0 && !isAllDownloading }
 }
 
 struct MediaFolderListing {
@@ -30,6 +30,7 @@ struct MediaFolderListing {
 
         var folderItemsMap: [String: [MediaItem]] = [:]
         var folderSubdirsMap: [String: Set<String>] = [:]
+        var folderDirectDownloadingMap: [String: Int] = [:]
         var directFiles: [MediaItem] = []
 
         for item in sortedItems {
@@ -49,7 +50,10 @@ struct MediaFolderListing {
                 let childName = parts[0]
                 let childPath = prefix.isEmpty ? childName : "\(prefix)\(childName)"
                 folderItemsMap[childPath, default: []].append(item)
-                if parts.count > 2 {
+                if parts.count == 2 && item.isIncompleteDownload {
+                    // Only mark the immediate parent folder directly containing the downloading file
+                    folderDirectDownloadingMap[childPath, default: 0] += 1
+                } else if parts.count > 2 {
                     folderSubdirsMap[childPath, default: []].insert(parts[1])
                 }
             }
@@ -63,7 +67,7 @@ struct MediaFolderListing {
                 let name = (folderPath as NSString).lastPathComponent
                 let firstCover = list.first(where: { $0.thumbnailPath != nil && !$0.isIncompleteDownload })?.thumbnailPath
                     ?? list.first(where: { $0.thumbnailPath != nil })?.thumbnailPath
-                let dlCount = list.filter(\.isIncompleteDownload).count
+                let dlCount = folderDirectDownloadingMap[folderPath] ?? 0
                 let single = (list.count == 1 && subCount == 0) ? list.first : nil
                 return MediaFolderEntry(
                     path: folderPath,
@@ -161,7 +165,7 @@ struct FolderCardView: View {
                                 .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.6))
 
                                 if folder.hasPartialDownloading {
-                                    DownloadingStatusPill(text: "下载中 \(folder.downloadingCount)/\(folder.itemCount)")
+                                    DownloadingStatusPill(text: folder.subfolderCount == 0 ? "下载中 \(folder.downloadingCount)/\(folder.itemCount)" : "下载中 \(folder.downloadingCount)")
                                 }
                             }
 
@@ -850,7 +854,7 @@ struct AllFoldersBrowseView: View {
                         ForEach(library.sources) { src in
                             let srcItems = library.items(for: src.id)
                             let rootListing = MediaFolderListing.build(items: srcItems, currentPath: "")
-                            let dlCount = srcItems.filter(\.isIncompleteDownload).count
+                            let dlCount = rootListing.files.filter(\.isIncompleteDownload).count
                             let entry = MediaFolderEntry(
                                 path: src.id.uuidString,
                                 name: src.name,
