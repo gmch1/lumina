@@ -275,6 +275,7 @@
 
 <!-- Sidebar Source Action Menu -->
 <div class="card-menu" id="sourceMenu">
+  <button class="card-menu-item" id="smRenameBtn" type="button">重命名</button>
   <button class="card-menu-item" id="smScrapeBtn" type="button">一键刮削</button>
   <button class="card-menu-item" id="smRescanBtn" type="button">刷新扫描</button>
   <button class="card-menu-item danger" id="smDeleteBtn" type="button">移除媒体库</button>
@@ -334,8 +335,8 @@
 
         <div class="as-row-2" id="asShareSubRow">
           <div style="flex:1;" id="asShareWrap">
-            <label class="as-label" id="asShareLabel">共享名（必填）</label>
-            <input class="as-input" id="asShare" type="text" placeholder="如 download" />
+            <label class="as-label" id="asShareLabel">共享文件夹（必填）</label>
+            <input class="as-input" id="asShare" type="text" placeholder="NAS 共享根名，如 download" />
           </div>
           <div style="flex:1;">
             <label class="as-label" id="asSubpathLabel">子目录（可选）</label>
@@ -380,8 +381,8 @@
           <button class="proto-tab" data-ctype="shows" type="button">剧集</button>
           <button class="proto-tab" data-ctype="homeMedia" type="button">家庭视频与照片</button>
         </div>
-        <label class="as-label" style="margin-top:10px;">显示名称（可选）</label>
-        <input class="as-input" id="asDisplayName" type="text" placeholder="例如：客厅 NAS" />
+        <label class="as-label" style="margin-top:10px;">媒体库名称（自定义）</label>
+        <input class="as-input" id="asDisplayName" type="text" placeholder="可自由命名，留空用目录名" />
       </div>
     </div>
 

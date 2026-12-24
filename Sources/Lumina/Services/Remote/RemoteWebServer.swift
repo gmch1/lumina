@@ -925,6 +925,33 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
+        // POST /sources/:id/rename — Rename a media library's custom display name without touching its SMB/NAS path
+        if method == "POST" && segments.count == 3 && segments[0] == "sources" && segments[2] == "rename" {
+            guard let sourceId = UUID(uuidString: segments[1]),
+                  var src = snap.sourcesById[sourceId] else {
+                sendJSON(connection, status: "404 Not Found", payload: ["error": "未找到该媒体库"])
+                return
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let rawName = json["name"] as? String else {
+                sendJSON(connection, status: "400 Bad Request", payload: ["error": "请输入新的媒体库名称"])
+                return
+            }
+            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                sendJSON(connection, status: "400 Bad Request", payload: ["error": "名称不能为空"])
+                return
+            }
+            src.name = trimmed
+            db.saveSource(src)
+            invalidateSnapshotCache(isPrivate: isPriv)
+            if let library, library.isPrivateMode == isPriv {
+                library.reloadFromDatabase()
+            }
+            sendJSON(connection, status: "200 OK", payload: ["ok": true, "name": trimmed])
+            return
+        }
+
         // POST /sources/:id/scan or /sources/:id/scrape — Rescan or one-click scrape a specific source
         if method == "POST" && segments.count == 3 && segments[0] == "sources" && (segments[2] == "scan" || segments[2] == "scrape") {
             guard let sourceId = UUID(uuidString: segments[1]),
@@ -1443,7 +1470,7 @@ final class RemoteWebServer: ObservableObject {
                     .split(separator: "/", omittingEmptySubsequences: true)
                     .map(String.init)
                 guard let first = parts.first else {
-                    sendJSON(connection, status: "400 Bad Request", payload: ["error": "请填写 SMB 共享名（如 download）"])
+                    sendJSON(connection, status: "400 Bad Request", payload: ["error": "请填写 NAS 的 SMB 共享文件夹名（如 download）"])
                     return
                 }
                 cleanShareOrExport = first

@@ -20,7 +20,7 @@ enum ProtocolErrorTranslator {
             return "该 NAS 账号已被禁用，请换用其他账号或联系管理员"
         }
         if lower.contains("status_bad_network_name") || lower.contains("0xc00000cc") {
-            return "找不到该共享文件夹：请确认「共享名」填写的是共享根名称（如 download，不要包含子目录）"
+            return "找不到该共享文件夹：请确认「共享文件夹」填写的是 NAS 上的实际共享名（如 download，不要包含子目录）"
         }
         if lower.contains("status_access_denied") || lower.contains("0xc0000022") {
             return "无权访问该目录：请在 NAS 中确认该账号拥有此共享文件夹的读取权限"

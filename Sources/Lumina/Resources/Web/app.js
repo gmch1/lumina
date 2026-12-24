@@ -922,6 +922,29 @@
     menu.style.top = `${top}px`;
   }
 
+  $('smRenameBtn').onclick = async () => {
+    const src = sourceMenuTarget;
+    closeSourceMenu();
+    if (!src) return;
+    const nextName = prompt('输入新的媒体库名称：', src.name);
+    if (nextName === null) return;
+    const trimmed = nextName.trim();
+    if (!trimmed || trimmed === src.name) return;
+    const prefix = state.isPrivate ? '/api/private' : '/api';
+    try {
+      const res = await fetch(`${prefix}/sources/${src.id}/rename`, {
+        method: 'POST',
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ name: trimmed })
+      });
+      if (!res.ok) throw new Error();
+      showToast(`已重命名为「${trimmed}」`);
+      await loadAll(false);
+    } catch {
+      showToast('重命名失败，请重试', true);
+    }
+  };
+
   $('smScrapeBtn').onclick = () => {
     const src = sourceMenuTarget;
     closeSourceMenu();
@@ -1012,8 +1035,8 @@
       const needShare = (k === 'smb' || k === 'nfs');
       $('asShareWrap').style.display = needShare ? 'block' : 'none';
       if (k === 'smb') {
-        $('asShareLabel').textContent = '共享名（必填）';
-        $('asShare').placeholder = '如 download';
+        $('asShareLabel').textContent = '共享文件夹（必填）';
+        $('asShare').placeholder = 'NAS 共享根名，如 download';
         $('asSubpathLabel').textContent = '子目录（可选）';
         $('asSubpath').placeholder = '可选，如 Movies';
       } else if (k === 'nfs') {
@@ -1050,7 +1073,7 @@
     let out = '';
     if (k === 'smb') {
       const parts = sh.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
-      const first = parts[0] || '<共享名>';
+      const first = parts[0] || '<共享文件夹>';
       const extra = parts.slice(1).join('/');
       const mergedSub = extra ? (sub ? `${extra}/${sub}` : extra) : sub;
       out = `smb://${h}${p === 445 ? '' : ':' + p}/${first}${mergedSub ? '/' + mergedSub : ''}`;
@@ -1182,10 +1205,19 @@
   };
   $('asQuickUrl').oninput = (e) => parseWebQuickUrl(e.target.value);
   $('asHost').oninput = (e) => {
-    if (e.target.value.includes('://')) parseWebQuickUrl(e.target.value);
-    else updateAddSourcePreview();
+    if (e.target.value.includes('://')) {
+      parseWebQuickUrl(e.target.value);
+    } else {
+      $('asQuickUrl').value = '';
+      updateAddSourcePreview();
+    }
   };
-  ['asPort', 'asShare', 'asSubpath'].forEach(id => { $(id).oninput = updateAddSourcePreview; });
+  ['asPort', 'asShare', 'asSubpath'].forEach(id => {
+    $(id).oninput = () => {
+      $('asQuickUrl').value = '';
+      updateAddSourcePreview();
+    };
+  });
 
   $('asSubmitBtn').onclick = async () => {
     if (addSrcState.busy) return;
@@ -1217,7 +1249,7 @@
         return;
       }
       if ((k === 'smb' || k === 'nfs') && !payload.shareOrExport) {
-        $('asError').textContent = k === 'smb' ? '请填写 SMB 共享名（如 download）' : '请填写 NFS 导出路径（如 /volume1/video）';
+        $('asError').textContent = k === 'smb' ? '请填写 NAS 的 SMB 共享文件夹名（如 download）' : '请填写 NFS 导出路径（如 /volume1/video）';
         $('asError').style.display = 'block';
         return;
       }

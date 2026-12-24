@@ -31,6 +31,7 @@ struct AddSourceSheet: View {
     @State private var allowInsecureTLS = true
 
     @State private var isTesting = false
+    @State private var isApplyingQuickURL = false
     @State private var errorMessage: String?
 
     private var sheetTitle: String {
@@ -232,11 +233,11 @@ struct AddSourceSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                Text("显示名称（可选）")
+                Text("媒体库名称（自定义）")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 TextField(
-                    selectedKind == .local ? "默认使用文件夹名" : "例如：客厅 NAS",
+                    selectedKind == .local ? "可自由命名，留空用文件夹名" : "可自由命名，留空用目录名",
                     text: $displayName
                 )
                 .textFieldStyle(.roundedBorder)
@@ -291,7 +292,7 @@ struct AddSourceSheet: View {
         switch selectedKind {
         case .smb:
             let portPart = p == 445 ? "" : ":\(p)"
-            let sharePart = norm.share.isEmpty ? "<共享名>" : norm.share
+            let sharePart = norm.share.isEmpty ? "<共享文件夹>" : norm.share
             let subPart = norm.subpath.isEmpty ? "" : "/\(norm.subpath)"
             return "smb://\(h)\(portPart)/\(sharePart)\(subPart)"
         case .webdav:
@@ -387,6 +388,8 @@ struct AddSourceSheet: View {
                                 .onChange(of: host) { _, newValue in
                                     if newValue.contains("://") {
                                         parseQuickURL(newValue)
+                                    } else if !isApplyingQuickURL && !quickURL.isEmpty {
+                                        quickURL = ""
                                     }
                                 }
                         }
@@ -397,17 +400,23 @@ struct AddSourceSheet: View {
                             TextField(effectivePortPlaceholder, text: $portText)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 84)
+                                .onChange(of: portText) { _, _ in
+                                    if !isApplyingQuickURL && !quickURL.isEmpty { quickURL = "" }
+                                }
                         }
                     }
 
                     if selectedKind == .smb {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text("共享名（必填）")
+                                Text("共享文件夹（必填）")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                TextField("如 download", text: $shareOrExport)
+                                TextField("NAS 共享根名，如 download", text: $shareOrExport)
                                     .textFieldStyle(.roundedBorder)
+                                    .onChange(of: shareOrExport) { _, _ in
+                                        if !isApplyingQuickURL && !quickURL.isEmpty { quickURL = "" }
+                                    }
                             }
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("子目录（可选）")
@@ -415,6 +424,9 @@ struct AddSourceSheet: View {
                                     .foregroundStyle(.secondary)
                                 TextField("可选，如 Movies", text: $subpath)
                                     .textFieldStyle(.roundedBorder)
+                                    .onChange(of: subpath) { _, _ in
+                                        if !isApplyingQuickURL && !quickURL.isEmpty { quickURL = "" }
+                                    }
                             }
                         }
                     } else if selectedKind == .nfs {
@@ -630,6 +642,8 @@ struct AddSourceSheet: View {
 
     private func parseQuickURL(_ raw: String) {
         guard let parsed = RemoteURLParser.parse(raw) else { return }
+        isApplyingQuickURL = true
+        defer { DispatchQueue.main.async { isApplyingQuickURL = false } }
         if editingSource == nil {
             selectedKind = parsed.kind
         }
