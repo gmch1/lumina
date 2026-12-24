@@ -582,26 +582,27 @@ final class LibraryManager: ObservableObject {
                 let fm = FileManager.default
                 guard let enumerator = fm.enumerator(
                     at: rootURL,
-                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .fileAllocatedSizeKey, .totalFileAllocatedSizeKey, .contentModificationDateKey],
                     options: [.skipsHiddenFiles, .skipsPackageDescendants]
                 ) else {
                     return []
                 }
                 let basePrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
                 var allLowerPaths: Set<String> = []
-                var mediaCandidates: [(relPath: String, name: String, parsePath: String, size: Int64, modifiedAt: Date, isTempExt: Bool)] = []
+                var mediaCandidates: [(relPath: String, name: String, parsePath: String, size: Int64, allocatedSize: Int64?, modifiedAt: Date, isTempExt: Bool)] = []
 
                 while let fileURL = enumerator.nextObject() as? URL {
-                    guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                    guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .fileAllocatedSizeKey, .totalFileAllocatedSizeKey, .contentModificationDateKey]),
                           values.isRegularFile == true else { continue }
                     let name = fileURL.lastPathComponent
                     let relPath = fileURL.path.hasPrefix(basePrefix) ? String(fileURL.path.dropFirst(basePrefix.count)) : name
                     if DownloadCompletenessDetector.isIgnoredPath(relPath) { continue }
                     allLowerPaths.insert(relPath.lowercased())
+                    let alloc: Int64? = (values.fileAllocatedSize ?? values.totalFileAllocatedSize).map(Int64.init)
                     if FilenameParser.isVideoFile(name) || (includePhotos && FilenameParser.isPhotoFile(name)) {
-                        mediaCandidates.append((relPath, name, relPath, Int64(values.fileSize ?? 0), values.contentModificationDate ?? Date(), false))
+                        mediaCandidates.append((relPath, name, relPath, Int64(values.fileSize ?? 0), alloc, values.contentModificationDate ?? Date(), false))
                     } else if let strippedRel = DownloadCompletenessDetector.stripTempDownloadExtension(from: relPath) {
-                        mediaCandidates.append((relPath, name, strippedRel, Int64(values.fileSize ?? 0), values.contentModificationDate ?? Date(), true))
+                        mediaCandidates.append((relPath, name, strippedRel, Int64(values.fileSize ?? 0), alloc, values.contentModificationDate ?? Date(), true))
                     }
                 }
 
@@ -613,7 +614,9 @@ final class LibraryManager: ObservableObject {
                     let parsed = FilenameParser.parse(relativePath: c.parsePath, contentType: source.contentType)
                     let isVideo = parsed.mediaKind != .photo
                     let isDownloading = c.isTempExt
+                        || DownloadCompletenessDetector.isInIncompleteDirectory(c.relPath)
                         || (isVideo && c.size < 16 * 1024)
+                        || (isVideo && DownloadCompletenessDetector.isSparseIncomplete(logicalSize: c.size, allocatedSize: c.allocatedSize))
                         || DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: c.relPath, allLowercasePaths: allLowerPaths)
                     return MediaItem(
                         id: UUID(), sourceId: source.id, relativePath: c.relPath, fileName: c.name,
@@ -649,7 +652,10 @@ final class LibraryManager: ObservableObject {
                     let parsed = FilenameParser.parse(relativePath: m.parsePath, contentType: source.contentType)
                     let isVideo = parsed.mediaKind != .photo
                     let isDownloading = m.isTempExt
+                        || DownloadCompletenessDetector.isInIncompleteDirectory(entry.relativePath)
                         || (isVideo && entry.size < 16 * 1024)
+                        || (isVideo && entry.isSparse)
+                        || (isVideo && DownloadCompletenessDetector.isSparseIncomplete(logicalSize: entry.size, allocatedSize: entry.allocatedSize))
                         || DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: entry.relativePath, allLowercasePaths: allLowerPaths)
                     return MediaItem(
                         id: UUID(), sourceId: source.id, relativePath: entry.relativePath, fileName: entry.name,

@@ -9,12 +9,20 @@ enum MP4TimelineInspectResult: Equatable {
 
 protocol RandomAccessByteReader {
     var totalSize: Int64 { get }
+    var allocatedSize: Int64? { get }
+    var isSparseFile: Bool { get }
     func read(at offset: Int64, count: Int) -> Data?
+}
+
+extension RandomAccessByteReader {
+    var allocatedSize: Int64? { nil }
+    var isSparseFile: Bool { false }
 }
 
 final class LocalFileByteReader: RandomAccessByteReader {
     private let fh: FileHandle
     let totalSize: Int64
+    let allocatedSize: Int64?
 
     init?(path: String) {
         guard let fh = FileHandle(forReadingAtPath: path),
@@ -25,6 +33,13 @@ final class LocalFileByteReader: RandomAccessByteReader {
         }
         self.fh = fh
         self.totalSize = size
+        let url = URL(fileURLWithPath: path)
+        if let vals = try? url.resourceValues(forKeys: [.fileAllocatedSizeKey, .totalFileAllocatedSizeKey]),
+           let alloc = vals.fileAllocatedSize ?? vals.totalFileAllocatedSize {
+            self.allocatedSize = Int64(alloc)
+        } else {
+            self.allocatedSize = nil
+        }
     }
 
     deinit {
@@ -45,7 +60,18 @@ final class LocalFileByteReader: RandomAccessByteReader {
 
 final class SMBFileByteReader: RandomAccessByteReader {
     private let handle: SMBReadHandle
+    private var cachedAllocatedSize: Int64?
+    private var didQueryAllocatedSize = false
+
     var totalSize: Int64 { handle.fileSize }
+    var isSparseFile: Bool { handle.isSparseAttribute }
+    var allocatedSize: Int64? {
+        if !didQueryAllocatedSize {
+            didQueryAllocatedSize = true
+            cachedAllocatedSize = handle.queryAllocatedSize()
+        }
+        return cachedAllocatedSize
+    }
 
     init?(config: SMBConfig, relativePath: String) {
         guard let h = try? SMBReadHandle(config: config, relativePath: relativePath),

@@ -82,6 +82,40 @@ enum DownloadCompletenessDetector {
         return nil
     }
 
+    /// Parent directory names used by qBittorrent / Transmission / Aria2 to stage unfinished downloads.
+    static let incompleteDirectoryNames: Set<String> = [
+        "incomplete", ".incomplete", "downloading", ".downloading", "incompleted", "unfinished"
+    ]
+
+    /// True if any parent directory component is a known downloader incomplete staging folder
+    /// (e.g. qBittorrent's `downloads/incomplete/...`).
+    static func isInIncompleteDirectory(_ relativePath: String) -> Bool {
+        let parts = relativePath
+            .replacingOccurrences(of: "\\", with: "/")
+            .split(separator: "/", omittingEmptySubsequences: true)
+        for comp in parts.dropLast() {
+            if incompleteDirectoryNames.contains(comp.lowercased()) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// True when the filesystem's actual on-disk allocated bytes are significantly smaller than
+    /// the logical file size (e.g. Finder showing "2.87 GB（磁盘上的 989.9 MB）" for a sparse BT download).
+    /// Tolerates ~3% / 4 MB slack so compressed filesystems (ZFS/Btrfs/APFS) on finished videos never false-positive.
+    static func isSparseIncomplete(logicalSize: Int64, allocatedSize: Int64?) -> Bool {
+        guard let alloc = allocatedSize, logicalSize >= Int64(1024 * 1024) else {
+            return false
+        }
+        if alloc <= 0 {
+            return true
+        }
+        guard alloc < logicalSize else { return false }
+        let missingBytes = logicalSize - alloc
+        return missingBytes >= Int64(4 * 1024 * 1024) && (alloc * 100 < logicalSize * 97)
+    }
+
     /// True if a BitTorrent / download-manager control file exists beside `relativePath`.
     static func hasDownloadingCompanion(relativePath: String, allLowercasePaths: Set<String>) -> Bool {
         let lower = relativePath.replacingOccurrences(of: "\\", with: "/").lowercased()
@@ -93,8 +127,8 @@ enum DownloadCompletenessDetector {
         return false
     }
 
-    /// Fast multi-point 4 KB-aligned sampling to catch sparse/preallocated qBittorrent/BT files
-    /// containing zero holes or missing container headers before spawning ffprobe/ffmpeg.
+    /// Fast sparse-allocation + multi-point sampling check to catch qBittorrent/BT files
+    /// (including sparse files where on-disk allocated size < logical size, e.g. 989 MB / 2.87 GB).
     static func isIncompleteVideo(reader: RandomAccessByteReader, fileName: String, sampleCount: Int = 17) -> Bool {
         if hasTempDownloadExtension(fileName) {
             return true
@@ -102,6 +136,11 @@ enum DownloadCompletenessDetector {
         let total = reader.totalSize
         // 0-byte or <16 KB video file is never a valid playable video (e.g. freshly started sparse qBittorrent file)
         if total < Int64(16 * 1024) {
+            return true
+        }
+        // Authoritative filesystem sparse check (0 video-byte reads!):
+        // catches SMB2 SPARSE_FILE flag or allocation_size < logical size (exact metric Finder displays!)
+        if reader.isSparseFile || isSparseIncomplete(logicalSize: total, allocatedSize: reader.allocatedSize) {
             return true
         }
 

@@ -20,6 +20,26 @@ struct SMBFileEntry: Sendable {
     let isDirectory: Bool
     let size: Int64
     let modifiedAt: Date
+    let allocatedSize: Int64?
+    let isSparse: Bool
+
+    init(
+        relativePath: String,
+        name: String,
+        isDirectory: Bool,
+        size: Int64,
+        modifiedAt: Date,
+        allocatedSize: Int64? = nil,
+        isSparse: Bool = false
+    ) {
+        self.relativePath = relativePath
+        self.name = name
+        self.isDirectory = isDirectory
+        self.size = size
+        self.modifiedAt = modifiedAt
+        self.allocatedSize = allocatedSize
+        self.isSparse = isSparse
+    }
 }
 
 enum SMBError: LocalizedError {
@@ -52,6 +72,7 @@ final class SMBReadHandle {
     private var ctx: OpaquePointer?
     private var fh: OpaquePointer?
     let fileSize: Int64
+    let isSparseAttribute: Bool
     let maxReadSize: UInt32
     private(set) var isHealthy: Bool = true
 
@@ -97,8 +118,81 @@ final class SMBReadHandle {
         self.ctx = smb
         self.fh = handle
         self.fileSize = Int64(st.smb2_size)
+        self.isSparseAttribute = (st.smb2_attributes & UInt32(SMB2_FILE_ATTRIBUTE_SPARSE_FILE)) != 0
         let negotiatedMax = smb2_get_max_read_size(smb)
         self.maxReadSize = negotiatedMax > 0 ? min(negotiatedMax, 1_048_576) : 65_536
+    }
+
+    /// Queries SMB2 `FILE_STANDARD_INFORMATION` on this already-open handle to obtain exact
+    /// on-disk `allocation_size` (the exact number macOS Finder shows as "磁盘上的 XXX MB" for sparse BT files).
+    func queryAllocatedSize() -> Int64? {
+        guard let ctx, let fh, isHealthy, let fileIdPtr = smb2_get_file_id(fh) else {
+            return nil
+        }
+
+        final class QueryInfoState {
+            var done = false
+            var allocationSize: Int64?
+        }
+
+        var req = smb2_query_info_request()
+        req.info_type = UInt8(SMB2_0_INFO_FILE)
+        req.file_info_class = UInt8(SMB2_FILE_STANDARD_INFORMATION)
+        req.output_buffer_length = 24
+        req.file_id = fileIdPtr.pointee
+
+        let state = QueryInfoState()
+        let opaque = Unmanaged.passRetained(state).toOpaque()
+
+        guard let pdu = smb2_cmd_query_info_async(
+            ctx,
+            &req,
+            { smbCtx, status, commandData, cbData in
+                guard let cbData else { return }
+                let st = Unmanaged<QueryInfoState>.fromOpaque(cbData).takeRetainedValue()
+                defer { st.done = true }
+                guard status == 0, let commandData else { return }
+                let reply = commandData.assumingMemoryBound(to: smb2_query_info_reply.self).pointee
+                guard let outBuf = reply.output_buffer else { return }
+                let stdInfo = outBuf.assumingMemoryBound(to: smb2_file_standard_info.self).pointee
+                st.allocationSize = Int64(bitPattern: stdInfo.allocation_size)
+                if let smbCtx {
+                    smb2_free_data(smbCtx, outBuf)
+                }
+            },
+            opaque
+        ) else {
+            Unmanaged<QueryInfoState>.fromOpaque(opaque).release()
+            return nil
+        }
+
+        smb2_queue_pdu(ctx, pdu)
+
+        var iterations = 0
+        while !state.done && iterations < 50 {
+            iterations += 1
+            let fd = smb2_get_fd(ctx)
+            if fd < 0 {
+                isHealthy = false
+                break
+            }
+            var pfd = pollfd(fd: fd, events: Int16(smb2_which_events(ctx)), revents: 0)
+            let prc = Darwin.poll(&pfd, 1, 3_000)
+            if prc < 0 {
+                if errno == EINTR { continue }
+                isHealthy = false
+                break
+            }
+            if prc == 0 {
+                isHealthy = false
+                break
+            }
+            if smb2_service(ctx, Int32(pfd.revents)) < 0 {
+                isHealthy = false
+                break
+            }
+        }
+        return state.allocationSize
     }
 
     func pread(offset: UInt64, length: Int) throws -> Data {
@@ -374,13 +468,16 @@ enum SMBClient {
                     subdirs.append(childRel)
                 } else if ent.st.smb2_type == SMB2_TYPE_FILE {
                     let modDate = Date(timeIntervalSince1970: TimeInterval(ent.st.smb2_mtime))
+                    let isSparse = (ent.st.smb2_attributes & UInt32(SMB2_FILE_ATTRIBUTE_SPARSE_FILE)) != 0
                     collected.append(
                         SMBFileEntry(
                             relativePath: childRel,
                             name: name,
                             isDirectory: false,
                             size: Int64(ent.st.smb2_size),
-                            modifiedAt: modDate
+                            modifiedAt: modDate,
+                            allocatedSize: nil,
+                            isSparse: isSparse
                         )
                     )
                 }

@@ -55,6 +55,7 @@ final class NFSReadHandle {
     private var ctx: OpaquePointer?
     private var fh: OpaquePointer?
     let fileSize: Int64
+    let allocatedSize: Int64?
     private let maxReadSize: Int
 
     init(config: NFSConfig, relativePath: String) throws {
@@ -80,6 +81,8 @@ final class NFSReadHandle {
         self.ctx = nfs
         self.fh = handle
         self.fileSize = Int64(st.nfs_size)
+        let usedBytes: Int64 = st.nfs_used > 0 ? Int64(st.nfs_used) : (st.nfs_blocks > 0 ? Int64(st.nfs_blocks) * 512 : -1)
+        self.allocatedSize = usedBytes >= 0 ? usedBytes : nil
         let readMax = Int(nfs_get_readmax(nfs))
         self.maxReadSize = readMax > 0 ? min(readMax, 1_048_576) : 65_536
     }
@@ -133,6 +136,7 @@ final class NFSReadHandle {
 final class NFSFileByteReader: RandomAccessByteReader {
     private let handle: NFSReadHandle
     var totalSize: Int64 { handle.fileSize }
+    var allocatedSize: Int64? { handle.allocatedSize }
 
     init?(config: NFSConfig, relativePath: String) {
         guard let h = try? NFSReadHandle(config: config, relativePath: relativePath),
@@ -289,12 +293,14 @@ enum NFSClient {
                 if isDir {
                     subdirs.append(childRel)
                 } else if isFile {
+                    let alloc: Int64? = ent.used > 0 ? Int64(ent.used) : (ent.blocks > 0 ? Int64(ent.blocks) * 512 : nil)
                     collected.append(SMBFileEntry(
                         relativePath: childRel,
                         name: name,
                         isDirectory: false,
                         size: Int64(ent.size),
-                        modifiedAt: Date(timeIntervalSince1970: TimeInterval(ent.mtime.tv_sec))
+                        modifiedAt: Date(timeIntervalSince1970: TimeInterval(ent.mtime.tv_sec)),
+                        allocatedSize: alloc
                     ))
                 }
             }

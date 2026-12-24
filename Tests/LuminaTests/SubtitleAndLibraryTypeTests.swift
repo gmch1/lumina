@@ -3,10 +3,17 @@ import XCTest
 
 private final class SubtitleTestReader: RandomAccessByteReader {
     let data: Data
-    var totalSize: Int64 { Int64(data.count) }
-    init(_ data: Data) { self.data = data }
+    let mockAllocatedSize: Int64?
+    let mockLogicalSize: Int64?
+    var totalSize: Int64 { mockLogicalSize ?? Int64(data.count) }
+    var allocatedSize: Int64? { mockAllocatedSize }
+    init(_ data: Data, logicalSize: Int64? = nil, allocatedSize: Int64? = nil) {
+        self.data = data
+        self.mockLogicalSize = logicalSize
+        self.mockAllocatedSize = allocatedSize
+    }
     func read(at offset: Int64, count: Int) -> Data? {
-        guard offset >= 0, offset < totalSize else { return nil }
+        guard offset >= 0, offset < Int64(data.count) else { return nil }
         let start = Int(offset)
         let end = min(data.count, start + count)
         return data.subdata(in: start..<end)
@@ -191,11 +198,23 @@ final class SubtitleAndLibraryTypeTests: XCTestCase {
         // 7. 0-byte freshly allocated qBittorrent file -> incomplete!
         XCTAssertTrue(DownloadCompletenessDetector.isIncompleteVideo(reader: SubtitleTestReader(Data()), fileName: "empty.mkv"))
 
-        // 8. 85%-downloaded MKV with first/last pieces present but a zero hole near 62% -> caught by 16-point sampling!
+        // 8. 85%-downloaded MKV with first/last pieces present but a zero hole near 62% -> caught by 17-point sampling!
         var almostDoneMKV = Data(repeating: 0x5A, count: 1_000_000)
         almostDoneMKV[0] = 0x1A; almostDoneMKV[1] = 0x45; almostDoneMKV[2] = 0xDF; almostDoneMKV[3] = 0xA3
         let holeStart = 600_000
         almostDoneMKV.replaceSubrange(holeStart..<(holeStart + 80_000), with: Data(repeating: 0x00, count: 80_000))
         XCTAssertTrue(DownloadCompletenessDetector.isIncompleteVideo(reader: SubtitleTestReader(almostDoneMKV), fileName: "almost_done.mkv"))
+
+        // 9. Sparse file allocation check (Finder: logical 2.87 GB vs on-disk 989.9 MB) -> caught immediately!
+        XCTAssertTrue(DownloadCompletenessDetector.isSparseIncomplete(logicalSize: 2_873_096_091, allocatedSize: 989_900_000))
+        XCTAssertFalse(DownloadCompletenessDetector.isSparseIncomplete(logicalSize: 2_873_096_091, allocatedSize: 2_873_098_240))
+        XCTAssertFalse(DownloadCompletenessDetector.isSparseIncomplete(logicalSize: 2_873_096_091, allocatedSize: 2_850_000_000))
+        let sparseReader = SubtitleTestReader(validMP4, logicalSize: 2_873_096_091, allocatedSize: 989_900_000)
+        XCTAssertTrue(DownloadCompletenessDetector.isIncompleteVideo(reader: sparseReader, fileName: "sparse.mp4"))
+
+        // 10. qBittorrent `incomplete/` staging directory detection
+        XCTAssertTrue(DownloadCompletenessDetector.isInIncompleteDirectory("downloads/incomplete/Demo/movie.mp4"))
+        XCTAssertTrue(DownloadCompletenessDetector.isInIncompleteDirectory("incomplete/movie.mkv"))
+        XCTAssertFalse(DownloadCompletenessDetector.isInIncompleteDirectory("downloads/Movies/movie.mp4"))
     }
 }
