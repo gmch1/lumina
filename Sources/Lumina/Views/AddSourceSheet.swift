@@ -518,7 +518,7 @@ struct AddSourceSheet: View {
 
                 Spacer()
                 Image(systemName: contentType == .homeMedia ? "photo.on.rectangle.angled" : "folder.badge.plus")
-                    .font(.system(size: 46))
+                    .font(.system(size: LuminaUI.Icon.empty, weight: .light))
                     .foregroundStyle(.white.opacity(0.85))
                 VStack(spacing: 6) {
                     Text(contentType == .homeMedia ? "选择家庭视频与照片目录" : "选择本地文件夹")

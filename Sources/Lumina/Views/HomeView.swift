@@ -87,7 +87,7 @@ struct HomeView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.title)
-                        .font(.system(size: 34, weight: .bold, design: .rounded))
+                        .font(LuminaUI.Font.heroTitle)
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .shadow(color: .black.opacity(0.5), radius: 10)
@@ -133,8 +133,8 @@ struct HomeView: View {
                                 .fontWeight(.semibold)
                         }
                         .foregroundStyle(.black)
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 11)
+                        .padding(.horizontal, LuminaUI.Control.pillPadH)
+                        .padding(.vertical, LuminaUI.Control.pillPadV)
                         .background(.white, in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -148,8 +148,8 @@ struct HomeView: View {
                                 .fontWeight(.medium)
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 11)
+                        .padding(.horizontal, LuminaUI.Control.secondaryPillPadH)
+                        .padding(.vertical, LuminaUI.Control.secondaryPillPadV)
                         .background(.ultraThinMaterial, in: Capsule())
                         .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 1))
                     }
@@ -160,9 +160,9 @@ struct HomeView: View {
             .padding(32)
         }
         .frame(height: 350)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.hero, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
+            RoundedRectangle(cornerRadius: LuminaUI.Radius.hero, style: .continuous)
                 .stroke(.white.opacity(0.14), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.55), radius: 26, y: 12)
@@ -174,7 +174,7 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(title)
-                    .font(.system(size: 20, weight: .bold))
+                    .font(LuminaUI.Font.sectionTitle)
                     .foregroundStyle(.white.opacity(0.95))
                 Text("\(items.count)")
                     .font(.callout.weight(.medium))
@@ -206,7 +206,7 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(title)
-                    .font(.system(size: 20, weight: .bold))
+                    .font(LuminaUI.Font.sectionTitle)
                     .foregroundStyle(.white.opacity(0.95))
                 Text("\(groups.count)")
                     .font(.callout.weight(.medium))
@@ -234,7 +234,7 @@ struct HomeView: View {
         VStack(spacing: 18) {
             Spacer()
             Image(systemName: "photo.on.rectangle.angled")
-                .font(.system(size: 46, weight: .light))
+                .font(.system(size: LuminaUI.Icon.empty, weight: .light))
                 .foregroundStyle(.white.opacity(0.45))
             VStack(spacing: 6) {
                 Text("暂无影视内容")
@@ -283,7 +283,7 @@ struct HomeView: View {
 
             VStack(spacing: 8) {
                 Text(library.isPrivateMode ? "隐私空间" : "Lumina")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .font(LuminaUI.Font.heroTitle)
                 Text(library.isPrivateMode
                      ? "添加独立加密的隐私媒体库"
                      : "添加本地或 NAS 媒体库开始观影")

@@ -22,7 +22,23 @@ enum RemoteWebUI {
     --accent: #00a4dc;
     --accent-soft: rgba(0,164,220,0.18);
     --sidebar-w: 244px;
-    --radius: 14px;
+    /* Unified Design Tokens (mirrored 1:1 with LuminaUI in SwiftUI) */
+    --fs-hero: 32px;
+    --fs-section: 20px;
+    --fs-page: 18px;
+    --fs-body: 14px;
+    --fs-sub: 13px;
+    --fs-caption: 12px;
+    --fs-micro: 11px;
+    --btn-icon: 34px;
+    --btn-player: 36px;
+    --r-xs: 6px;
+    --r-sm: 8px;
+    --r-md: 12px;
+    --r-lg: 16px;
+    --r-hero: 20px;
+    --r-pill: 999px;
+    --radius: var(--r-md);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -62,12 +78,13 @@ enum RemoteWebUI {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 6px 12px;
-    border-radius: 99px;
+    height: var(--btn-icon);
+    padding: 0 13px;
+    border-radius: var(--r-pill);
     background: rgba(99,102,241,0.78);
     border: 1px solid rgba(165,180,252,0.55);
     color: #fff;
-    font-size: 12.5px;
+    font-size: var(--fs-caption);
     font-weight: 600;
     cursor: pointer;
     white-space: nowrap;
@@ -75,14 +92,13 @@ enum RemoteWebUI {
   }
   .lock-pill:hover { background: rgba(99,102,241,0.95); }
   .clear-priv-btn {
-    margin-top: 8px;
     width: 100%;
-    padding: 7px 10px;
-    border-radius: 8px;
+    padding: 8px 10px;
+    border-radius: var(--r-sm);
     background: rgba(255,255,255,0.07);
     border: 1px solid rgba(255,255,255,0.12);
     color: rgba(255,255,255,0.84);
-    font-size: 12px;
+    font-size: var(--fs-caption);
     cursor: pointer;
     transition: background 0.15s;
   }
@@ -225,10 +241,10 @@ enum RemoteWebUI {
   }
   .brand-mark svg { width: 18px; height: 18px; fill: #fff; }
   .brand > div:last-child { min-width: 0; }
-  .brand-title { font-size: 17px; font-weight: 700; letter-spacing: 0.2px; }
-  .brand-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .brand-title { font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
+  .brand-sub { font-size: var(--fs-micro); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .nav-section {
-    font-size: 11px;
+    font-size: var(--fs-micro);
     font-weight: 600;
     color: var(--muted);
     letter-spacing: 0.6px;
@@ -240,39 +256,28 @@ enum RemoteWebUI {
     align-items: center;
     gap: 11px;
     padding: 10px 12px;
-    border-radius: 10px;
+    border-radius: var(--r-sm);
     cursor: pointer;
-    font-size: 14px;
+    font-size: var(--fs-body);
     color: rgba(255,255,255,0.82);
     transition: background 0.16s, color 0.16s;
     user-select: none;
   }
   .nav-item:hover { background: rgba(255,255,255,0.07); color: #fff; }
   .nav-item.active { background: var(--accent-soft); color: #fff; font-weight: 600; }
-  .nav-item svg { width: 17px; height: 17px; opacity: 0.85; flex-shrink: 0; }
+  .nav-item svg { width: 16px; height: 16px; opacity: 0.85; flex-shrink: 0; }
   .nav-meta {
     margin-left: auto;
-    font-size: 11px;
+    font-size: var(--fs-micro);
     color: var(--muted);
     background: rgba(255,255,255,0.07);
     padding: 2px 7px;
-    border-radius: 99px;
+    border-radius: var(--r-pill);
   }
   .sidebar-footer {
     margin-top: auto;
-    padding: 14px 10px 2px;
+    padding: 12px 10px 2px;
     border-top: 1px solid var(--border);
-    font-size: 11px;
-    color: var(--muted);
-    line-height: 1.6;
-  }
-  .status-dot {
-    display: inline-block;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: #34d399;
-    margin-right: 6px;
   }
 
   /* Main Area */
@@ -294,7 +299,7 @@ enum RemoteWebUI {
     flex-shrink: 0;
   }
   .page-title {
-    font-size: 19px;
+    font-size: var(--fs-page);
     font-weight: 700;
     margin-right: auto;
     display: flex;
@@ -312,9 +317,9 @@ enum RemoteWebUI {
     border: 1px solid var(--border);
     color: #fff;
     padding: 6px 12px;
-    border-radius: 99px;
+    border-radius: var(--r-pill);
     cursor: pointer;
-    font-size: 13px;
+    font-size: var(--fs-sub);
     white-space: nowrap;
     flex-shrink: 0;
   }
@@ -323,24 +328,25 @@ enum RemoteWebUI {
     display: flex;
     align-items: center;
     gap: 8px;
+    height: var(--btn-icon);
     background: rgba(255,255,255,0.07);
     border: 1px solid var(--border);
-    border-radius: 99px;
-    padding: 7px 14px;
-    width: 280px;
+    border-radius: var(--r-pill);
+    padding: 0 14px;
+    width: 260px;
   }
   .search-box input {
     background: none;
     border: none;
     outline: none;
     color: #fff;
-    font-size: 13.5px;
+    font-size: var(--fs-sub);
     width: 100%;
   }
   .search-box input::placeholder { color: var(--muted); }
   .icon-btn {
-    width: 34px;
-    height: 34px;
+    width: var(--btn-icon);
+    height: var(--btn-icon);
     border-radius: 50%;
     background: rgba(255,255,255,0.08);
     border: 1px solid var(--border);
@@ -362,7 +368,7 @@ enum RemoteWebUI {
   .hero {
     position: relative;
     height: 340px;
-    border-radius: 20px;
+    border-radius: var(--r-hero);
     overflow: hidden;
     margin-bottom: 34px;
     border: 1px solid rgba(255,255,255,0.14);
@@ -391,10 +397,10 @@ enum RemoteWebUI {
   }
   .badges { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
   .pill {
-    font-size: 11px;
+    font-size: var(--fs-micro);
     font-weight: 700;
     padding: 3px 8px;
-    border-radius: 6px;
+    border-radius: var(--r-xs);
     background: rgba(0,0,0,0.58);
     border: 1px solid rgba(255,255,255,0.18);
     color: #fff;
@@ -402,21 +408,21 @@ enum RemoteWebUI {
   .pill.accent { background: rgba(255,255,255,0.94); color: #000; border-color: transparent; }
   .pill.cyan { background: var(--accent); color: #fff; border-color: transparent; }
   .hero-title {
-    font-size: 34px;
+    font-size: var(--fs-hero);
     font-weight: 800;
     line-height: 1.15;
     margin-bottom: 6px;
     text-shadow: 0 4px 18px rgba(0,0,0,0.55);
   }
-  .hero-sub { font-size: 14px; color: rgba(255,255,255,0.75); margin-bottom: 18px; }
+  .hero-sub { font-size: var(--fs-body); color: rgba(255,255,255,0.75); margin-bottom: 18px; }
   .btn-row { display: flex; gap: 12px; align-items: center; }
   .btn-primary {
     background: #fff;
     color: #000;
     border: none;
-    border-radius: 99px;
-    padding: 11px 24px;
-    font-size: 14px;
+    border-radius: var(--r-pill);
+    padding: 10px 22px;
+    font-size: var(--fs-body);
     font-weight: 700;
     cursor: pointer;
     display: inline-flex;
@@ -429,9 +435,9 @@ enum RemoteWebUI {
     background: rgba(255,255,255,0.14);
     color: #fff;
     border: 1px solid rgba(255,255,255,0.2);
-    border-radius: 99px;
-    padding: 10px 18px;
-    font-size: 13.5px;
+    border-radius: var(--r-pill);
+    padding: 10px 16px;
+    font-size: var(--fs-sub);
     font-weight: 600;
     cursor: pointer;
     backdrop-filter: blur(12px);
@@ -446,8 +452,8 @@ enum RemoteWebUI {
     gap: 10px;
     margin-bottom: 14px;
   }
-  .section-head h2 { font-size: 20px; font-weight: 700; }
-  .section-count { font-size: 13px; color: var(--muted); }
+  .section-head h2 { font-size: var(--fs-section); font-weight: 700; }
+  .section-count { font-size: var(--fs-sub); color: var(--muted); }
   .shelf {
     display: flex;
     gap: 18px;
@@ -860,8 +866,8 @@ enum RemoteWebUI {
   }
   .ctrl-group { display: flex; align-items: center; gap: 4px; }
   .ctrl-icon-btn {
-    width: 34px;
-    height: 34px;
+    width: var(--btn-player);
+    height: var(--btn-player);
     border-radius: 50%;
     border: none;
     background: transparent;
@@ -873,22 +879,16 @@ enum RemoteWebUI {
   }
   .ctrl-icon-btn:hover { background: rgba(255,255,255,0.14); color: #fff; }
   .ctrl-icon-btn:active { transform: scale(0.92); }
-  .ctrl-icon-btn svg { width: 19px; height: 19px; }
+  .ctrl-icon-btn svg { width: 18px; height: 18px; }
   .ctrl-icon-btn.play-main svg { width: 22px; height: 22px; }
   .time-label {
-    font-size: 12.5px;
+    font-size: var(--fs-caption);
     color: rgba(255,255,255,0.85);
     font-variant-numeric: tabular-nums;
     margin-left: 8px;
     user-select: none;
   }
   .time-label .time-muted { color: rgba(255,255,255,0.48); }
-  .stream-hint {
-    font-size: 11.5px;
-    color: rgba(255,255,255,0.48);
-    margin-right: 6px;
-    user-select: none;
-  }
   .vol-wrap {
     display: flex;
     align-items: center;

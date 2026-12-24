@@ -86,7 +86,7 @@ struct MediaCardView: View {
                                 onInspect()
                             } label: {
                                 Image(systemName: "info.circle.fill")
-                                    .font(.system(size: 16))
+                                    .font(.system(size: LuminaUI.Icon.sm + 2))
                                     .foregroundStyle(.white.opacity(0.92))
                                     .shadow(radius: 4)
                             }
@@ -95,7 +95,7 @@ struct MediaCardView: View {
                             .transition(.opacity)
                         } else if item.isWatched {
                             Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 15))
+                                .font(.system(size: LuminaUI.Icon.sm + 2))
                                 .foregroundStyle(.white.opacity(0.9))
                                 .shadow(radius: 4)
                         }
@@ -112,7 +112,7 @@ struct MediaCardView: View {
                             .frame(width: 48, height: 48)
                             .overlay(Circle().stroke(.white.opacity(0.38), lineWidth: 1))
                         Image(systemName: "play.fill")
-                            .font(.system(size: 18, weight: .semibold))
+                            .font(.system(size: LuminaUI.Icon.md, weight: .semibold))
                             .foregroundStyle(.white)
                             .offset(x: 1.5)
                     }
@@ -161,9 +161,9 @@ struct MediaCardView: View {
                 }
             }
             .frame(height: 158)
-            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous)
                     .stroke(isHovered ? Color.white.opacity(0.45) : Color.white.opacity(0.11), lineWidth: isHovered ? 1.5 : 0.8)
             )
             .shadow(color: .black.opacity(isHovered ? 0.55 : 0.28), radius: isHovered ? 18 : 8, y: isHovered ? 10 : 4)
@@ -173,7 +173,7 @@ struct MediaCardView: View {
             // Title & metadata row
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(LuminaUI.Font.cardTitle)
                     .foregroundStyle(.white.opacity(0.95))
                     .lineLimit(1)
 
@@ -253,9 +253,9 @@ struct SeriesCardView: View {
                 }
             }
             .frame(height: 158)
-            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous)
                     .stroke(isHovered ? Color.white.opacity(0.45) : Color.white.opacity(0.11), lineWidth: isHovered ? 1.5 : 0.8)
             )
             .shadow(color: .black.opacity(isHovered ? 0.55 : 0.28), radius: isHovered ? 18 : 8, y: isHovered ? 10 : 4)
@@ -264,7 +264,7 @@ struct SeriesCardView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(series.title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(LuminaUI.Font.cardTitle)
                     .foregroundStyle(.white.opacity(0.95))
                     .lineLimit(1)
 
@@ -296,16 +296,16 @@ struct TechPill: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: 10, weight: .bold, design: .rounded))
+            .font(LuminaUI.Font.badge)
             .foregroundStyle(accent ? .black : .white)
             .padding(.horizontal, 6)
             .padding(.vertical, 2.5)
             .background(
                 accent ? Color.white.opacity(0.92) : Color.black.opacity(0.58),
-                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                in: RoundedRectangle(cornerRadius: LuminaUI.Radius.xs, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                RoundedRectangle(cornerRadius: LuminaUI.Radius.xs, style: .continuous)
                     .stroke(.white.opacity(accent ? 0 : 0.2), lineWidth: 0.6)
             )
     }

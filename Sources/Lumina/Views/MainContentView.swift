@@ -173,14 +173,14 @@ struct MainContentView: View {
         List(selection: $selection) {
             // Minimalist brand header
             HStack(spacing: 10) {
-                LuminaBrandMark(size: 26)
+                LuminaBrandMark(size: 28)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Lumina")
-                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .font(LuminaUI.Font.brandTitle)
                         .foregroundStyle(.white.opacity(0.96))
                     if library.isPrivateMode {
                         Text("隐私空间")
-                            .font(.system(size: 10, weight: .medium))
+                            .font(LuminaUI.Font.micro)
                             .foregroundStyle(Color.indigo.opacity(0.95))
                     }
                 }
@@ -205,7 +205,7 @@ struct MainContentView: View {
                 ForEach(library.sources) { src in
                     HStack(spacing: 9) {
                         Image(systemName: src.kind.iconName)
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
                             .foregroundStyle(sourceAccentColor(src.kind))
                             .frame(width: 20)
                         VStack(alignment: .leading, spacing: 1) {
@@ -240,7 +240,7 @@ struct MainContentView: View {
                 } label: {
                     HStack(spacing: 9) {
                         Image(systemName: "plus.circle")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
                             .frame(width: 20)
                         Text("添加媒体库...")
                     }
@@ -287,7 +287,7 @@ struct MainContentView: View {
                 .background(.ultraThinMaterial, in: Capsule())
             } else {
                 Text(currentPageTitle)
-                    .font(.system(size: 18, weight: .bold))
+                    .font(LuminaUI.Font.pageTitle)
                     .foregroundStyle(.white.opacity(0.95))
             }
 
@@ -366,8 +366,8 @@ struct MainContentView: View {
                     confirmQuickClearProgress = true
                 } label: {
                     Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 30, height: 30)
+                        .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
+                        .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
                         .background(.ultraThinMaterial, in: Circle())
                         .overlay(Circle().stroke(Color.indigo.opacity(0.35), lineWidth: 0.7))
                 }
@@ -385,13 +385,13 @@ struct MainContentView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "lock.open.fill")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: LuminaUI.Icon.xs, weight: .semibold))
                         Text("锁定退出")
-                            .font(.caption.weight(.semibold))
+                            .font(LuminaUI.Font.captionMedium)
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 12)
+                    .frame(height: LuminaUI.Control.topBarButton)
                     .background(Color.indigo.opacity(0.75), in: Capsule())
                     .overlay(Capsule().stroke(Color.indigo.opacity(0.95), lineWidth: 0.8))
                 }
@@ -404,8 +404,8 @@ struct MainContentView: View {
                     showPinSheet = true
                 } label: {
                     Image(systemName: "key")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 30, height: 30)
+                        .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
+                        .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
                         .background(.ultraThinMaterial, in: Circle())
                         .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
                 }
@@ -418,8 +418,8 @@ struct MainContentView: View {
                 showSettingsSheet = true
             } label: {
                 Image(systemName: "gearshape")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .frame(width: 30, height: 30)
+                    .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
+                    .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
                     .background(.ultraThinMaterial, in: Circle())
                     .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
             }
@@ -431,8 +431,8 @@ struct MainContentView: View {
                 library.rescanAll()
             } label: {
                 Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .frame(width: 30, height: 30)
+                    .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
+                    .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
                     .background(.ultraThinMaterial, in: Circle())
                     .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
             }
@@ -445,12 +445,12 @@ struct MainContentView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: LuminaUI.Icon.xs, weight: .semibold))
                     Text("添加媒体库")
-                        .font(.callout.weight(.medium))
+                        .font(LuminaUI.Font.callout)
                 }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 14)
+                .frame(height: LuminaUI.Control.topBarButton)
                 .background(.white.opacity(0.14), in: Capsule())
                 .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.7))
             }
@@ -545,7 +545,7 @@ struct MainContentView: View {
                     if !videos.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             Text("视频 (\(videos.count))")
-                                .font(.system(size: 17, weight: .bold))
+                                .font(LuminaUI.Font.sectionTitle)
                                 .padding(.horizontal, 28)
                             LazyVGrid(
                                 columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
@@ -568,7 +568,7 @@ struct MainContentView: View {
                     if !photos.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             Text("照片 (\(photos.count))")
-                                .font(.system(size: 17, weight: .bold))
+                                .font(LuminaUI.Font.sectionTitle)
                                 .padding(.horizontal, 28)
                             LazyVGrid(
                                 columns: [GridItem(.adaptive(minimum: 190, maximum: 240), spacing: 14)],
@@ -580,8 +580,8 @@ struct MainContentView: View {
                                             .frame(height: 140)
                                             .frame(maxWidth: .infinity)
                                             .clipped()
-                                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(.white.opacity(0.12), lineWidth: 0.8))
+                                            .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
+                                            .overlay(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous).stroke(.white.opacity(0.12), lineWidth: 0.8))
                                         Text(photo.title)
                                             .font(.caption.weight(.medium))
                                             .foregroundStyle(.white.opacity(0.9))
@@ -665,7 +665,7 @@ struct MainContentView: View {
     private func emptySectionView(message: String) -> some View {
         VStack(spacing: 14) {
             Image(systemName: "film.stack")
-                .font(.system(size: 44, weight: .light))
+                .font(.system(size: LuminaUI.Icon.empty, weight: .light))
                 .foregroundStyle(.white.opacity(0.3))
             Text(message)
                 .font(.callout)
@@ -690,7 +690,7 @@ struct MainContentView: View {
     private func sidebarRow(_ title: String, icon: String) -> some View {
         HStack(spacing: 9) {
             Image(systemName: icon)
-                .font(.system(size: 14, weight: .medium))
+                .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
                 .frame(width: 20)
             Text(title)
         }

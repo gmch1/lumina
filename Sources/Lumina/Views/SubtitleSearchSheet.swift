@@ -122,7 +122,7 @@ struct SubtitleSearchSheet: View {
                 } else if results.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "captions.bubble")
-                            .font(.system(size: 36, weight: .light))
+                            .font(.system(size: LuminaUI.Icon.empty, weight: .light))
                             .foregroundStyle(.white.opacity(0.3))
                         Text(statusMessage ?? "输入片名搜索，或导入本地字幕文件")
                             .font(.callout)

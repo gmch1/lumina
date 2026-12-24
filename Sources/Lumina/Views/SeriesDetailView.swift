@@ -43,7 +43,7 @@ struct SeriesDetailView: View {
                         }
 
                         Text(series.title)
-                            .font(.system(size: 32, weight: .bold, design: .rounded))
+                            .font(LuminaUI.Font.heroTitle)
                             .foregroundStyle(.white)
 
                         if let sec = series.secondaryTitle {
@@ -63,8 +63,8 @@ struct SeriesDetailView: View {
                                         .fontWeight(.semibold)
                                 }
                                 .foregroundStyle(.black)
-                                .padding(.horizontal, 22)
-                                .padding(.vertical, 10)
+                                .padding(.horizontal, LuminaUI.Control.pillPadH)
+                                .padding(.vertical, LuminaUI.Control.pillPadV)
                                 .background(.white, in: Capsule())
                             }
                             .buttonStyle(.plain)
@@ -74,8 +74,8 @@ struct SeriesDetailView: View {
                     .padding(28)
                 }
                 .frame(height: 290)
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(.white.opacity(0.14), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.hero, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: LuminaUI.Radius.hero, style: .continuous).stroke(.white.opacity(0.14), lineWidth: 1))
                 .padding(.horizontal, 28)
 
                 // Season selector pills
@@ -105,7 +105,7 @@ struct SeriesDetailView: View {
                 let episodes = series.episodes(for: selectedSeason)
                 VStack(alignment: .leading, spacing: 14) {
                     Text("第 \(selectedSeason) 季 · 共 \(episodes.count) 集")
-                        .font(.title3.weight(.bold))
+                        .font(LuminaUI.Font.sectionTitle)
                         .padding(.horizontal, 28)
 
                     LazyVGrid(

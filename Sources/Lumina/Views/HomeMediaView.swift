@@ -40,7 +40,7 @@ struct HomeMediaView: View {
                 if homeItems.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 46, weight: .light))
+                            .font(.system(size: LuminaUI.Icon.empty, weight: .light))
                             .foregroundStyle(.white.opacity(0.32))
                         Text("暂无家庭视频或照片")
                             .font(.headline)
@@ -106,7 +106,7 @@ struct HomeMediaView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Text(title)
-                    .font(.system(size: 18, weight: .bold))
+                    .font(LuminaUI.Font.sectionTitle)
                 Text("\(items.count)")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -173,16 +173,16 @@ private struct HomeMediaTile: View {
                 }
             }
             .frame(height: 145)
-            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous)
                     .stroke(isHovered ? Color.white.opacity(0.45) : Color.white.opacity(0.1), lineWidth: isHovered ? 1.4 : 0.7)
             )
             .scaleEffect(isHovered ? 1.03 : 1.0)
             .animation(.spring(response: 0.25, dampingFraction: 0.85), value: isHovered)
 
             Text(item.title)
-                .font(.caption.weight(.medium))
+                .font(LuminaUI.Font.captionMedium)
                 .foregroundStyle(.white.opacity(0.9))
                 .lineLimit(1)
         }
