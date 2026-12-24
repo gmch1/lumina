@@ -451,10 +451,10 @@
     let subStyle = '';
     if (isAllDl) {
       subText = folder.itemCount === 1 ? '下载未完成' : `全部文件下载中（共 ${folder.itemCount} 项）`;
-      subStyle = 'style="color:#f59e0b;"';
+      subStyle = 'style="color:rgba(251,191,36,0.85);"';
     } else if (isPartialDl) {
       subText = `共 ${folder.itemCount} 个文件 · ${folder.downloadingCount} 个下载中`;
-      subStyle = 'style="color:#f59e0b;"';
+      subStyle = 'style="color:rgba(251,191,36,0.85);"';
     } else if (single) {
       subText = [single.year, single.resolutionBadge, single.videoCodec].filter(Boolean).join(' · ') || single.formattedFileSize || '';
     } else {
@@ -536,7 +536,7 @@
           ${progress}
         </div>
         <div class="card-title">${esc(item.title)}</div>
-        <div class="card-sub" ${item.isDownloading ? 'style="color:#f59e0b;"' : ''}>${esc(subParts.join(' · ') || item.formattedFileSize)}</div>
+        <div class="card-sub" ${item.isDownloading ? 'style="color:rgba(251,191,36,0.85);"' : ''}>${esc(subParts.join(' · ') || item.formattedFileSize)}</div>
       </div>
     `;
   }

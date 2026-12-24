@@ -118,16 +118,7 @@ struct MediaCardView: View {
                 VStack {
                     HStack(spacing: 5) {
                         if item.isIncompleteDownload {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.down.circle.fill")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text("下载中")
-                                    .font(LuminaUI.Font.micro)
-                            }
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.orange.opacity(0.95), in: Capsule())
+                            DownloadingStatusPill()
                         }
                         if let res = item.resolutionBadge {
                             TechPill(text: res, accent: res == "4K")
@@ -238,7 +229,7 @@ struct MediaCardView: View {
                 HStack(spacing: 5) {
                     if item.isIncompleteDownload {
                         Text("下载未完成")
-                            .foregroundStyle(Color.orange.opacity(0.9))
+                            .foregroundStyle(Color(red: 0.98, green: 0.78, blue: 0.25).opacity(0.88))
                     } else {
                         if let year = item.year {
                             Text(String(year))
@@ -369,6 +360,38 @@ struct SeriesCardView: View {
         .pointingHandCursor()
         .onHover { isHovered = $0 }
         .onTapGesture { onOpen() }
+    }
+}
+
+struct DownloadingStatusPill: View {
+    var text: String = "下载中"
+
+    private let amberDot = Color(red: 0.98, green: 0.75, blue: 0.15)
+    private let amberText = Color(red: 0.99, green: 0.90, blue: 0.56)
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(amberDot)
+                .frame(width: 6, height: 6)
+                .shadow(color: amberDot.opacity(0.85), radius: 3)
+            Text(text)
+                .font(LuminaUI.Font.micro.monospacedDigit())
+                .foregroundStyle(amberText)
+        }
+        .padding(.leading, 7)
+        .padding(.trailing, 9)
+        .padding(.vertical, 3.5)
+        .background {
+            Capsule()
+                .fill(Color(red: 0.06, green: 0.07, blue: 0.10).opacity(0.76))
+                .background(.ultraThinMaterial, in: Capsule())
+        }
+        .overlay(
+            Capsule()
+                .stroke(amberDot.opacity(0.36), lineWidth: 0.8)
+        )
+        .shadow(color: .black.opacity(0.28), radius: 4, y: 1.5)
     }
 }
 

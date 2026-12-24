@@ -481,7 +481,35 @@
   }
   .pill.accent { background: rgba(255,255,255,0.94); color: #000; border-color: transparent; }
   .pill.cyan { background: var(--accent); color: #fff; border-color: transparent; }
-  .pill.downloading { background: rgba(245, 158, 11, 0.94); color: #000; border-color: transparent; }
+  @keyframes luminaPulseDot {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.42; transform: scale(0.82); }
+  }
+  .pill.downloading {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px 3px 7px;
+    border-radius: 999px;
+    background: rgba(14, 17, 24, 0.74);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid rgba(251, 191, 36, 0.34);
+    color: #fde68a;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  }
+  .pill.downloading::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #fbbf24;
+    box-shadow: 0 0 7px rgba(251, 191, 36, 0.85);
+    flex-shrink: 0;
+    animation: luminaPulseDot 2s ease-in-out infinite;
+  }
   .hero-title {
     font-size: var(--fs-hero);
     font-weight: 800;

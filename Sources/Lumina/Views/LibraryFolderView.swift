@@ -118,7 +118,7 @@ struct FolderCardView: View {
                         .overlay {
                             Image(systemName: folder.isAllDownloading ? "arrow.down.circle" : "folder.fill")
                                 .font(.system(size: 32, weight: .light))
-                                .foregroundStyle(folder.isAllDownloading ? Color.orange.opacity(0.6) : .white.opacity(0.28))
+                                .foregroundStyle(folder.isAllDownloading ? Color(red: 0.98, green: 0.78, blue: 0.25).opacity(0.55) : .white.opacity(0.28))
                         }
                     }
 
@@ -146,16 +146,7 @@ struct FolderCardView: View {
                     VStack {
                         HStack(spacing: 5) {
                             if folder.isAllDownloading {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "arrow.down.circle.fill")
-                                        .font(.system(size: 10, weight: .bold))
-                                    Text("下载中")
-                                        .font(LuminaUI.Font.micro)
-                                }
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color.orange.opacity(0.95), in: Capsule())
+                                DownloadingStatusPill()
                             } else {
                                 HStack(spacing: 4) {
                                     Image(systemName: "folder.fill")
@@ -170,12 +161,7 @@ struct FolderCardView: View {
                                 .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.6))
 
                                 if folder.hasPartialDownloading {
-                                    Text("下载中 \(folder.downloadingCount)/\(folder.itemCount)")
-                                        .font(LuminaUI.Font.micro.monospacedDigit())
-                                        .foregroundStyle(.black)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 3)
-                                        .background(Color.orange.opacity(0.92), in: Capsule())
+                                    DownloadingStatusPill(text: "下载中 \(folder.downloadingCount)/\(folder.itemCount)")
                                 }
                             }
 
@@ -222,12 +208,12 @@ struct FolderCardView: View {
                 if folder.isAllDownloading {
                     Text(folder.itemCount == 1 ? "下载未完成" : "全部文件下载中（共 \(folder.itemCount) 项）")
                         .font(LuminaUI.Font.caption)
-                        .foregroundStyle(Color.orange.opacity(0.9))
+                        .foregroundStyle(Color(red: 0.98, green: 0.78, blue: 0.25).opacity(0.88))
                         .lineLimit(1)
                 } else if folder.hasPartialDownloading {
                     Text("共 \(folder.itemCount) 个文件 · \(folder.downloadingCount) 个下载中")
                         .font(LuminaUI.Font.caption)
-                        .foregroundStyle(Color.orange.opacity(0.85))
+                        .foregroundStyle(Color(red: 0.98, green: 0.78, blue: 0.25).opacity(0.85))
                         .lineLimit(1)
                 } else if let single = folder.singleItem {
                     let meta = [single.year.map(String.init), single.resolutionBadge, single.videoCodec].compactMap { $0 }.joined(separator: " · ")
