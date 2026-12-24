@@ -27,16 +27,13 @@ enum WebDAVError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidURL(let raw):
-            return "WebDAV 地址无效：\(raw)"
+            return "WebDAV 地址格式无效：\(raw)"
         case .httpError(let code, let msg):
-            if code == 401 || code == 403 {
-                return "WebDAV 认证失败（HTTP \(code)），请检查用户名和密码"
-            }
-            return "WebDAV 服务返回错误 HTTP \(code)：\(msg)"
+            return ProtocolErrorTranslator.translateWebDAV(httpCode: code, raw: msg)
         case .networkError(let msg):
-            return "连接 WebDAV 失败：\(msg)"
+            return ProtocolErrorTranslator.translateWebDAV(httpCode: nil, raw: msg)
         case .parseError(let msg):
-            return "解析 WebDAV 目录失败：\(msg)"
+            return "解析 WebDAV 目录失败：目标路径可能不是有效的 WebDAV 目录（\(msg)）"
         }
     }
 }

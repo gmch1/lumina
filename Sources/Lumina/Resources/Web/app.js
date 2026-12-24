@@ -81,6 +81,14 @@
   }
 
   function pushRoute(path, replace = false) {
+    // Privacy Zero-History: while in Private Space, NEVER push item IDs or subpaths into browser history!
+    if (state.isPrivate) {
+      if (window.location.pathname !== '/private' || window.location.search) {
+        history.replaceState({ lumina: true, priv: true }, '', '/private');
+      }
+      syncDocumentTitle();
+      return;
+    }
     const cur = window.location.pathname + window.location.search;
     if (cur === path) {
       syncDocumentTitle();
@@ -201,11 +209,42 @@
     $('privateKeyBtn').style.display = (!state.isPrivate && webPrivOn) ? 'grid' : 'none';
     $('privateLockBtn').style.display = state.isPrivate ? 'inline-flex' : 'none';
     $('clearPrivProgressBtn').textContent = state.isPrivate ? '清理隐私进度' : '清理观看进度';
+    if ($('addSourceTopLabel')) $('addSourceTopLabel').textContent = state.isPrivate ? '添加隐私库' : '添加媒体库';
+    if ($('addSourceSideLabel')) $('addSourceSideLabel').textContent = state.isPrivate ? '添加隐私媒体库...' : '添加媒体库...';
     if (state.info) {
       $('serverHostSub').textContent = state.isPrivate
         ? '隐私空间'
         : (state.info.hostName || '');
     }
+  }
+
+  /// Hydrates deduplicated `/api/library` payload (`allItems` + UUID index arrays) into fast O(1) lookup structures.
+  function hydrateLibrary(raw) {
+    if (!raw) return raw;
+    const allItems = raw.allItems || [];
+    const byId = new Map(allItems.map(i => [i.id, i]));
+    const resolveList = (ids, fallback) => Array.isArray(ids)
+      ? ids.map(id => byId.get(id)).filter(Boolean)
+      : (fallback || []);
+
+    const series = (raw.series || []).map(s => ({
+      ...s,
+      episodes: Array.isArray(s.episodeIds)
+        ? s.episodeIds.map(id => byId.get(id)).filter(Boolean)
+        : (s.episodes || [])
+    }));
+
+    return {
+      ...raw,
+      allItems,
+      byId,
+      hero: raw.heroId ? byId.get(raw.heroId) : (raw.hero || null),
+      continueWatching: resolveList(raw.continueWatchingIds, raw.continueWatching),
+      recentlyAdded: resolveList(raw.recentlyAddedIds, raw.recentlyAdded),
+      movies: resolveList(raw.movieIds, raw.movies),
+      homeMedia: resolveList(raw.homeMediaIds, raw.homeMedia),
+      series
+    };
   }
 
   async function loadAll(applyRoute = false) {
@@ -219,7 +258,7 @@
         const libRes = await fetch('/api/private/library', { headers: { 'X-Lumina-Private-Token': state.privateToken } });
         if (libRes.ok) {
           state.isPrivate = true;
-          state.lib = await libRes.json();
+          state.lib = hydrateLibrary(await libRes.json());
         } else {
           state.privateToken = '';
           state.isPrivate = false;
@@ -230,7 +269,7 @@
       if (!state.isPrivate) {
         const libRes = await fetch('/api/library');
         if (!libRes.ok) throw new Error(`HTTP ${libRes.status}`);
-        state.lib = await libRes.json();
+        state.lib = hydrateLibrary(await libRes.json());
       }
 
       updateSpaceChrome();
@@ -265,10 +304,20 @@
     el.innerHTML = (state.lib.sources || []).map(s => `
       <div class="nav-item ${state.nav === 'source' && state.sourceId === s.id ? 'active' : ''}" data-source-id="${s.id}">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M2 20h20v-4H2v4zm2-3h2v2H4v-2zM2 4v4h20V4H2zm4 3H4V5h2v2zm-4 7h20v-4H2v4zm2-3h2v2H4v-2z"/></svg>
-        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.name)}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(s.name)}</span>
         <span class="nav-meta">${esc(s.kind)}</span>
+        <button class="src-more-btn" type="button" data-src-more="${s.id}" title="管理媒体库" aria-label="管理媒体库">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+        </button>
       </div>
     `).join('');
+    el.querySelectorAll('[data-src-more]').forEach(btn => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const src = (state.lib.sources || []).find(s => s.id === btn.dataset.srcMore);
+        if (src) openSourceMenu(src, btn);
+      };
+    });
     el.querySelectorAll('[data-source-id]').forEach(node => {
       node.onclick = () => {
         state.nav = 'source';
@@ -295,16 +344,20 @@
     const badges = [];
     if (item.resolutionBadge) badges.push(`<span class="pill ${item.resolutionBadge === '4K' ? 'accent' : ''}">${esc(item.resolutionBadge)}</span>`);
     if (item.hdrType) badges.push(`<span class="pill accent">${esc(item.hdrType)}</span>`);
+    const watchedDot = item.isWatched ? `<span class="watched-badge" title="已观看">✓</span>` : '';
+    const moreBtn = item.mediaKind !== 'photo'
+      ? `<button class="card-more-btn" type="button" data-more-id="${item.id}" title="更多操作" aria-label="更多操作"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>`
+      : '';
     const progress = item.isInProgress ? `<div class="progress-track"><div class="progress-fill" style="width:${Math.max(4, Math.round(item.progress * 100))}%"></div></div>` : '';
     const ep = item.episodeCode ? `<span class="dur-pill">${esc(item.episodeCode)}</span>` : '<span></span>';
     const dur = item.formattedDuration ? `<span class="dur-pill">${esc(item.formattedDuration)}</span>` : '';
     const subParts = [item.year, item.secondaryTitle || item.videoCodec].filter(Boolean);
     return `
       <div class="card" data-play-id="${item.id}" data-kind="${item.mediaKind}">
-        <div class="card-thumb">
-          ${item.thumbUrl ? `<img src="${item.thumbUrl}" loading="lazy" alt="" />` : ''}
+        <div class="card-thumb ${item.thumbUrl ? '' : 'img-ready'}">
+          ${item.thumbUrl ? `<img src="${item.thumbUrl}" loading="lazy" alt="" onload="this.classList.add('loaded');this.parentElement.classList.add('img-ready')" onerror="this.parentElement.classList.add('img-ready')" />` : ''}
           <div class="card-vignette"></div>
-          <div class="card-top"><div>${badges.join(' ')}</div></div>
+          <div class="card-top"><div style="display:flex;align-items:center;gap:5px;">${badges.join('')}${watchedDot}</div>${moreBtn}</div>
           <div class="play-hover"><div class="play-circle"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div></div>
           <div class="card-bottom" style="bottom:${item.isInProgress ? '12px' : '9px'}">${ep}${dur}</div>
           ${progress}
@@ -319,8 +372,8 @@
     const res = series.resolutionBadge ? `<span class="pill ${series.resolutionBadge === '4K' ? 'accent' : ''}">${esc(series.resolutionBadge)}</span>` : '<span></span>';
     return `
       <div class="card" data-series-id="${esc(series.id)}">
-        <div class="card-thumb">
-          ${series.thumbUrl ? `<img src="${series.thumbUrl}" loading="lazy" alt="" />` : ''}
+        <div class="card-thumb ${series.thumbUrl ? '' : 'img-ready'}">
+          ${series.thumbUrl ? `<img src="${series.thumbUrl}" loading="lazy" alt="" onload="this.classList.add('loaded');this.parentElement.classList.add('img-ready')" onerror="this.parentElement.classList.add('img-ready')" />` : ''}
           <div class="card-vignette"></div>
           <div class="card-top">${res}<span class="dur-pill">${esc(series.episodeCountText)}</span></div>
         </div>
@@ -430,9 +483,18 @@
       if (lib.recentlyAdded?.length) {
         html += `<div class="section"><div class="section-head"><h2>最近添加</h2><span class="section-count">${lib.recentlyAdded.length}</span></div><div class="shelf">${lib.recentlyAdded.map(mediaCardHTML).join('')}</div></div>`;
       }
-      container.innerHTML = html || (state.isPrivate
-        ? `<div class="empty">隐私空间暂无内容</div>`
-        : `<div class="empty">暂无媒体内容</div>`);
+      if (!html) {
+        const hasSources = (lib.sources || []).length > 0;
+        const emptyTitle = state.isPrivate
+          ? (hasSources ? '隐私空间暂无内容' : '隐私空间暂无媒体库')
+          : (hasSources ? '暂无媒体内容' : '还没有添加媒体库');
+        const btnLabel = state.isPrivate ? '+ 添加隐私媒体库' : '+ 添加第一个媒体库';
+        container.innerHTML = `<div class="empty"><div style="margin-bottom:14px;">${emptyTitle}</div>${!hasSources ? `<button class="btn-primary" id="emptyAddSourceBtn" type="button">${btnLabel}</button>` : ''}</div>`;
+        const emptyBtn = $('emptyAddSourceBtn');
+        if (emptyBtn) emptyBtn.onclick = openAddSourceModal;
+      } else {
+        container.innerHTML = html;
+      }
       bindCards(container);
     } else if (state.nav === 'movies') {
       $('pageTitle').textContent = '电影';
@@ -458,12 +520,452 @@
     }
   }
 
+  let cardMenuItem = null;
+  function closeCardMenu() {
+    $('cardMenu')?.classList.remove('open');
+    cardMenuItem = null;
+  }
+
+  function openCardMenu(item, anchorEl) {
+    cardMenuItem = item;
+    const menu = $('cardMenu');
+    if (!menu) return;
+    $('cmToggleWatchedBtn').textContent = item.isWatched ? '标记为未观看' : '标记为已观看';
+    menu.classList.add('open');
+    const r = anchorEl.getBoundingClientRect();
+    const mw = menu.offsetWidth || 156;
+    const mh = menu.offsetHeight || 126;
+    const left = Math.max(8, Math.min(window.innerWidth - mw - 8, r.right - mw));
+    const top = (r.bottom + mh + 8 > window.innerHeight) ? Math.max(8, r.top - mh - 6) : (r.bottom + 6);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+
+  async function toggleWatchedItem(item) {
+    if (!item) return;
+    const url = state.isPrivate ? `/api/private/items/${item.id}/watched` : `/api/items/${item.id}/watched`;
+    try {
+      const res = await fetch(url, { method: 'POST', headers: apiHeaders() });
+      if (!res.ok) throw new Error();
+      const d = await res.json();
+      showToast(d.isWatched ? '已标记为已观看' : '已标记为未观看');
+      await loadAll(false);
+    } catch {
+      showToast('操作失败，请重试', true);
+    }
+  }
+
+  let infoModalItem = null;
+  function openInfoModal(item) {
+    infoModalItem = item;
+    $('infoTitle').textContent = item.title;
+    $('infoSub').textContent = [item.year, item.secondaryTitle, item.episodeCode].filter(Boolean).join(' · ') || item.sourceName;
+    const rows = [
+      ['分辨率', (item.width && item.height) ? `${item.width} × ${item.height}` : (item.resolutionBadge || '-')],
+      ['视频编码', [item.videoCodec, item.hdrType].filter(Boolean).join(' · ') || '-'],
+      ['音频编码', item.audioCodec || '-'],
+      ['时长', item.formattedDuration || '-'],
+      ['文件大小', item.formattedFileSize || '-'],
+      ['来源媒体库', [item.sourceName, item.sourceKind].filter(Boolean).join(' · ') || '-'],
+      ['播放方式', item.directPlayable ? '原画直连' : (item.remuxable ? '无损封装直出' : 'Mac 硬件转码')],
+      ['观看状态', item.isWatched ? '已观看' : (item.isInProgress ? `已看 ${Math.round(item.progress * 100)}%` : '未观看')]
+    ];
+    $('infoGrid').innerHTML = rows.map(([k, v]) => `<div><div class="info-kv-k">${esc(k)}</div><div class="info-kv-v">${esc(v)}</div></div>`).join('');
+    $('infoToggleWatchedBtn').textContent = item.isWatched ? '标记为未观看' : '标记为已观看';
+    $('infoModal').classList.add('open');
+  }
+  function closeInfoModal() {
+    $('infoModal')?.classList.remove('open');
+    infoModalItem = null;
+  }
+
+  $('cmPlayStartBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) openPlayer(it, true); };
+  $('cmToggleWatchedBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) toggleWatchedItem(it); };
+  $('cmDetailsBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) openInfoModal(it); };
+  $('infoCloseBtn').onclick = closeInfoModal;
+  $('infoModal').onclick = (e) => { if (e.target === $('infoModal')) closeInfoModal(); };
+  $('infoPlayBtn').onclick = () => { const it = infoModalItem; closeInfoModal(); if (it) openPlayer(it, false); };
+  $('infoToggleWatchedBtn').onclick = async () => { const it = infoModalItem; closeInfoModal(); if (it) await toggleWatchedItem(it); };
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest?.('#cardMenu') && !e.target.closest?.('[data-more-id]')) {
+      closeCardMenu();
+    }
+    if (!e.target.closest?.('#sourceMenu') && !e.target.closest?.('[data-src-more]')) {
+      closeSourceMenu();
+    }
+    if (!e.target.closest?.('.proto-more-wrap')) {
+      $('asMoreProtoMenu')?.classList.remove('open');
+    }
+  });
+
+  // --- Web Library Management (Add / Rescan / Delete Sources in Normal & Private Space) ---
+  let sourceMenuTarget = null;
+  function closeSourceMenu() {
+    $('sourceMenu')?.classList.remove('open');
+    sourceMenuTarget = null;
+  }
+  function openSourceMenu(src, anchorEl) {
+    sourceMenuTarget = src;
+    const menu = $('sourceMenu');
+    if (!menu) return;
+    menu.classList.add('open');
+    const r = anchorEl.getBoundingClientRect();
+    const mw = menu.offsetWidth || 144;
+    const mh = menu.offsetHeight || 86;
+    const left = Math.max(8, Math.min(window.innerWidth - mw - 8, r.right - mw));
+    const top = (r.bottom + mh + 8 > window.innerHeight) ? Math.max(8, r.top - mh - 6) : (r.bottom + 4);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+
+  $('smRescanBtn').onclick = async () => {
+    const src = sourceMenuTarget;
+    closeSourceMenu();
+    if (!src) return;
+    const prefix = state.isPrivate ? '/api/private' : '/api';
+    try {
+      const res = await fetch(`${prefix}/sources/${src.id}/scan`, { method: 'POST', headers: apiHeaders() });
+      if (!res.ok) throw new Error();
+      showToast(`已开始刷新「${src.name}」`);
+      setTimeout(() => loadAll(false), 1200);
+    } catch {
+      showToast('刷新失败，请检查 Mac 服务', true);
+    }
+  };
+
+  $('smDeleteBtn').onclick = async () => {
+    const src = sourceMenuTarget;
+    closeSourceMenu();
+    if (!src) return;
+    if (!confirm(`确定移除媒体库「${src.name}」并清理关联缓存？`)) return;
+    const prefix = state.isPrivate ? '/api/private' : '/api';
+    try {
+      const res = await fetch(`${prefix}/sources/${src.id}/delete`, { method: 'POST', headers: apiHeaders() });
+      if (!res.ok) throw new Error();
+      if (state.nav === 'source' && state.sourceId === src.id) {
+        state.nav = 'home';
+        state.sourceId = null;
+        pushRoute(buildCurrentBrowsePath(), true);
+      }
+      showToast(`已移除「${src.name}」`);
+      await loadAll(false);
+    } catch {
+      showToast('移除失败，请重试', true);
+    }
+  };
+
+  const addSrcState = {
+    kind: 'smb',
+    contentType: 'mixed',
+    busy: false
+  };
+
+  function defaultPortForProto(kind, useTls) {
+    if (kind === 'smb') return 445;
+    if (kind === 'webdav') return useTls ? 5006 : 5005;
+    if (kind === 'ftps' || kind === 'ftp') return 21;
+    if (kind === 'nfs') return 2049;
+    return 0;
+  }
+
+  function updateAddSourceFormUI() {
+    const k = addSrcState.kind;
+    const isLocal = k === 'local';
+    const moreKinds = ['ftps', 'ftp', 'nfs'];
+    const isMore = moreKinds.includes(k);
+
+    $('asProtoBar').querySelectorAll('.proto-tab[data-proto]').forEach(b => {
+      b.classList.toggle('active', b.dataset.proto === k);
+    });
+    const moreBtn = $('asMoreProtoBtn');
+    const labels = { ftps: 'FTPS ▾', ftp: 'FTP ▾', nfs: 'NFS ▾' };
+    moreBtn.textContent = isMore ? labels[k] : '更多协议 ▾';
+    moreBtn.classList.toggle('active', isMore);
+    $('asMoreProtoMenu').querySelectorAll('[data-more-proto]').forEach(opt => {
+      opt.classList.toggle('selected', opt.dataset.moreProto === k);
+    });
+
+    $('asLocalSection').style.display = isLocal ? 'flex' : 'none';
+    $('asRemoteSection').style.display = isLocal ? 'none' : 'flex';
+    if (!isLocal) {
+      const urlHints = {
+        smb: '例如：smb://192.168.1.100/download',
+        webdav: '例如：https://192.168.1.100:5006/download',
+        ftps: '例如：ftps://192.168.1.100:21/download',
+        ftp: '例如：ftp://192.168.1.100:21/download',
+        nfs: '例如：nfs://192.168.1.100/fs/1000/nfs'
+      };
+      $('asQuickUrl').placeholder = urlHints[k] || '';
+      const dp = defaultPortForProto(k, $('asUseTls').checked);
+      $('asPort').placeholder = String(dp);
+
+      const needShare = (k === 'smb' || k === 'nfs');
+      $('asShareWrap').style.display = needShare ? 'block' : 'none';
+      if (k === 'smb') {
+        $('asShareLabel').textContent = '共享名（必填）';
+        $('asShare').placeholder = '仅填共享根名，如 download';
+        $('asSubpathLabel').textContent = '子目录（可选）';
+        $('asSubpath').placeholder = '留空访问根目录，如 Movies';
+      } else if (k === 'nfs') {
+        $('asShareLabel').textContent = '导出路径（必填，以 / 开头）';
+        $('asShare').placeholder = '如 /volume1/video 或 /fs/1000/nfs';
+        $('asSubpathLabel').textContent = '子目录（可选）';
+        $('asSubpath').placeholder = '留空访问导出根目录';
+      } else {
+        $('asSubpathLabel').textContent = '远程目录（可选）';
+        $('asSubpath').placeholder = '留空访问根目录，如 /download';
+      }
+
+      const showTls = (k === 'webdav' || k === 'ftps');
+      $('asTlsRow').style.display = showTls ? 'flex' : 'none';
+      $('asHttpsWrap').style.display = (k === 'webdav') ? 'inline-flex' : 'none';
+      $('asInsecureWrap').style.display = (k === 'ftps' || $('asUseTls').checked) ? 'inline-flex' : 'none';
+      $('asAuthRow').style.display = (k === 'nfs') ? 'none' : 'flex';
+      $('asUsername').placeholder = (k === 'smb') ? 'NAS 账号（留空尝试访客）' : '账号（留空则匿名）';
+      $('asPassword').placeholder = (k === 'smb') ? '输入密码（访客可留空）' : '输入密码';
+    }
+    updateAddSourcePreview();
+  }
+
+  function updateAddSourcePreview() {
+    const k = addSrcState.kind;
+    if (k === 'local') { $('asPreview').style.display = 'none'; return; }
+    const h = $('asHost').value.trim();
+    if (!h) { $('asPreview').style.display = 'none'; return; }
+    const useTls = k === 'ftps' ? true : (k === 'webdav' ? $('asUseTls').checked : false);
+    const dp = defaultPortForProto(k, useTls);
+    const p = parseInt($('asPort').value.trim(), 10) || dp;
+    let sh = $('asShare').value.trim();
+    let sub = $('asSubpath').value.trim().replace(/^[/\\]+|[/\\]+$/g, '');
+    let out = '';
+    if (k === 'smb') {
+      const parts = sh.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+      const first = parts[0] || '<共享名>';
+      const extra = parts.slice(1).join('/');
+      const mergedSub = extra ? (sub ? `${extra}/${sub}` : extra) : sub;
+      out = `smb://${h}${p === 445 ? '' : ':' + p}/${first}${mergedSub ? '/' + mergedSub : ''}`;
+    } else if (k === 'webdav') {
+      const std = useTls ? 443 : 80;
+      out = `${useTls ? 'https' : 'http'}://${h}${p === std ? '' : ':' + p}/${sub}`;
+    } else if (k === 'ftps' || k === 'ftp') {
+      out = `${k}://${h}${p === 21 ? '' : ':' + p}/${sub}`;
+    } else if (k === 'nfs') {
+      const exp = sh ? (sh.startsWith('/') ? sh : '/' + sh) : '/<导出路径>';
+      out = `nfs://${h}${exp.replace(/\/+$/, '') || '/'}${sub ? '/' + sub : ''}`;
+    }
+    $('asPreviewText').textContent = out;
+    $('asPreview').style.display = 'flex';
+  }
+
+  function parseWebQuickUrl(raw) {
+    const text = (raw || '').trim();
+    const m = text.match(/^(smb|https|http|davs|dav|ftps|ftp|nfs):\/\/(.+)$/i);
+    if (!m) return;
+    const scheme = m[1].toLowerCase();
+    let kind = 'smb';
+    let useTls = false;
+    if (scheme === 'https' || scheme === 'davs') { kind = 'webdav'; useTls = true; }
+    else if (scheme === 'http' || scheme === 'dav') { kind = 'webdav'; useTls = false; }
+    else if (scheme === 'ftps') { kind = 'ftps'; useTls = true; }
+    else if (scheme === 'ftp') { kind = 'ftp'; useTls = false; }
+    else if (scheme === 'nfs') { kind = 'nfs'; }
+
+    try {
+      const normUrl = new URL(text.replace(/^(smb|davs|dav|ftps|nfs):\/\//i, 'http://'));
+      addSrcState.kind = kind;
+      $('asUseTls').checked = useTls;
+      $('asHost').value = normUrl.hostname;
+      const port = normUrl.port ? parseInt(normUrl.port, 10) : defaultPortForProto(kind, useTls);
+      $('asPort').value = String(port);
+      if (normUrl.username) $('asUsername').value = decodeURIComponent(normUrl.username);
+      if (normUrl.password) $('asPassword').value = decodeURIComponent(normUrl.password);
+      const decodedPath = decodeURIComponent(normUrl.pathname || '').replace(/^\/+|\/+$/g, '');
+      if (kind === 'smb') {
+        const segs = decodedPath.split('/').filter(Boolean);
+        $('asShare').value = segs[0] || '';
+        $('asSubpath').value = segs.slice(1).join('/');
+      } else if (kind === 'nfs') {
+        $('asShare').value = decodedPath ? '/' + decodedPath : '';
+        $('asSubpath').value = '';
+      } else {
+        $('asSubpath').value = decodedPath;
+      }
+      updateAddSourceFormUI();
+    } catch {}
+  }
+
+  function openAddSourceModal() {
+    closeMobileDrawer();
+    addSrcState.kind = 'smb';
+    addSrcState.contentType = 'mixed';
+    addSrcState.busy = false;
+    $('asModalTitle').textContent = state.isPrivate ? '添加隐私媒体库' : '添加媒体库';
+    $('asPrivBadge').style.display = state.isPrivate ? 'inline-block' : 'none';
+    $('asQuickUrl').value = '';
+    $('asHost').value = '';
+    $('asPort').value = '445';
+    $('asShare').value = '';
+    $('asSubpath').value = '';
+    $('asUsername').value = '';
+    $('asPassword').value = '';
+    $('asLocalPath').value = '';
+    $('asDisplayName').value = '';
+    $('asUseTls').checked = true;
+    $('asAllowInsecure').checked = true;
+    $('asError').style.display = 'none';
+    $('asSubmitBtn').disabled = false;
+    $('asSubmitBtn').textContent = '连接并添加';
+    $('asTypeBar').querySelectorAll('.proto-tab').forEach(b => b.classList.toggle('active', b.dataset.ctype === 'mixed'));
+    updateAddSourceFormUI();
+    $('addSourceModal').classList.add('open');
+  }
+
+  function closeAddSourceModal() {
+    if (addSrcState.busy) return;
+    $('addSourceModal').classList.remove('open');
+  }
+
+  $('addSourceTopBtn').onclick = openAddSourceModal;
+  $('addSourceSideBtn').onclick = openAddSourceModal;
+  $('asCloseBtn').onclick = closeAddSourceModal;
+  $('asCancelBtn').onclick = closeAddSourceModal;
+  $('addSourceModal').onclick = (e) => { if (e.target === $('addSourceModal')) closeAddSourceModal(); };
+
+  $('asProtoBar').querySelectorAll('.proto-tab[data-proto]').forEach(btn => {
+    btn.onclick = () => {
+      addSrcState.kind = btn.dataset.proto;
+      $('asUseTls').checked = (addSrcState.kind === 'webdav');
+      $('asPort').value = String(defaultPortForProto(addSrcState.kind, $('asUseTls').checked));
+      $('asError').style.display = 'none';
+      updateAddSourceFormUI();
+    };
+  });
+  $('asMoreProtoBtn').onclick = (e) => {
+    e.stopPropagation();
+    $('asMoreProtoMenu').classList.toggle('open');
+  };
+  $('asMoreProtoMenu').querySelectorAll('[data-more-proto]').forEach(opt => {
+    opt.onclick = () => {
+      const val = opt.dataset.moreProto;
+      $('asMoreProtoMenu').classList.remove('open');
+      addSrcState.kind = val;
+      $('asUseTls').checked = (val === 'ftps');
+      $('asPort').value = String(defaultPortForProto(val, val === 'ftps'));
+      $('asError').style.display = 'none';
+      updateAddSourceFormUI();
+    };
+  });
+  $('asTypeBar').querySelectorAll('.proto-tab').forEach(btn => {
+    btn.onclick = () => {
+      addSrcState.contentType = btn.dataset.ctype;
+      $('asTypeBar').querySelectorAll('.proto-tab').forEach(b => b.classList.toggle('active', b === btn));
+    };
+  });
+  $('asUseTls').onchange = () => {
+    if (addSrcState.kind === 'webdav') {
+      const cur = $('asPort').value.trim();
+      if (!cur || cur === '5006' || cur === '5005' || cur === '443' || cur === '80') {
+        $('asPort').value = $('asUseTls').checked ? '5006' : '5005';
+      }
+    }
+    updateAddSourceFormUI();
+  };
+  $('asQuickUrl').oninput = (e) => parseWebQuickUrl(e.target.value);
+  $('asHost').oninput = (e) => {
+    if (e.target.value.includes('://')) parseWebQuickUrl(e.target.value);
+    else updateAddSourcePreview();
+  };
+  ['asPort', 'asShare', 'asSubpath'].forEach(id => { $(id).oninput = updateAddSourcePreview; });
+
+  $('asSubmitBtn').onclick = async () => {
+    if (addSrcState.busy) return;
+    const k = addSrcState.kind;
+    const payload = {
+      kind: k,
+      contentType: addSrcState.contentType,
+      name: $('asDisplayName').value.trim()
+    };
+    if (k === 'local') {
+      payload.localPath = $('asLocalPath').value.trim();
+      if (!payload.localPath) {
+        $('asError').textContent = '请填写 Mac 主机上的文件夹绝对路径';
+        $('asError').style.display = 'block';
+        return;
+      }
+    } else {
+      payload.host = $('asHost').value.trim();
+      payload.port = parseInt($('asPort').value.trim(), 10) || defaultPortForProto(k, $('asUseTls').checked);
+      payload.shareOrExport = $('asShare').value.trim();
+      payload.subpath = $('asSubpath').value.trim();
+      payload.username = $('asUsername').value.trim();
+      payload.password = $('asPassword').value;
+      payload.useTLS = k === 'ftps' ? true : (k === 'webdav' ? $('asUseTls').checked : false);
+      payload.allowInsecureTLS = $('asAllowInsecure').checked;
+      if (!payload.host) {
+        $('asError').textContent = '请填写主机 / IP 地址';
+        $('asError').style.display = 'block';
+        return;
+      }
+      if ((k === 'smb' || k === 'nfs') && !payload.shareOrExport) {
+        $('asError').textContent = k === 'smb' ? '请填写 SMB 共享名（如 download）' : '请填写 NFS 导出路径（如 /volume1/video）';
+        $('asError').style.display = 'block';
+        return;
+      }
+    }
+
+    addSrcState.busy = true;
+    $('asError').style.display = 'none';
+    $('asSubmitBtn').disabled = true;
+    $('asSubmitBtn').textContent = '正在连接并扫描...';
+
+    const endpoint = state.isPrivate ? '/api/private/sources' : '/api/sources';
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload)
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        $('asError').textContent = d.error || `添加失败（HTTP ${res.status}）`;
+        $('asError').style.display = 'block';
+      } else {
+        addSrcState.busy = false;
+        $('addSourceModal').classList.remove('open');
+        showToast(`已添加「${d.name || '媒体库'}」，共索引 ${d.itemCount ?? 0} 个文件`);
+        await loadAll(false);
+        // Follow-up refresh to display newly generated background thumbnails
+        setTimeout(() => loadAll(false), 3500);
+        return;
+      }
+    } catch {
+      $('asError').textContent = '无法连接 Mac 服务，请检查网络或确认 Lumina 正在运行';
+      $('asError').style.display = 'block';
+    } finally {
+      addSrcState.busy = false;
+      $('asSubmitBtn').disabled = false;
+      $('asSubmitBtn').textContent = '连接并添加';
+    }
+  };
+
   function bindCards(root) {
+    root.querySelectorAll('[data-more-id]').forEach(btn => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const item = state.lib?.byId?.get(btn.dataset.moreId) || (state.lib.allItems || []).find(i => i.id === btn.dataset.moreId);
+        if (!item) return;
+        if (cardMenuItem && cardMenuItem.id === item.id && $('cardMenu').classList.contains('open')) {
+          closeCardMenu();
+        } else {
+          openCardMenu(item, btn);
+        }
+      };
+    });
     root.querySelectorAll('[data-play-id]').forEach(el => {
       el.onclick = () => {
         const id = el.dataset.playId;
         const fromZero = el.dataset.fromZero === '1';
-        const item = (state.lib.allItems || []).find(i => i.id === id);
+        const item = state.lib?.byId?.get(id) || (state.lib.allItems || []).find(i => i.id === id);
         if (!item) return;
         if (item.mediaKind === 'photo') {
           openPhotoLightbox(item);
@@ -555,7 +1057,8 @@
 
     startStreamAt(startAt);
     clearInterval(state.progressTimer);
-    state.progressTimer = setInterval(reportProgress, 5000);
+    // Low-write SSD-friendly 25s periodic sync (immediate flushes happen on pause, seeked, ended, close, pagehide)
+    state.progressTimer = setInterval(() => reportProgress(false), 25000);
   }
 
   function startStreamAt(seconds, silentLoading = false) {
@@ -604,18 +1107,23 @@
     return state.isTranscoded ? (state.streamOffset + (videoEl.currentTime || 0)) : (videoEl.currentTime || 0);
   }
 
-  function reportProgress() {
+  let lastReportedPos = -1;
+  function reportProgress(force = false, useKeepalive = false) {
     const item = state.playingItem;
-    if (!item || videoEl.paused) return;
+    if (!item || (!force && videoEl.paused)) return;
     const pos = effectiveCurrentTime();
     if (pos < 2) return;
+    if (!force && Math.abs(pos - lastReportedPos) < 4) return;
+    lastReportedPos = pos;
     const url = state.isPrivate ? `/api/private/items/${item.id}/progress` : `/api/items/${item.id}/progress`;
     fetch(url, {
       method: 'POST',
+      keepalive: useKeepalive,
       headers: apiHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ position: pos, duration: item.duration || videoEl.duration || 0 })
     }).catch(() => {});
   }
+  window.addEventListener('pagehide', () => reportProgress(true, true));
 
   function clearPreviewObjectURLs() {
     for (const objUrl of previewCache.values()) {
@@ -633,7 +1141,8 @@
     const updateUrl = opts.updateUrl !== false;
     const reloadLibrary = opts.reloadLibrary !== false;
     const closedItem = state.playingItem;
-    reportProgress();
+    reportProgress(true);
+    lastReportedPos = -1;
     clearInterval(state.progressTimer);
     clearTimeout(seekDebounceTimer);
     clearTimeout(previewDebounceTimer);
@@ -653,13 +1162,13 @@
     state.playingItem = null;
 
     if (updateUrl) {
-      if (state.hasInternalBack && window.location.pathname.includes('/watch/')) {
+      if (!state.isPrivate && state.hasInternalBack && window.location.pathname.includes('/watch/')) {
         history.back();
         if (reloadLibrary) setTimeout(() => loadAll(false), 120);
         return;
       }
       // Direct entry to /watch/:id -> return cleanly to parent series or home route
-      if (closedItem?.mediaKind === 'episode' && closedItem.seriesKey) {
+      if (!state.isPrivate && closedItem?.mediaKind === 'episode' && closedItem.seriesKey) {
         state.nav = 'shows';
         state.selectedSeries = closedItem.seriesKey;
         state.selectedSeason = closedItem.seasonNumber || 1;
@@ -774,6 +1283,30 @@
     }
   }
   $('playerStage').addEventListener('mousemove', revealHUD);
+
+  // Touch double-tap left/right +/-10s + desktop click play/pause & dblclick fullscreen
+  let lastTouchTapTime = 0;
+  let lastTouchTapSide = '';
+  videoEl.addEventListener('touchend', (e) => {
+    if (e.changedTouches.length !== 1) return;
+    const now = Date.now();
+    const touch = e.changedTouches[0];
+    const rect = videoEl.getBoundingClientRect();
+    const relX = (touch.clientX - rect.left) / Math.max(1, rect.width);
+    const side = relX < 0.35 ? 'left' : (relX > 0.65 ? 'right' : 'center');
+    if (now - lastTouchTapTime < 280 && side === lastTouchTapSide && (side === 'left' || side === 'right')) {
+      e.preventDefault();
+      lastTouchTapTime = 0;
+      const base = pendingSeekTarget !== null ? pendingSeekTarget : effectiveCurrentTime();
+      if (side === 'left') seekSmart(Math.max(0, base - 10), '快退 10 秒');
+      else seekSmart(base + 10, '快进 10 秒');
+      revealHUD();
+      return;
+    }
+    lastTouchTapTime = now;
+    lastTouchTapSide = side;
+  }, { passive: false });
+
   videoEl.addEventListener('click', () => {
     videoEl.paused ? videoEl.play() : videoEl.pause();
     revealHUD();
@@ -815,7 +1348,10 @@
     $('playPauseBtn').innerHTML = ICON_PLAY;
     $('playerStage').classList.remove('hud-hidden');
     clearTimeout(hudTimer);
+    reportProgress(true);
   });
+  videoEl.addEventListener('seeked', () => reportProgress(true));
+  videoEl.addEventListener('ended', () => reportProgress(true));
   videoEl.addEventListener('timeupdate', () => {
     const item = state.playingItem;
     if (!item || pendingSeekTarget !== null) return;
@@ -875,16 +1411,17 @@
     }
   }
 
-  $('seekbarWrap').addEventListener('mousemove', (e) => {
+  function updateSeekPreviewAtClientX(clientX) {
     const item = state.playingItem;
-    if (!item) return;
+    if (!item) return null;
     const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
-    if (!dur) return;
+    if (!dur) return null;
     const rect = $('seekbarWrap').getBoundingClientRect();
-    const x = Math.min(rect.width, Math.max(0, e.clientX - rect.left));
+    const x = Math.min(rect.width, Math.max(0, clientX - rect.left));
     const ratio = x / rect.width;
     const hoverSec = ratio * dur;
-    const clampedLeft = Math.max(88, Math.min(rect.width - 88, x));
+    const halfPreview = window.innerWidth <= 540 ? 72 : 88;
+    const clampedLeft = Math.max(halfPreview, Math.min(rect.width - halfPreview, x));
     const previewEl = $('seekbarPreview');
     previewEl.style.left = `${clampedLeft.toFixed(1)}px`;
     $('seekbarPreviewTimeText').textContent = fmtTime(hoverSec);
@@ -899,7 +1436,7 @@
       imgEl.classList.add('loaded');
       previewEl.classList.remove('loading');
       clearTimeout(previewDebounceTimer);
-      return;
+      return hoverSec;
     }
 
     // Mark loading immediately so stale thumbnails visibly dim + spin instead of masquerading as the new timestamp
@@ -917,11 +1454,39 @@
         }
       }, Math.max(80, 240 - elapsed));
     }
+    return hoverSec;
+  }
+
+  $('seekbarWrap').addEventListener('mousemove', (e) => {
+    updateSeekPreviewAtClientX(e.clientX);
   });
 
   $('seekbarWrap').addEventListener('mouseleave', () => {
     clearTimeout(previewDebounceTimer);
     $('seekbarPreview').classList.remove('loading');
+  });
+
+  // Mobile / Touch live scrub preview + finger-release seek
+  let touchScrubSec = null;
+  $('seekbarWrap').addEventListener('touchstart', (e) => {
+    if (!e.touches.length) return;
+    $('seekbarWrap').classList.add('scrubbing');
+    touchScrubSec = updateSeekPreviewAtClientX(e.touches[0].clientX);
+    revealHUD();
+  }, { passive: true });
+  $('seekbarWrap').addEventListener('touchmove', (e) => {
+    if (!e.touches.length) return;
+    e.preventDefault();
+    touchScrubSec = updateSeekPreviewAtClientX(e.touches[0].clientX);
+  }, { passive: false });
+  $('seekbarWrap').addEventListener('touchend', () => {
+    $('seekbarWrap').classList.remove('scrubbing');
+    $('seekbarPreview').classList.remove('loading');
+    if (touchScrubSec !== null) {
+      const target = touchScrubSec;
+      touchScrubSec = null;
+      seekSmart(target);
+    }
   });
 
   $('seekbarWrap').onclick = (e) => {
@@ -1002,7 +1567,8 @@
   };
   $('refreshBtn').onclick = async () => {
     try {
-      const res = await fetch('/api/scan', { method: 'POST' });
+      const endpoint = state.isPrivate ? '/api/private/scan' : '/api/scan';
+      const res = await fetch(endpoint, { method: 'POST', headers: apiHeaders() });
       if (!res.ok) throw new Error();
       showToast('已开始刷新媒体库');
       setTimeout(() => loadAll(false), 800);

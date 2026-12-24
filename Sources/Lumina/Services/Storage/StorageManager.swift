@@ -27,11 +27,15 @@ struct StorageStats {
 }
 
 enum StorageManager {
+    private static func canonicalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
     /// Calculates exact on-disk cache footprint across thumbnails, orphan files, subtitles (recursive), and SQLite.
     static func inspectStorage(database db: DatabaseManager = .shared) -> StorageStats {
         let fm = FileManager.default
-        let referencedThumbs = db.allReferencedThumbnailPaths()
-        let savedSubPaths = db.allSavedSubtitlePaths()
+        let referencedThumbs = Set(db.allReferencedThumbnailPaths().map(canonicalPath))
+        let savedSubPaths = Set(db.allSavedSubtitlePaths().map(canonicalPath))
 
         var stats = StorageStats()
 
@@ -40,7 +44,7 @@ enum StorageManager {
                 let sz = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
                 stats.thumbnailBytes += sz
                 stats.thumbnailCount += 1
-                if !referencedThumbs.contains(url.path) {
+                if !referencedThumbs.contains(canonicalPath(url.path)) {
                     stats.orphanThumbnailBytes += sz
                     stats.orphanThumbnailCount += 1
                 }
@@ -56,7 +60,7 @@ enum StorageManager {
                 guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                       vals.isRegularFile == true else { continue }
                 let sz = Int64(vals.fileSize ?? 0)
-                if savedSubPaths.contains(url.path) {
+                if savedSubPaths.contains(canonicalPath(url.path)) {
                     stats.savedSubtitleBytes += sz
                     stats.savedSubtitleCount += 1
                 } else {
@@ -82,15 +86,15 @@ enum StorageManager {
     @discardableResult
     static func pruneOrphansAndOptimize(clearSubtitles: Bool = true, database db: DatabaseManager = .shared) -> (removedFiles: Int, freedBytes: Int64) {
         let fm = FileManager.default
-        let referencedThumbs = db.allReferencedThumbnailPaths()
-        let savedSubPaths = db.allSavedSubtitlePaths()
+        let referencedThumbs = Set(db.allReferencedThumbnailPaths().map(canonicalPath))
+        let savedSubPaths = Set(db.allSavedSubtitlePaths().map(canonicalPath))
 
         var removed = 0
         var freed: Int64 = 0
 
         if let thumbFiles = try? fm.contentsOfDirectory(at: db.thumbnailsDirectory, includingPropertiesForKeys: [.fileSizeKey]) {
             for url in thumbFiles where !url.lastPathComponent.hasPrefix(".") {
-                if !referencedThumbs.contains(url.path) {
+                if !referencedThumbs.contains(canonicalPath(url.path)) {
                     let sz = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
                     if (try? fm.removeItem(at: url)) != nil {
                         removed += 1
@@ -110,7 +114,7 @@ enum StorageManager {
             while let url = enumerator.nextObject() as? URL {
                 guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                       vals.isRegularFile == true else { continue }
-                if !savedSubPaths.contains(url.path) {
+                if !savedSubPaths.contains(canonicalPath(url.path)) {
                     tempFiles.append((url, Int64(vals.fileSize ?? 0)))
                 }
             }
@@ -145,9 +149,11 @@ enum StorageManager {
         }
         if db.isPrivate {
             PrivateThumbnailCache.shared.clear()
+        } else {
+            ThumbnailMemoryCache.shared.clear()
         }
         db.clearAllThumbnailReferences()
-        db.vacuumDatabase()
+        db.vacuumDatabase(force: false)
     }
 
     /// Clears all encrypted playback positions and watched states while keeping libraries and thumbnails.
@@ -165,9 +171,10 @@ enum StorageManager {
         guard sqlite3_open(dbURL.path, &db) == SQLITE_OK, let db else { return }
         defer { sqlite3_close(db) }
         let sql = """
+        PRAGMA busy_timeout = 5000;
+        PRAGMA synchronous = NORMAL;
         UPDATE media_items SET playback_position = 0, is_watched = 0, last_played_at = NULL, encrypted_playback = NULL;
-        PRAGMA wal_checkpoint(TRUNCATE);
-        VACUUM;
+        PRAGMA wal_checkpoint(PASSIVE);
         """
         sqlite3_exec(db, sql, nil, nil, nil)
     }

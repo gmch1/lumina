@@ -11,12 +11,33 @@ struct SavedSubtitle: Identifiable, Hashable, Codable {
     let createdAt: Date
 }
 
+/// Centralizes the root data directory so XCTest runs ALWAYS use an isolated temporary directory
+/// and can NEVER touch, mutate, or erase the user's real `~/Library/Application Support/Lumina` data.
+enum AppDataPaths {
+    static let isRunningUnitTests: Bool = {
+        NSClassFromString("XCTestCase") != nil
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }()
+
+    static let baseDirectory: URL = {
+        let fm = FileManager.default
+        let dir: URL
+        if isRunningUnitTests {
+            dir = fm.temporaryDirectory
+                .resolvingSymlinksInPath()
+                .appendingPathComponent("LuminaTests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        } else {
+            let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            dir = base.appendingPathComponent("Lumina", isDirectory: true)
+        }
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+}
+
 final class DatabaseManager {
     static let shared: DatabaseManager = {
-        let fm = FileManager.default
-        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let appDir = base.appendingPathComponent("Lumina", isDirectory: true)
-        return DatabaseManager(baseDirectory: appDir, dbFileName: "lumina.sqlite", isPrivate: false)
+        return DatabaseManager(baseDirectory: AppDataPaths.baseDirectory, dbFileName: "lumina.sqlite", isPrivate: false)
     }()
 
     private struct EncryptedPlaybackPayload: Codable {
@@ -70,6 +91,7 @@ final class DatabaseManager {
 
         execute("PRAGMA busy_timeout = 5000;")
         execute("PRAGMA journal_mode = WAL;")
+        execute("PRAGMA synchronous = NORMAL;")
         execute("PRAGMA foreign_keys = ON;")
         runMigrations()
     }
@@ -507,8 +529,7 @@ final class DatabaseManager {
                 sqlite3_finalize(stmt)
             }
 
-            execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            execute("VACUUM;")
+            vacuumDatabaseIfNeededUnsafe(force: false)
             return itemIds
         }
     }
@@ -638,11 +659,41 @@ final class DatabaseManager {
         }
     }
 
-    /// Reclaims unused SQLite pages and truncates WAL journal.
-    func vacuumDatabase() {
+    /// Reclaims unused SQLite pages without causing SSD write amplification.
+    /// Full `VACUUM` rewrites the entire database file, so it only runs when `force` is true
+    /// or when freed pages exceed 20% of the database (or >2 MB); otherwise does a lightweight WAL checkpoint.
+    func vacuumDatabase(force: Bool = false) {
         queue.sync {
-            execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            execute("VACUUM;")
+            vacuumDatabaseIfNeededUnsafe(force: force)
+        }
+    }
+
+    private func vacuumDatabaseIfNeededUnsafe(force: Bool) {
+        execute("PRAGMA wal_checkpoint(PASSIVE);")
+        if !force {
+            let pageCount = scalarInt64Unsafe("PRAGMA page_count;")
+            let freelistCount = scalarInt64Unsafe("PRAGMA freelist_count;")
+            let shouldVacuum = freelistCount > 512 || (pageCount > 0 && freelistCount * 5 >= pageCount)
+            guard shouldVacuum else { return }
+        }
+        execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        execute("VACUUM;")
+    }
+
+    private func scalarInt64Unsafe(_ sql: String) -> Int64 {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : 0
+    }
+
+    /// Monotonic SQLite version combining `PRAGMA data_version` (external writers) and `sqlite3_total_changes` (local writes)
+    /// for O(1) RAM snapshot cache validation without full-table scans.
+    func currentDataVersion() -> Int64 {
+        queue.sync {
+            let dv = scalarInt64Unsafe("PRAGMA data_version;")
+            let localChanges = db.map { Int64(sqlite3_total_changes($0)) } ?? 0
+            return (dv << 32) ^ localChanges
         }
     }
 

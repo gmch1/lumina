@@ -441,6 +441,8 @@ final class LibraryManager: ObservableObject {
         SeekThumbnailService.shared.purgeItems(removedItemIds, isPrivate: isPrivateMode)
         if isPrivateMode {
             PrivateThumbnailCache.shared.clear()
+        } else {
+            ThumbnailMemoryCache.shared.clear()
         }
         reloadFromDatabase()
         if !isPrivateMode {
@@ -507,6 +509,66 @@ final class LibraryManager: ObservableObject {
             statusBanner = nil
             errorBanner = "扫描「\(source.name)」失败：\(error.localizedDescription)"
         }
+    }
+
+    /// Space-agnostic scanner shared by Mac UI (`LibraryManager`) and Web API (`RemoteWebServer`).
+    static func scanItems(for source: MediaSource, access: RemoteSourceAccess) async throws -> [MediaItem] {
+        try await Task.detached(priority: .userInitiated) {
+            let includePhotos = (source.contentType == .homeMedia)
+            switch access {
+            case .local(let rootPath):
+                let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true)
+                let fm = FileManager.default
+                guard let enumerator = fm.enumerator(
+                    at: rootURL,
+                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                ) else {
+                    return []
+                }
+                var results: [MediaItem] = []
+                let basePrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+                while let fileURL = enumerator.nextObject() as? URL {
+                    guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                          values.isRegularFile == true else { continue }
+                    let name = fileURL.lastPathComponent
+                    guard FilenameParser.isVideoFile(name) || (includePhotos && FilenameParser.isPhotoFile(name)) else { continue }
+                    let relPath = fileURL.path.hasPrefix(basePrefix) ? String(fileURL.path.dropFirst(basePrefix.count)) : name
+                    let parsed = FilenameParser.parse(relativePath: relPath, contentType: source.contentType)
+                    results.append(MediaItem(
+                        id: UUID(), sourceId: source.id, relativePath: relPath, fileName: name,
+                        fileSize: Int64(values.fileSize ?? 0), modifiedAt: values.contentModificationDate ?? Date(),
+                        title: parsed.title, secondaryTitle: parsed.secondaryTitle, year: parsed.year,
+                        mediaKind: parsed.mediaKind, seriesName: parsed.seriesName, seriesKey: parsed.seriesKey,
+                        seasonNumber: parsed.seasonNumber, episodeNumber: parsed.episodeNumber,
+                        qualityTags: parsed.qualityTags, duration: 0, width: 0, height: 0,
+                        videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
+                        thumbnailPath: nil, probeStatus: .pending, playbackPosition: 0,
+                        isWatched: false, lastPlayedAt: nil, addedAt: Date()
+                    ))
+                }
+                return results
+            case .smb, .webdav, .ftp, .nfs:
+                let entries = try access.listFilesRecursive()
+                var results: [MediaItem] = []
+                for entry in entries where !entry.isDirectory {
+                    guard FilenameParser.isVideoFile(entry.name) || (includePhotos && FilenameParser.isPhotoFile(entry.name)) else { continue }
+                    let parsed = FilenameParser.parse(relativePath: entry.relativePath, contentType: source.contentType)
+                    results.append(MediaItem(
+                        id: UUID(), sourceId: source.id, relativePath: entry.relativePath, fileName: entry.name,
+                        fileSize: entry.size, modifiedAt: entry.modifiedAt,
+                        title: parsed.title, secondaryTitle: parsed.secondaryTitle, year: parsed.year,
+                        mediaKind: parsed.mediaKind, seriesName: parsed.seriesName, seriesKey: parsed.seriesKey,
+                        seasonNumber: parsed.seasonNumber, episodeNumber: parsed.episodeNumber,
+                        qualityTags: parsed.qualityTags, duration: 0, width: 0, height: 0,
+                        videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
+                        thumbnailPath: nil, probeStatus: .pending, playbackPosition: 0,
+                        isWatched: false, lastPlayedAt: nil, addedAt: Date()
+                    ))
+                }
+                return results
+            }
+        }.value
     }
 
     private func scanLocalSource(_ source: MediaSource) async throws -> [MediaItem] {
@@ -935,16 +997,28 @@ final class LibraryManager: ObservableObject {
         }
     }
 
+    /// Updates a single item's playback progress in-place (used by RemoteWebServer) without full DB reload.
+    func applyExternalPlaybackProgress(itemId: UUID, position: Double, duration: Double?, isWatched: Bool, playedAt: Date) {
+        if let idx = items.firstIndex(where: { $0.id == itemId }) {
+            items[idx].playbackPosition = position
+            if let duration, duration > 1 { items[idx].duration = duration }
+            items[idx].isWatched = isWatched
+            items[idx].lastPlayedAt = playedAt
+        }
+    }
+
     func toggleWatched(item: MediaItem) {
         let newWatched = !item.isWatched
+        let newPos = newWatched ? 0 : item.playbackPosition
+        let now = Date()
         activeDatabase.updatePlaybackProgress(
             itemId: item.id,
-            position: newWatched ? 0 : item.playbackPosition,
+            position: newPos,
             duration: nil,
             isWatched: newWatched,
-            playedAt: Date()
+            playedAt: now
         )
-        reloadFromDatabase()
+        applyExternalPlaybackProgress(itemId: item.id, position: newPos, duration: nil, isWatched: newWatched, playedAt: now)
     }
 
     func nextEpisode(after item: MediaItem) -> MediaItem? {

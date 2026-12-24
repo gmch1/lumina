@@ -1,5 +1,41 @@
 import SwiftUI
 import AppKit
+import CoreImage.CIFilterBuiltins
+
+/// Native CoreImage QR code renderer (zero third-party dependencies) for one-scan phone/iPad LAN access.
+struct LANQRCodeView: View {
+    let text: String
+    var size: CGFloat = 112
+
+    private var qrImage: NSImage? {
+        let context = CIContext()
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: size, height: size))
+    }
+
+    var body: some View {
+        Group {
+            if let qrImage {
+                Image(nsImage: qrImage)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Image(systemName: "qrcode")
+                    .font(.system(size: size * 0.45))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .padding(8)
+        .background(.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
 
 struct SettingsSheet: View {
     @EnvironmentObject private var library: LibraryManager
@@ -109,6 +145,7 @@ struct SettingsSheet: View {
                 }
                 .padding(24)
             }
+            .scrollIndicators(.hidden)
         }
         .frame(width: 560, height: 500)
         .background(Color(red: 0.085, green: 0.09, blue: 0.11))
@@ -325,37 +362,70 @@ struct SettingsSheet: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                     } else {
-                        ForEach(remoteServer.lanAddresses) { addr in
-                            let urlStr = addr.urlString(port: remoteServer.activePort)
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(addr.displayLabel)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text(urlStr)
-                                        .font(.callout.monospaced().weight(.semibold))
+                        if let primary = remoteServer.lanAddresses.first {
+                            let primaryURL = primary.urlString(port: remoteServer.activePort)
+                            HStack(spacing: 16) {
+                                LANQRCodeView(text: primaryURL, size: 96)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("手机 / 平板扫码即看")
+                                        .font(.callout.weight(.semibold))
+                                    Text(primaryURL)
+                                        .font(.caption.monospaced().weight(.semibold))
                                         .foregroundStyle(.cyan)
                                         .textSelection(.enabled)
+                                    Text("确保设备与当前 Mac 在同一局域网下")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 8) {
+                                        Button("复制地址") {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(primaryURL, forType: .string)
+                                            feedbackMessage = "已复制 \(primaryURL)"
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+
+                                        Button("浏览器打开") {
+                                            if let u = URL(string: primaryURL) {
+                                                NSWorkspace.shared.open(u)
+                                            }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                    }
+                                    .padding(.top, 2)
                                 }
                                 Spacer()
-                                Button("复制") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(urlStr, forType: .string)
-                                    feedbackMessage = "已复制 \(urlStr)"
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-
-                                Button("打开") {
-                                    if let u = URL(string: urlStr) {
-                                        NSWorkspace.shared.open(u)
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
                             }
-                            .padding(12)
+                            .padding(14)
                             .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
+                        if remoteServer.lanAddresses.count > 1 {
+                            ForEach(remoteServer.lanAddresses.dropFirst()) { addr in
+                                let urlStr = addr.urlString(port: remoteServer.activePort)
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(addr.displayLabel)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Text(urlStr)
+                                            .font(.callout.monospaced().weight(.semibold))
+                                            .foregroundStyle(.cyan)
+                                            .textSelection(.enabled)
+                                    }
+                                    Spacer()
+                                    Button("复制") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(urlStr, forType: .string)
+                                        feedbackMessage = "已复制 \(urlStr)"
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                .padding(10)
+                                .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
                         }
                     }
                 }

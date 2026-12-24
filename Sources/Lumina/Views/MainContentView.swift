@@ -20,6 +20,7 @@ struct MainContentView: View {
     @State private var showSettingsSheet = false
     @State private var settingsInitialTab: SettingsSheet.SettingsTab? = nil
     @State private var showPinSheet = false
+    @State private var showWebQRPopover = false
     @State private var confirmQuickClearProgress = false
     @State private var inspectedItem: MediaItem?
     @State private var selectedSeries: SeriesGroup?
@@ -241,6 +242,7 @@ struct MainContentView: View {
             }
         }
         .listStyle(.sidebar)
+        .scrollIndicators(.hidden)
         .safeAreaInset(edge: .bottom) {
             if let banner = library.statusBanner {
                 HStack(spacing: 8) {
@@ -309,7 +311,7 @@ struct MainContentView: View {
                 TextField("搜索影片、剧集、文件名...", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.callout)
-                    .frame(width: 210)
+                    .frame(minWidth: 140, idealWidth: 195, maxWidth: 210)
                 if !searchText.isEmpty {
                     Button {
                         searchText = ""
@@ -326,11 +328,11 @@ struct MainContentView: View {
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 0.8))
 
-            // Subtle LAN Remote Access indicator pill when running (normal space only)
+            // Subtle LAN Remote Access indicator pill with instant QR code popover (normal space only)
             if remoteServer.isRunning && !library.isPrivateMode {
                 Button {
-                    settingsInitialTab = .remote
-                    showSettingsSheet = true
+                    remoteServer.refreshAddresses()
+                    showWebQRPopover.toggle()
                 } label: {
                     HStack(spacing: 5) {
                         Circle()
@@ -345,7 +347,53 @@ struct MainContentView: View {
                     .overlay(Capsule().stroke(Color.green.opacity(0.38), lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
-                .help("局域网网页访问运行中 (IPv4 :\(String(remoteServer.activePort)))，点击查看地址")
+                .help("局域网网页访问运行中 (IPv4 :\(String(remoteServer.activePort)))，点击扫码或复制地址")
+                .popover(isPresented: $showWebQRPopover, arrowEdge: .bottom) {
+                    VStack(spacing: 12) {
+                        if let primary = remoteServer.lanAddresses.first {
+                            let urlStr = primary.urlString(port: remoteServer.activePort)
+                            LANQRCodeView(text: urlStr, size: 136)
+                            Text("手机 / 平板扫码打开")
+                                .font(.callout.weight(.semibold))
+                            Text(urlStr)
+                                .font(.caption.monospaced().weight(.medium))
+                                .foregroundStyle(.cyan)
+                                .textSelection(.enabled)
+                            HStack(spacing: 8) {
+                                Button("复制") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(urlStr, forType: .string)
+                                    showWebQRPopover = false
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button("打开") {
+                                    if let u = URL(string: urlStr) {
+                                        NSWorkspace.shared.open(u)
+                                    }
+                                    showWebQRPopover = false
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+
+                                Button("设置") {
+                                    showWebQRPopover = false
+                                    settingsInitialTab = .remote
+                                    showSettingsSheet = true
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        } else {
+                            Text("未检测到局域网 IPv4 地址")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(16)
+                    .frame(width: 224)
+                }
             }
 
             // Private Space key / lock button
@@ -589,6 +637,7 @@ struct MainContentView: View {
             .padding(.top, 12)
             .padding(.bottom, 40)
         }
+        .scrollIndicators(.hidden)
     }
 
     private func mediaGrid(title: String, subtitle: String? = nil, items: [MediaItem]) -> some View {
@@ -624,6 +673,7 @@ struct MainContentView: View {
             .padding(.top, 12)
             .padding(.bottom, 40)
         }
+        .scrollIndicators(.hidden)
     }
 
     private func showsGrid(groups: [SeriesGroup]) -> some View {
@@ -648,6 +698,7 @@ struct MainContentView: View {
             .padding(.top, 12)
             .padding(.bottom, 40)
         }
+        .scrollIndicators(.hidden)
     }
 
     private func emptySectionView(message: String) -> some View {

@@ -680,6 +680,30 @@ final class SMBStreamingServer {
 
     // MARK: - Direct SMB Range Streaming
 
+    /// Public entry point so `RemoteWebServer` Direct Play reuses the idle SMB2 handle pool
+    /// and Head/Tail RAM metadata edge cache instead of opening a fresh SMB2 session per browser Range probe.
+    func serveSMBDirectRange(
+        method: String,
+        config: SMBConfig,
+        relativePath: String,
+        fileName: String,
+        isPrivate: Bool,
+        rangeHeader: String?,
+        connection: NWConnection,
+        queue: DispatchQueue
+    ) {
+        serveSMBDirectStream(
+            method: method,
+            config: config,
+            relativePath: relativePath,
+            fileName: fileName,
+            isPrivate: isPrivate,
+            rangeHeader: rangeHeader,
+            connection: connection,
+            queue: queue
+        )
+    }
+
     private func serveSMBDirectStream(
         method: String,
         config: SMBConfig,

@@ -297,6 +297,33 @@ final class MPVPlayerController: ObservableObject {
     private var lastSavedTime: Double = 0
     private var sleepAssertionID: IOPMAssertionID = 0
     private var isHoldingSleepAssertion = false
+    private var idlePollTickCounter: Int = 0
+    private let uiStateLock = NSLock()
+    private var _isHUDVisible: Bool = true
+    private var _isStatsHUDVisible: Bool = false
+
+    /// Controls adaptive mpv property polling so hidden HUD/stats avoids waking CPU & SwiftUI 2×/sec.
+    func updateHUDVisibility(hudVisible: Bool, statsVisible: Bool) {
+        uiStateLock.lock()
+        let becameVisible = (!_isHUDVisible && hudVisible) || (!_isStatsHUDVisible && statsVisible)
+        _isHUDVisible = hudVisible
+        _isStatsHUDVisible = statsVisible
+        uiStateLock.unlock()
+        if becameVisible {
+            refreshStatsAndSaveProgress(forceImmediate: true)
+        }
+    }
+
+    /// Flushes playback position immediately on pause/seek/sleep while keeping periodic saves low-frequency (25s).
+    func flushPlaybackProgressIfNeeded(minDelta: Double = 2.0) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.duration > 5, self.currentTime > 1 else { return }
+            if abs(self.currentTime - self.lastSavedTime) >= minDelta {
+                self.lastSavedTime = self.currentTime
+                self.progressSaveCallback?(self.currentTime, self.duration)
+            }
+        }
+    }
 
     var hasRenderContext: Bool {
         renderLock.lock()
@@ -632,6 +659,10 @@ final class MPVPlayerController: ObservableObject {
         let clamped = max(0, duration > 0 ? min(seconds, duration) : seconds)
         DispatchQueue.main.async {
             self.currentTime = clamped
+            if self.duration > 5 && abs(clamped - self.lastSavedTime) >= 4 {
+                self.lastSavedTime = clamped
+                self.progressSaveCallback?(clamped, self.duration)
+            }
         }
         if isTranscodedStream {
             guard canSeekInRAMCache(to: clamped) else { return }
@@ -869,6 +900,7 @@ final class MPVPlayerController: ObservableObject {
                     acquireSleepAssertion()
                 } else {
                     releaseSleepAssertion()
+                    flushPlaybackProgressIfNeeded(minDelta: 1.5)
                 }
                 DispatchQueue.main.async { self.isPlaying = playing }
             }
@@ -952,33 +984,30 @@ final class MPVPlayerController: ObservableObject {
         }
     }
 
-    private func refreshStatsAndSaveProgress() {
+    private func refreshStatsAndSaveProgress(forceImmediate: Bool = false) {
+        uiStateLock.lock()
+        let hudVisible = _isHUDVisible
+        let statsVisible = _isStatsHUDVisible
+        uiStateLock.unlock()
+
+        // When user is immersed in playback (HUD hidden, stats closed, not buffering),
+        // skip all 18 libmpv property polls & SwiftUI redraws; only check 25s progress flush every 2.5s!
+        if !forceImmediate && !statsVisible && !hudVisible && !isBuffering {
+            idlePollTickCounter += 1
+            if idlePollTickCounter >= 5 {
+                idlePollTickCounter = 0
+                if duration > 5 && abs(currentTime - lastSavedTime) >= 25 {
+                    lastSavedTime = currentTime
+                    progressSaveCallback?(currentTime, duration)
+                }
+            }
+            return
+        }
+        idlePollTickCounter = 0
+
         mpvQueue.async { [weak self] in
             guard let self, let mpv = self.mpv, !self.isShuttingDown else { return }
 
-            let container = (self.getStringProperty("file-format") ?? "-").uppercased()
-            let vCodec = self.getStringProperty("video-codec") ?? "-"
-            let rawHwdec = self.getStringProperty("hwdec-current") ?? ""
-            let hwdecLabel = (rawHwdec.isEmpty || rawHwdec == "no") ? "CPU 软解" : rawHwdec
-            var w: Int64 = 0
-            var h: Int64 = 0
-            mpv_get_property(mpv, "width", MPV_FORMAT_INT64, &w)
-            mpv_get_property(mpv, "height", MPV_FORMAT_INT64, &h)
-            var fpsVal: Double = 0
-            mpv_get_property(mpv, "estimated-vf-fps", MPV_FORMAT_DOUBLE, &fpsVal)
-            let pixFmt = self.getStringProperty("video-params/pixelformat") ?? "-"
-            let gamma = self.getStringProperty("video-params/gamma") ?? "SDR"
-            var droppedVO: Int64 = 0
-            var droppedDec: Int64 = 0
-            mpv_get_property(mpv, "frame-drop-count", MPV_FORMAT_INT64, &droppedVO)
-            mpv_get_property(mpv, "decoder-frame-drop-count", MPV_FORMAT_INT64, &droppedDec)
-            var vBitrate: Double = 0
-            mpv_get_property(mpv, "video-bitrate", MPV_FORMAT_DOUBLE, &vBitrate)
-            let aCodec = self.getStringProperty("audio-codec-name") ?? "-"
-            var aCh: Int64 = 0
-            mpv_get_property(mpv, "audio-params/channel-count", MPV_FORMAT_INT64, &aCh)
-            var aRate: Int64 = 0
-            mpv_get_property(mpv, "audio-params/samplerate", MPV_FORMAT_INT64, &aRate)
             var cacheSec: Double = 0
             mpv_get_property(mpv, "demuxer-cache-duration", MPV_FORMAT_DOUBLE, &cacheSec)
             var cacheEndTime: Double = 0
@@ -1016,37 +1045,71 @@ final class MPVPlayerController: ObservableObject {
             let effectiveTranscodeUntil = max(effectiveBufferedUntil, tcTelemetry?.transcodedUntil ?? 0)
             let effectiveTranscodeSpeed = tcTelemetry?.speed ?? ""
 
-            let bitrateStr: String
-            if vBitrate >= 1_000_000 {
-                bitrateStr = String(format: "%.1f Mbps", vBitrate / 1_000_000)
-            } else if vBitrate > 1_000 {
-                bitrateStr = String(format: "%.0f kbps", vBitrate / 1_000)
-            } else if let tcBr = tcTelemetry?.bitrate, !tcBr.isEmpty {
-                bitrateStr = tcBr
-            } else {
-                bitrateStr = "-"
-            }
+            // Only query the 12 heavy video/audio diagnostic properties when the stats panel is open!
+            var newStats: PlayerStats? = nil
+            if statsVisible {
+                let container = (self.getStringProperty("file-format") ?? "-").uppercased()
+                let vCodec = self.getStringProperty("video-codec") ?? "-"
+                let rawHwdec = self.getStringProperty("hwdec-current") ?? ""
+                let hwdecLabel = (rawHwdec.isEmpty || rawHwdec == "no") ? "CPU 软解" : rawHwdec
+                var w: Int64 = 0
+                var h: Int64 = 0
+                mpv_get_property(mpv, "width", MPV_FORMAT_INT64, &w)
+                mpv_get_property(mpv, "height", MPV_FORMAT_INT64, &h)
+                var fpsVal: Double = 0
+                mpv_get_property(mpv, "estimated-vf-fps", MPV_FORMAT_DOUBLE, &fpsVal)
+                let pixFmt = self.getStringProperty("video-params/pixelformat") ?? "-"
+                let gamma = self.getStringProperty("video-params/gamma") ?? "SDR"
+                var droppedVO: Int64 = 0
+                var droppedDec: Int64 = 0
+                mpv_get_property(mpv, "frame-drop-count", MPV_FORMAT_INT64, &droppedVO)
+                mpv_get_property(mpv, "decoder-frame-drop-count", MPV_FORMAT_INT64, &droppedDec)
+                var vBitrate: Double = 0
+                mpv_get_property(mpv, "video-bitrate", MPV_FORMAT_DOUBLE, &vBitrate)
+                let aCodec = self.getStringProperty("audio-codec-name") ?? "-"
+                var aCh: Int64 = 0
+                mpv_get_property(mpv, "audio-params/channel-count", MPV_FORMAT_INT64, &aCh)
+                var aRate: Int64 = 0
+                mpv_get_property(mpv, "audio-params/samplerate", MPV_FORMAT_INT64, &aRate)
 
-            let newStats = PlayerStats(
-                containerFormat: container,
-                videoCodec: vCodec,
-                hwdecCurrent: hwdecLabel,
-                resolution: (w > 0 && h > 0) ? "\(w)×\(h)" : "-",
-                fps: fpsVal > 0 ? String(format: "%.1f fps", fpsVal) : "-",
-                pixelFormat: pixFmt,
-                colorGamma: gamma.uppercased(),
-                videoBitrate: bitrateStr,
-                droppedFrames: Int(max(0, droppedVO) + max(0, droppedDec)),
-                audioCodec: aCodec.uppercased(),
-                audioChannels: aCh > 0 ? "\(aCh) 声道" : "-",
-                audioSampleRate: aRate > 0 ? String(format: "%.1f kHz", Double(aRate) / 1000.0) : "-",
-                cacheSeconds: cacheSec
-            )
+                let bitrateStr: String
+                if vBitrate >= 1_000_000 {
+                    bitrateStr = String(format: "%.1f Mbps", vBitrate / 1_000_000)
+                } else if vBitrate > 1_000 {
+                    bitrateStr = String(format: "%.0f kbps", vBitrate / 1_000)
+                } else if let tcBr = tcTelemetry?.bitrate, !tcBr.isEmpty {
+                    bitrateStr = tcBr
+                } else {
+                    bitrateStr = "-"
+                }
+
+                newStats = PlayerStats(
+                    containerFormat: container,
+                    videoCodec: vCodec,
+                    hwdecCurrent: hwdecLabel,
+                    resolution: (w > 0 && h > 0) ? "\(w)×\(h)" : "-",
+                    fps: fpsVal > 0 ? String(format: "%.1f fps", fpsVal) : "-",
+                    pixelFormat: pixFmt,
+                    colorGamma: gamma.uppercased(),
+                    videoBitrate: bitrateStr,
+                    droppedFrames: Int(max(0, droppedVO) + max(0, droppedDec)),
+                    audioCodec: aCodec.uppercased(),
+                    audioChannels: aCh > 0 ? "\(aCh) 声道" : "-",
+                    audioSampleRate: aRate > 0 ? String(format: "%.1f kHz", Double(aRate) / 1000.0) : "-",
+                    cacheSeconds: cacheSec
+                )
+            }
 
             let mbpsSample = effectiveSpeed / (1024.0 * 1024.0)
 
             DispatchQueue.main.async {
-                self.stats = newStats
+                if let newStats {
+                    self.stats = newStats
+                    self.speedHistoryMBps.append(mbpsSample)
+                    if self.speedHistoryMBps.count > 28 {
+                        self.speedHistoryMBps.removeFirst(self.speedHistoryMBps.count - 28)
+                    }
+                }
                 self.bufferedFrom = effectiveBufferedFrom
                 self.bufferedUntil = effectiveBufferedUntil
                 self.bufferAheadSeconds = max(0, cacheSec)
@@ -1054,11 +1117,7 @@ final class MPVPlayerController: ObservableObject {
                 self.cacheSpeedBytesPerSec = effectiveSpeed
                 self.transcodeUntil = self.isTranscodedStream ? effectiveTranscodeUntil : 0
                 self.transcodeSpeed = self.isTranscodedStream ? effectiveTranscodeSpeed : ""
-                self.speedHistoryMBps.append(mbpsSample)
-                if self.speedHistoryMBps.count > 28 {
-                    self.speedHistoryMBps.removeFirst(self.speedHistoryMBps.count - 28)
-                }
-                if self.duration > 5 && abs(self.currentTime - self.lastSavedTime) >= 5 {
+                if self.duration > 5 && abs(self.currentTime - self.lastSavedTime) >= 25 {
                     self.lastSavedTime = self.currentTime
                     self.progressSaveCallback?(self.currentTime, self.duration)
                 }

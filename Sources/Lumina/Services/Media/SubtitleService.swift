@@ -111,28 +111,48 @@ enum SubtitleService {
 
     private static let subtitleSubdirs = ["Subs", "Subtitles", "subs", "subtitles", "字幕"]
 
-    static func discoverSidecarSubtitles(
-        item: MediaItem,
-        access: RemoteSourceAccess?,
-        prefix: String = "remote",
-        database: DatabaseManager = .shared,
-        isPrivate: Bool = false
-    ) -> [URL] {
-        // 1. Saved local subtitles previously downloaded or imported for this item
-        var results: [URL] = database.fetchSavedSubtitles(itemId: item.id).map {
-            URL(fileURLWithPath: $0.localPath)
-        }
-        guard let access else { return results }
+    /// In-memory subtitle track & UTF-8 content cache (5-minute TTL) to avoid redundant NAS listings
+    /// and repeated SSD writes when opening a video or serving WebVTT tracks (0 SSD writes for Web & Private!).
+    struct CachedMemorySubtitle: Sendable {
+        let fileName: String
+        let ext: String
+        let utf8Data: Data
+    }
 
-        let baseSubDir = isPrivate
-            ? PrivateSpaceManager.shared.privateTempSubtitlesDirectory
-            : database.subtitlesCacheDirectory
-        let itemSubDir = baseSubDir.appendingPathComponent(item.id.uuidString, isDirectory: true)
-        try? FileManager.default.createDirectory(at: itemSubDir, withIntermediateDirectories: true)
+    private struct DiskSubtitleCacheEntry {
+        let urls: [URL]
+        let expiresAt: Date
+    }
 
+    private struct MemorySubtitleCacheEntry {
+        let tracks: [CachedMemorySubtitle]
+        let expiresAt: Date
+    }
+
+    private static let cacheLock = NSLock()
+    private static var diskSubtitleCache: [String: DiskSubtitleCacheEntry] = [:]
+    private static var memorySubtitleCache: [String: MemorySubtitleCacheEntry] = [:]
+    private static let subtitleCacheTTL: TimeInterval = 300
+
+    static func purgePrivateCache() {
+        cacheLock.lock()
+        diskSubtitleCache = diskSubtitleCache.filter { !$0.key.hasPrefix("prv:") }
+        memorySubtitleCache = memorySubtitleCache.filter { !$0.key.hasPrefix("prv:") }
+        cacheLock.unlock()
+    }
+
+    static func purgeItemCache(itemId: UUID) {
+        let suffix = itemId.uuidString
+        cacheLock.lock()
+        diskSubtitleCache = diskSubtitleCache.filter { !$0.key.hasSuffix(suffix) }
+        memorySubtitleCache = memorySubtitleCache.filter { !$0.key.hasSuffix(suffix) }
+        cacheLock.unlock()
+    }
+
+    private static func findRemoteSubtitleCandidates(item: MediaItem, access: RemoteSourceAccess) -> [SMBFileEntry] {
         let parentRelDir = (item.relativePath as NSString).deletingLastPathComponent
         guard let sameDirEntries = try? access.listDirectory(relativeDir: parentRelDir) else {
-            return results
+            return []
         }
         let videoCountInDir = sameDirEntries.filter { !$0.isDirectory && FilenameParser.isVideoFile($0.name) }.count
 
@@ -142,7 +162,6 @@ enum SubtitleService {
             if s > 0 { candidates.append((entry, s)) }
         }
 
-        // Also check Subs/ Subtitles/ 字幕/ folders
         let subDirNames = Set(sameDirEntries.filter(\.isDirectory).map(\.name))
         for folder in subtitleSubdirs where subDirNames.contains(folder) {
             let subRelDir = parentRelDir.isEmpty ? folder : "\(parentRelDir)/\(folder)"
@@ -153,17 +172,112 @@ enum SubtitleService {
                 }
             }
         }
+        return candidates.sorted(by: { $0.score > $1.score }).prefix(6).map(\.entry)
+    }
 
-        for (entry, _) in candidates.sorted(by: { $0.score > $1.score }).prefix(6) {
+    /// Pure RAM subtitle discovery & UTF-8 caching for Web Player (0 SSD writes, safe for Private Space).
+    static func discoverSubtitlesInMemory(
+        item: MediaItem,
+        access: RemoteSourceAccess?,
+        database: DatabaseManager = .shared,
+        isPrivate: Bool = false
+    ) -> [CachedMemorySubtitle] {
+        let key = (isPrivate ? "prv:" : "pub:") + item.id.uuidString
+        let now = Date()
+        cacheLock.lock()
+        if let hit = memorySubtitleCache[key], hit.expiresAt > now {
+            cacheLock.unlock()
+            return hit.tracks
+        }
+        cacheLock.unlock()
+
+        var tracks: [CachedMemorySubtitle] = []
+        var seenNames: Set<String> = []
+
+        // 1. Saved local subtitles previously downloaded or imported
+        for saved in database.fetchSavedSubtitles(itemId: item.id) {
+            let url = URL(fileURLWithPath: saved.localPath)
+            if let raw = try? Data(contentsOf: url) {
+                let utf8 = normalizeToUTF8(raw)
+                tracks.append(CachedMemorySubtitle(fileName: url.lastPathComponent, ext: url.pathExtension.lowercased(), utf8Data: utf8))
+                seenNames.insert(url.lastPathComponent.lowercased())
+            }
+        }
+
+        // 2. Remote/local sidecar subtitles — kept strictly in RAM (zero SSD writes!)
+        if let access {
+            for entry in findRemoteSubtitleCandidates(item: item, access: access) {
+                if seenNames.contains(entry.name.lowercased()) { continue }
+                if let raw = try? access.readSmallFile(relativePath: entry.relativePath) {
+                    let utf8 = normalizeToUTF8(raw)
+                    let ext = URL(fileURLWithPath: entry.name).pathExtension.lowercased()
+                    tracks.append(CachedMemorySubtitle(fileName: entry.name, ext: ext, utf8Data: utf8))
+                    seenNames.insert(entry.name.lowercased())
+                }
+            }
+        }
+
+        cacheLock.lock()
+        // Keep cache bounded
+        if memorySubtitleCache.count > 64 {
+            memorySubtitleCache = memorySubtitleCache.filter { $0.value.expiresAt > now }
+        }
+        memorySubtitleCache[key] = MemorySubtitleCacheEntry(tracks: tracks, expiresAt: now.addingTimeInterval(subtitleCacheTTL))
+        cacheLock.unlock()
+        return tracks
+    }
+
+    static func discoverSidecarSubtitles(
+        item: MediaItem,
+        access: RemoteSourceAccess?,
+        prefix: String = "remote",
+        database: DatabaseManager = .shared,
+        isPrivate: Bool = false
+    ) -> [URL] {
+        let key = (isPrivate ? "prv:" : "pub:") + item.id.uuidString
+        let now = Date()
+        let fm = FileManager.default
+        cacheLock.lock()
+        if let hit = diskSubtitleCache[key], hit.expiresAt > now,
+           hit.urls.allSatisfy({ fm.fileExists(atPath: $0.path) }) {
+            cacheLock.unlock()
+            return hit.urls
+        }
+        cacheLock.unlock()
+
+        // 1. Saved local subtitles previously downloaded or imported for this item
+        var results: [URL] = database.fetchSavedSubtitles(itemId: item.id).map {
+            URL(fileURLWithPath: $0.localPath)
+        }
+        guard let access else { return results }
+
+        let baseSubDir = isPrivate
+            ? PrivateSpaceManager.shared.privateTempSubtitlesDirectory
+            : database.subtitlesCacheDirectory
+        let itemSubDir = baseSubDir.appendingPathComponent(item.id.uuidString, isDirectory: true)
+        try? fm.createDirectory(at: itemSubDir, withIntermediateDirectories: true)
+
+        for entry in findRemoteSubtitleCandidates(item: item, access: access) {
+            let cached = itemSubDir.appendingPathComponent("\(prefix)-\(entry.name)")
+            // Skip redundant NAS download & SSD write when already cached on disk (non-empty)
+            if let existingSize = (try? cached.resourceValues(forKeys: [.fileSizeKey]).fileSize), existingSize > 0 {
+                if !results.contains(cached) { results.append(cached) }
+                continue
+            }
             if let raw = try? access.readSmallFile(relativePath: entry.relativePath) {
                 let normalized = normalizeToUTF8(raw)
-                let cached = itemSubDir.appendingPathComponent("\(prefix)-\(entry.name)")
                 if (try? normalized.write(to: cached, options: .atomic)) != nil, !results.contains(cached) {
                     results.append(cached)
                 }
             }
         }
 
+        cacheLock.lock()
+        if diskSubtitleCache.count > 64 {
+            diskSubtitleCache = diskSubtitleCache.filter { $0.value.expiresAt > now }
+        }
+        diskSubtitleCache[key] = DiskSubtitleCacheEntry(urls: results, expiresAt: now.addingTimeInterval(subtitleCacheTTL))
+        cacheLock.unlock()
         return results
     }
 

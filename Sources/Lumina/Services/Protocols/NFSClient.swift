@@ -37,16 +37,14 @@ enum NFSError: LocalizedError {
         case .contextInitFailed:
             return "无法初始化 NFS 客户端上下文"
         case .mountFailed(let msg):
-            if msg.contains("MNT3ERR_ACCES") || msg.contains("Permission denied") || msg.contains("not accepted") {
-                return "NFS 挂载被服务器拒绝（\(msg)）。免挂载用户态 NFS 需要在 NAS 的 NFS 共享权限中开启「允许非特权端口 / insecure」并放行本机局域网 IP。"
-            }
-            return "连接 NFS 共享失败：\(msg)"
+            return ProtocolErrorTranslator.translateNFS(msg, context: "连接 NFS 共享失败")
         case .openDirFailed(let path, let msg):
-            return "打开 NFS 目录失败 (\(path))：\(msg)"
+            let friendly = ProtocolErrorTranslator.translateNFS(msg, context: "打开 NFS 目录失败")
+            return path.isEmpty ? friendly : "\(friendly)（目录：\(path)）"
         case .openFileFailed(let path, let msg):
-            return "打开 NFS 文件失败 (\(path))：\(msg)"
+            return ProtocolErrorTranslator.translateNFS(msg, context: "打开 NFS 文件失败 (\(path))")
         case .readFailed(let msg):
-            return "读取 NFS 数据失败：\(msg)"
+            return ProtocolErrorTranslator.translateNFS(msg, context: "读取 NFS 数据失败")
         }
     }
 }

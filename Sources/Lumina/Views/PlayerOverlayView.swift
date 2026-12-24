@@ -27,6 +27,7 @@ struct PlayerOverlayView: View {
 
     @State private var showHUD = true
     @State private var showStats = false
+    @State private var showRemainingTime = false
     @State private var showSubtitleSearchSheet = false
     @State private var isDraggingScrubber = false
     @State private var dragProgress: Double = 0
@@ -304,9 +305,16 @@ struct PlayerOverlayView: View {
         }
         .onAppear {
             onPlayerReady?(player)
+            player.updateHUDVisibility(hudVisible: showHUD, statsVisible: showStats)
             startPlayback()
             installMonitors()
             revealHUD()
+        }
+        .onChange(of: showHUD) { _, visible in
+            player.updateHUDVisibility(hudVisible: visible, statsVisible: showStats)
+        }
+        .onChange(of: showStats) { _, visible in
+            player.updateHUDVisibility(hudVisible: showHUD, statsVisible: visible)
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
             if player.isPlaying {
@@ -446,6 +454,7 @@ struct PlayerOverlayView: View {
                 .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.8))
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
             .help("调整画质码率 / 软硬解切换 / 缓冲")
 
@@ -471,6 +480,7 @@ struct PlayerOverlayView: View {
                 hudIconPill("waveform")
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
             .help("音轨")
 
@@ -541,6 +551,7 @@ struct PlayerOverlayView: View {
                 hudIconPill("captions.bubble")
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
             .help("字幕")
 
@@ -568,6 +579,7 @@ struct PlayerOverlayView: View {
                     .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.8))
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
             .help("播放倍速")
 
@@ -691,7 +703,7 @@ struct PlayerOverlayView: View {
                                 )
                                 .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
                             }
-                            .position(x: clampedX, y: -(cardH / 2 + 12))
+                            .position(x: clampedX, y: -(cardH / 2 + 22))
                             .allowsHitTesting(false)
                         }
                     }
@@ -733,19 +745,25 @@ struct PlayerOverlayView: View {
                 }
                 .frame(height: 20)
 
-                // Clean Apple TV time row (detailed buffer/transcode telemetry lives in right-click Stats for Nerds)
+                // Clean time row: left = elapsed, right = total duration (click to toggle remaining time)
                 HStack {
                     let displayCur = isDraggingScrubber ? dragProgress * player.duration : player.currentTime
-                    Text("\(formatTime(displayCur)) / \(formatTime(player.duration))")
+                    Text(formatTime(displayCur))
                         .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(.white.opacity(0.88))
+                        .foregroundStyle(.white.opacity(0.9))
 
                     Spacer()
 
                     let remaining = max(0, player.duration - displayCur)
-                    Text("-\(formatTime(remaining))")
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(.white.opacity(0.75))
+                    Button {
+                        showRemainingTime.toggle()
+                    } label: {
+                        Text(showRemainingTime ? "剩余 \(formatTime(remaining))" : formatTime(player.duration))
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击切换总时长 / 剩余时长")
                 }
             }
 

@@ -10,6 +10,11 @@ final class PrivateSpaceTests: XCTestCase {
 
     func testPinValidationAndSetupUnlockChangeAndLock() throws {
         let mgr = PrivateSpaceManager.shared
+        XCTAssertTrue(AppDataPaths.isRunningUnitTests, "Unit tests must run in isolated test mode")
+        XCTAssertFalse(
+            mgr.privateRootDirectory.path.contains("/Library/Application Support/Lumina"),
+            "Unit tests must NEVER touch the real user Application Support directory!"
+        )
         mgr.resetAndEraseSpace()
         XCTAssertFalse(mgr.isConfigured)
         XCTAssertFalse(mgr.isUnlocked)

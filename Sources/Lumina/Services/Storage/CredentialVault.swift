@@ -30,8 +30,7 @@ enum CredentialVault {
     private static let appPepper = "Lumina::macOS::arm64::VaultPepper::2026"
 
     private static var storeDirectory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = base.appendingPathComponent("Lumina", isDirectory: true)
+        let dir = AppDataPaths.baseDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

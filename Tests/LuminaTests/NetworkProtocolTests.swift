@@ -121,6 +121,26 @@ final class NetworkProtocolTests: XCTestCase {
         XCTAssertEqual(AppVersions.databaseSchemaVersion, 5)
     }
 
+    func testProtocolErrorTranslatorHumanReadableMessages() {
+        let logon = ProtocolErrorTranslator.translateSMB("Session setup failed with (0xc000006d) STATUS_LOGON_FAILURE")
+        XCTAssertTrue(logon.contains("用户名或密码不正确"))
+
+        let badShare = ProtocolErrorTranslator.translateSMB("Tree connect failed (0xc00000cc) STATUS_BAD_NETWORK_NAME")
+        XCTAssertTrue(badShare.contains("共享名"))
+
+        let missingSub = ProtocolErrorTranslator.translateSMB("Open dir failed (0xc0000034) STATUS_OBJECT_NAME_NOT_FOUND")
+        XCTAssertTrue(missingSub.contains("子目录"))
+
+        let dav405 = ProtocolErrorTranslator.translateWebDAV(httpCode: 405, raw: "Method Not Allowed")
+        XCTAssertTrue(dav405.contains("不支持 WebDAV"))
+
+        let ftpAuth = ProtocolErrorTranslator.translateFTP(curlCode: 67, raw: "Login denied")
+        XCTAssertTrue(ftpAuth.contains("用户名或密码"))
+
+        let nfsAcc = ProtocolErrorTranslator.translateNFS("MNT3ERR_ACCES Permission denied")
+        XCTAssertTrue(nfsAcc.contains("insecure"))
+    }
+
     // MARK: - Live LAN NAS Integration Verification (Env-Gated; No Hardcoded Credentials)
 
     func testLiveNetworkProtocolsIfConfigured() throws {

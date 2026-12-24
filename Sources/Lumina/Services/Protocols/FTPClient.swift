@@ -26,13 +26,7 @@ enum FTPError: LocalizedError {
         case .initFailed:
             return "无法初始化 FTP/FTPS 客户端"
         case .requestFailed(let code, let msg):
-            if code == 67 {
-                return "FTP/FTPS 登录认证失败，请检查用户名和密码"
-            }
-            if code == 60 || code == 51 {
-                return "FTPS TLS 证书校验失败，请开启「允许局域网自签名证书」"
-            }
-            return "FTP/FTPS 请求失败 (\(code))：\(msg)"
+            return ProtocolErrorTranslator.translateFTP(curlCode: code, raw: msg)
         case .fileNotFound(let path):
             return "未找到远程文件或无法获取大小：\(path)"
         }

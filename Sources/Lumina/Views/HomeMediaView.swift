@@ -63,6 +63,7 @@ struct HomeMediaView: View {
             .padding(.top, 10)
             .padding(.bottom, 48)
         }
+        .scrollIndicators(.hidden)
     }
 
     private struct SectionGroup {

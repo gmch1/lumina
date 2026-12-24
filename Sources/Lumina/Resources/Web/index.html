@@ -43,6 +43,10 @@
 
     <div class="nav-section">媒体库</div>
     <div id="sourceNavList"></div>
+    <button class="nav-item nav-add-btn" id="addSourceSideBtn" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+      <span id="addSourceSideLabel">添加媒体库...</span>
+    </button>
 
     <div class="sidebar-footer">
       <button class="clear-priv-btn" id="clearPrivProgressBtn">清理观看进度</button>
@@ -78,6 +82,10 @@
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
           <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>
         </svg>
+      </button>
+      <button class="add-lib-btn" id="addSourceTopBtn" type="button" title="添加媒体库">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <span id="addSourceTopLabel">添加媒体库</span>
       </button>
     </header>
     <div class="content" id="content"></div>
@@ -245,6 +253,149 @@
       <div></div>
       <button class="pin-key" data-digit="0">0</button>
       <button class="pin-key" id="pinBackspaceBtn">⌫</button>
+    </div>
+  </div>
+</div>
+
+<!-- Card Quick Action Popover Menu -->
+<div class="card-menu" id="cardMenu">
+  <button class="card-menu-item" id="cmPlayStartBtn" type="button">从头播放</button>
+  <button class="card-menu-item" id="cmToggleWatchedBtn" type="button">标记为已观看</button>
+  <button class="card-menu-item" id="cmDetailsBtn" type="button">媒体详情</button>
+</div>
+
+<!-- Sidebar Source Action Menu -->
+<div class="card-menu" id="sourceMenu">
+  <button class="card-menu-item" id="smRescanBtn" type="button">刷新扫描</button>
+  <button class="card-menu-item danger" id="smDeleteBtn" type="button">移除媒体库</button>
+</div>
+
+<!-- Add Media Library Modal (Normal & Private Space) -->
+<div class="info-modal" id="addSourceModal">
+  <div class="add-source-card">
+    <div class="info-head" style="margin-bottom:14px;">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <div class="info-title" id="asModalTitle">添加媒体库</div>
+        <span class="priv-badge" id="asPrivBadge" style="display:none;">隐私空间</span>
+      </div>
+      <button class="pin-close" id="asCloseBtn" style="position:static;" type="button">✕</button>
+    </div>
+
+    <!-- Protocol Segmented Bar -->
+    <div class="proto-bar" id="asProtoBar">
+      <button class="proto-tab active" data-proto="smb" type="button">SMB</button>
+      <button class="proto-tab" data-proto="webdav" type="button">WebDAV</button>
+      <button class="proto-tab" data-proto="local" type="button">本地路径</button>
+      <div class="proto-more-wrap">
+        <button class="proto-tab" id="asMoreProtoBtn" type="button">更多协议 ▾</button>
+        <div class="proto-more-menu" id="asMoreProtoMenu">
+          <button class="card-menu-item" data-more-proto="ftps" type="button">FTPS</button>
+          <button class="card-menu-item" data-more-proto="ftp" type="button">FTP</button>
+          <button class="card-menu-item" data-more-proto="nfs" type="button">NFS</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="as-scroll">
+      <!-- Local Mac Host Path Fields -->
+      <div class="as-section" id="asLocalSection" style="display:none;">
+        <div class="as-sec-title">Mac 主机本地目录</div>
+        <label class="as-label">文件夹绝对路径（必填）</label>
+        <input class="as-input" id="asLocalPath" type="text" placeholder="例如：/Users/用户名/Movies 或 /Volumes/外接硬盘/电影" />
+        <div class="as-hint">填写运行 Lumina 的这台 Mac 上的文件夹路径</div>
+      </div>
+
+      <!-- Remote Protocol Fields -->
+      <div class="as-section" id="asRemoteSection">
+        <div class="as-sec-title">连接地址与认证</div>
+        <label class="as-label">快速粘贴完整地址（可选，自动拆分下方字段）</label>
+        <input class="as-input" id="asQuickUrl" type="text" placeholder="例如：smb://192.168.1.100/download" />
+
+        <div class="as-row-2">
+          <div style="flex:1;">
+            <label class="as-label">主机 / IP（必填）</label>
+            <input class="as-input" id="asHost" type="text" placeholder="例如：192.168.1.100" />
+          </div>
+          <div style="width:92px;">
+            <label class="as-label">端口</label>
+            <input class="as-input" id="asPort" type="text" value="445" placeholder="445" />
+          </div>
+        </div>
+
+        <div class="as-row-2" id="asShareSubRow">
+          <div style="flex:1;" id="asShareWrap">
+            <label class="as-label" id="asShareLabel">共享名（必填）</label>
+            <input class="as-input" id="asShare" type="text" placeholder="仅填共享根名，如 download" />
+          </div>
+          <div style="flex:1;">
+            <label class="as-label" id="asSubpathLabel">子目录（可选）</label>
+            <input class="as-input" id="asSubpath" type="text" placeholder="留空访问根目录，如 Movies" />
+          </div>
+        </div>
+
+        <div class="as-preview" id="asPreview" style="display:none;">
+          <span class="as-preview-k">目标地址</span>
+          <span class="as-preview-v" id="asPreviewText"></span>
+        </div>
+
+        <div class="as-toggles" id="asTlsRow" style="display:none;">
+          <label class="as-check" id="asHttpsWrap">
+            <input type="checkbox" id="asUseTls" checked />
+            <span>使用 HTTPS 加密</span>
+          </label>
+          <label class="as-check" id="asInsecureWrap">
+            <input type="checkbox" id="asAllowInsecure" checked />
+            <span>允许局域网自签名证书</span>
+          </label>
+        </div>
+
+        <div class="as-row-2" id="asAuthRow">
+          <div style="flex:1;">
+            <label class="as-label">用户名</label>
+            <input class="as-input" id="asUsername" type="text" placeholder="NAS 账号（留空尝试访客）" autocomplete="off" />
+          </div>
+          <div style="flex:1;">
+            <label class="as-label">密码</label>
+            <input class="as-input" id="asPassword" type="password" placeholder="输入密码（访客可留空）" autocomplete="new-password" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Classification & Display Name -->
+      <div class="as-section">
+        <div class="as-sec-title">媒体库分类与名称</div>
+        <div class="proto-bar" id="asTypeBar">
+          <button class="proto-tab active" data-ctype="mixed" type="button">混合影视</button>
+          <button class="proto-tab" data-ctype="movies" type="button">电影</button>
+          <button class="proto-tab" data-ctype="shows" type="button">剧集</button>
+          <button class="proto-tab" data-ctype="homeMedia" type="button">家庭视频与照片</button>
+        </div>
+        <label class="as-label" style="margin-top:10px;">显示名称（可选）</label>
+        <input class="as-input" id="asDisplayName" type="text" placeholder="留空则自动命名，如 客厅 NAS" />
+      </div>
+    </div>
+
+    <div class="as-error" id="asError" style="display:none;"></div>
+
+    <div class="btn-row" style="margin-top:14px;justify-content:flex-end;">
+      <button class="btn-secondary" id="asCancelBtn" type="button">取消</button>
+      <button class="btn-primary" id="asSubmitBtn" type="button">连接并添加</button>
+    </div>
+  </div>
+</div>
+
+<!-- Media Details Modal -->
+<div class="info-modal" id="infoModal">
+  <div class="info-card">
+    <div class="info-head">
+      <div class="info-title" id="infoTitle"></div>
+      <button class="pin-close" id="infoCloseBtn" style="position:static;">✕</button>
+    </div>
+    <div class="info-sub" id="infoSub"></div>
+    <div class="info-grid" id="infoGrid"></div>
+    <div class="btn-row" style="margin-top:18px;justify-content:flex-end;">
+      <button class="btn-secondary" id="infoToggleWatchedBtn" type="button">标记为已观看</button>
+      <button class="btn-primary" id="infoPlayBtn" type="button">立即播放</button>
     </div>
   </div>
 </div>

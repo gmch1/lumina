@@ -34,13 +34,14 @@ enum SMBError: LocalizedError {
         case .contextInitFailed:
             return "无法初始化 SMB2 客户端上下文"
         case .connectFailed(let msg):
-            return "连接 SMB 共享失败：\(msg)"
+            return ProtocolErrorTranslator.translateSMB(msg, context: "连接 SMB 共享失败")
         case .openDirFailed(let path, let msg):
-            return "打开目录失败 (\(path))：\(msg)"
+            let friendly = ProtocolErrorTranslator.translateSMB(msg, context: "打开目录失败")
+            return path.isEmpty ? friendly : "\(friendly)（目录：\(path)）"
         case .openFileFailed(let path, let msg):
-            return "打开文件失败 (\(path))：\(msg)"
+            return ProtocolErrorTranslator.translateSMB(msg, context: "打开文件失败 (\(path))")
         case .readFailed(let msg):
-            return "读取 SMB 数据失败：\(msg)"
+            return ProtocolErrorTranslator.translateSMB(msg, context: "读取 SMB 数据失败")
         }
     }
 }

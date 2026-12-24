@@ -1,18 +1,54 @@
 import SwiftUI
 import AppKit
 
-/// Async disk image view with smooth fade-in for cached smart-extracted thumbnails.
+/// Bounded in-memory LRU cache for Normal Space thumbnails so LazyVGrid scrolling
+/// never re-reads or re-decodes JPEGs from SSD (0ms, zero flicker).
+final class ThumbnailMemoryCache: @unchecked Sendable {
+    static let shared = ThumbnailMemoryCache()
+    private let cache = NSCache<NSString, NSImage>()
+
+    private init() {
+        cache.countLimit = 400
+        cache.totalCostLimit = 64 * 1024 * 1024 // 64 MB RAM cap
+    }
+
+    func image(for path: String) -> NSImage? {
+        cache.object(forKey: path as NSString)
+    }
+
+    func store(_ image: NSImage, for path: String) {
+        let rep = image.representations.first
+        let cost = max(1, (rep?.pixelsWide ?? Int(image.size.width)) * (rep?.pixelsHigh ?? Int(image.size.height)) * 4)
+        cache.setObject(image, forKey: path as NSString, cost: cost)
+    }
+
+    func remove(for path: String) {
+        cache.removeObject(forKey: path as NSString)
+    }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
+}
+
+/// Async disk image view with bounded RAM cache and smooth fade-in for cached smart-extracted thumbnails.
 struct LocalThumbnailImage: View {
     let path: String?
     @State private var nsImage: NSImage?
 
+    private var cachedImmediate: NSImage? {
+        guard let path, !path.isEmpty, !path.hasSuffix(".enc") else { return nil }
+        return ThumbnailMemoryCache.shared.image(for: path)
+    }
+
     var body: some View {
+        let activeImage = nsImage ?? cachedImmediate
         Group {
-            if let nsImage {
-                Image(nsImage: nsImage)
+            if let activeImage {
+                Image(nsImage: activeImage)
                     .resizable()
                     .scaledToFill()
-                    .transition(.opacity.animation(.easeOut(duration: 0.25)))
+                    .transition(.opacity.animation(.easeOut(duration: 0.2)))
             } else {
                 LinearGradient(
                     colors: [
@@ -34,11 +70,17 @@ struct LocalThumbnailImage: View {
                 nsImage = nil
                 return
             }
-            let loaded = await Task.detached(priority: .userInitiated) {
+            if !path.hasSuffix(".enc"), let hit = ThumbnailMemoryCache.shared.image(for: path) {
+                nsImage = hit
+                return
+            }
+            let loaded = await Task.detached(priority: .userInitiated) { () -> NSImage? in
                 if path.hasSuffix(".enc") {
                     return PrivateSpaceManager.shared.loadDecryptedThumbnail(at: path)
                 }
-                return NSImage(contentsOfFile: path)
+                guard let img = NSImage(contentsOfFile: path) else { return nil }
+                ThumbnailMemoryCache.shared.store(img, for: path)
+                return img
             }.value
             nsImage = loaded
         }

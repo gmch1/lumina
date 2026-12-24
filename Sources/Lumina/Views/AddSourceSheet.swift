@@ -32,17 +32,32 @@ struct AddSourceSheet: View {
 
     @State private var isTesting = false
     @State private var errorMessage: String?
-    @State private var saveToPrivateSpace = false
-    @State private var showPrivateAuthSheet = false
-    @State private var pendingLocalURL: URL?
-    @State private var pendingRemoteSubmit = false
+
+    private var sheetTitle: String {
+        if editingSource != nil {
+            return library.isPrivateMode ? "编辑隐私媒体库" : "编辑媒体库"
+        }
+        return library.isPrivateMode ? "添加隐私媒体库" : "添加媒体库"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             // Header
-            HStack {
-                Text(editingSource == nil ? "添加媒体库" : "编辑媒体库")
+            HStack(spacing: 10) {
+                Text(sheetTitle)
                     .font(.title2.weight(.semibold))
+                if library.isPrivateMode {
+                    HStack(spacing: 4) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.caption2)
+                        Text("隐私空间")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.indigo.opacity(0.75), in: Capsule())
+                }
                 Spacer()
                 Button {
                     dismiss()
@@ -71,29 +86,9 @@ struct AddSourceSheet: View {
                 remoteFormView
             }
         }
-        .frame(width: 590, height: editingSource?.kind == .local ? 420 : 690)
+        .frame(width: 590, height: editingSource?.kind == .local ? 380 : 665)
         .background(Color(red: 0.09, green: 0.095, blue: 0.115))
-        .sheet(isPresented: $showPrivateAuthSheet) {
-            PrivatePinSheet(
-                mode: PrivateSpaceManager.shared.isConfigured ? .unlock : .setup,
-                onSuccess: {
-                    library.enterPrivateMode()
-                    if let localURL = pendingLocalURL {
-                        pendingLocalURL = nil
-                        library.addLocalSource(url: localURL, name: displayName, contentType: contentType)
-                        dismiss()
-                    } else if pendingRemoteSubmit {
-                        pendingRemoteSubmit = false
-                        executeRemoteSave()
-                    }
-                },
-                onResetSpace: {
-                    library.resetPrivateSpaceCompletely()
-                }
-            )
-        }
         .onAppear {
-            saveToPrivateSpace = library.isPrivateMode
             if let existing = editingSource {
                 selectedKind = existing.kind
                 contentType = existing.contentType
@@ -124,12 +119,12 @@ struct AddSourceSheet: View {
                     Text(kind == .local ? "本地文件夹" : kind.shortBadge)
                         .font(.callout.weight(isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? .white : .white.opacity(0.68))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
                         .background(
                             isSelected ? Color.white.opacity(0.18) : Color.clear,
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                         )
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -149,6 +144,12 @@ struct AddSourceSheet: View {
                     }
                 }
             } label: {
+                Color.clear
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+            .background(
                 HStack(spacing: 4) {
                     Text(isMoreSelected ? selectedKind.shortBadge : "更多协议")
                         .font(.callout.weight(isMoreSelected ? .semibold : .medium))
@@ -156,15 +157,13 @@ struct AddSourceSheet: View {
                         .font(.system(size: 10, weight: .semibold))
                 }
                 .foregroundStyle(isMoreSelected ? .white : .white.opacity(0.68))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(
                     isMoreSelected ? Color.white.opacity(0.18) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                 )
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
+                .allowsHitTesting(false)
+            )
         }
         .padding(3)
         .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -234,37 +233,82 @@ struct AddSourceSheet: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 TextField(
-                    selectedKind == .local ? "留空则使用文件夹名称" : "例如：客厅 NAS（\(selectedKind.shortBadge)）",
+                    selectedKind == .local ? "留空则使用文件夹名称" : "留空则自动命名，如 客厅 NAS（\(selectedKind.shortBadge)）",
                     text: $displayName
                 )
                 .textFieldStyle(.roundedBorder)
-            }
-
-            if editingSource == nil {
-                Divider().opacity(0.18)
-                HStack(spacing: 10) {
-                    Image(systemName: saveToPrivateSpace ? "lock.shield.fill" : "key")
-                        .font(.callout)
-                        .foregroundStyle(saveToPrivateSpace ? Color.indigo : .secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("隐私空间")
-                            .font(.caption.weight(.semibold))
-                        Text("独立加密存储，需 4 位密码访问")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Toggle("", isOn: $saveToPrivateSpace)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .disabled(library.isPrivateMode)
-                }
             }
         }
         .padding(14)
         .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(.white.opacity(0.08), lineWidth: 0.7))
+    }
+
+    /// Normalizes SMB share/subpath when a user enters `/download/Movies` into the Share field,
+    /// and ensures NFS export paths always start with `/`.
+    private var normalizedShareAndSubpath: (share: String, subpath: String) {
+        let rawSub = subpath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
+        switch selectedKind {
+        case .smb:
+            let cleanedShare = shareOrExport
+                .replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            let parts = cleanedShare.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            guard let first = parts.first else { return ("", rawSub) }
+            let extraSub = parts.dropFirst().joined(separator: "/")
+            if !extraSub.isEmpty {
+                let mergedSub = rawSub.isEmpty ? extraSub : "\(extraSub)/\(rawSub)"
+                return (first, mergedSub)
+            }
+            return (first, rawSub)
+        case .nfs:
+            let cleaned = shareOrExport.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.isEmpty { return ("", rawSub) }
+            let withLeading = cleaned.hasPrefix("/") ? cleaned : "/\(cleaned)"
+            let trimmed = withLeading.count > 1 && withLeading.hasSuffix("/") ? String(withLeading.dropLast()) : withLeading
+            return (trimmed, rawSub)
+        default:
+            return ("", rawSub)
+        }
+    }
+
+    private var effectivePortPlaceholder: String {
+        if selectedKind == .webdav {
+            return useTLS ? "5006" : "5005"
+        }
+        return String(selectedKind.defaultPort)
+    }
+
+    private var targetPreviewURL: String? {
+        let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !h.isEmpty else { return nil }
+        let defaultP = selectedKind == .webdav ? (useTLS ? 5006 : 5005) : selectedKind.defaultPort
+        let p = Int(portText.trimmingCharacters(in: .whitespaces)) ?? defaultP
+        let norm = normalizedShareAndSubpath
+        switch selectedKind {
+        case .smb:
+            let portPart = p == 445 ? "" : ":\(p)"
+            let sharePart = norm.share.isEmpty ? "<共享名>" : norm.share
+            let subPart = norm.subpath.isEmpty ? "" : "/\(norm.subpath)"
+            return "smb://\(h)\(portPart)/\(sharePart)\(subPart)"
+        case .webdav:
+            let scheme = useTLS ? "https" : "http"
+            let stdPort = useTLS ? 443 : 80
+            let portPart = p == stdPort ? "" : ":\(p)"
+            let subPart = norm.subpath.isEmpty ? "/" : "/\(norm.subpath)"
+            return "\(scheme)://\(h)\(portPart)\(subPart)"
+        case .ftps, .ftp:
+            let scheme = selectedKind == .ftps ? "ftps" : "ftp"
+            let portPart = p == 21 ? "" : ":\(p)"
+            let subPart = norm.subpath.isEmpty ? "/" : "/\(norm.subpath)"
+            return "\(scheme)://\(h)\(portPart)\(subPart)"
+        case .nfs:
+            let expPart = norm.share.isEmpty ? "/<导出路径>" : norm.share
+            let subPart = norm.subpath.isEmpty ? "" : "/\(norm.subpath)"
+            return "nfs://\(h)\(expPart)\(subPart)"
+        case .local:
+            return nil
+        }
     }
 
     private var remoteFormView: some View {
@@ -284,6 +328,7 @@ struct AddSourceSheet: View {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
                                     ForEach(bonjour.servers) { srv in
+                                        let isPicked = host.trimmingCharacters(in: .whitespaces) == srv.host
                                         Button {
                                             host = srv.host
                                             if selectedKind == .smb {
@@ -292,7 +337,8 @@ struct AddSourceSheet: View {
                                             if displayName.isEmpty { displayName = srv.name }
                                         } label: {
                                             HStack(spacing: 6) {
-                                                Image(systemName: "server.rack")
+                                                Image(systemName: isPicked ? "checkmark.circle.fill" : "server.rack")
+                                                    .foregroundStyle(isPicked ? Color.cyan : .white.opacity(0.75))
                                                 VStack(alignment: .leading, spacing: 1) {
                                                     Text(srv.name).font(.caption.weight(.medium))
                                                     Text(srv.host).font(.caption2).foregroundStyle(.secondary)
@@ -300,7 +346,14 @@ struct AddSourceSheet: View {
                                             }
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 6)
-                                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                                            .background(
+                                                isPicked ? Color.cyan.opacity(0.16) : Color.white.opacity(0.08),
+                                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            )
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .stroke(isPicked ? Color.cyan.opacity(0.65) : Color.white.opacity(0.1), lineWidth: isPicked ? 1.1 : 0.7)
+                                            )
                                         }
                                         .buttonStyle(.plain)
                                     }
@@ -310,7 +363,7 @@ struct AddSourceSheet: View {
                     }
 
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("快速粘贴地址")
+                        Text("快速粘贴完整地址（可选，自动拆分下方字段）")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                         TextField(quickURLPlaceholder, text: $quickURL)
@@ -322,17 +375,22 @@ struct AddSourceSheet: View {
 
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("主机 / IP")
+                            Text("主机 / IP（必填）")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
-                            TextField("192.168.1.100", text: $host)
+                            TextField("例如：192.168.1.100", text: $host)
                                 .textFieldStyle(.roundedBorder)
+                                .onChange(of: host) { _, newValue in
+                                    if newValue.contains("://") {
+                                        parseQuickURL(newValue)
+                                    }
+                                }
                         }
                         VStack(alignment: .leading, spacing: 5) {
                             Text("端口")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
-                            TextField(String(selectedKind.defaultPort), text: $portText)
+                            TextField(effectivePortPlaceholder, text: $portText)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 84)
                         }
@@ -341,48 +399,65 @@ struct AddSourceSheet: View {
                     if selectedKind == .smb {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text("共享名")
+                                Text("共享名（必填）")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                TextField("download", text: $shareOrExport)
+                                TextField("仅填共享根名，如 download", text: $shareOrExport)
                                     .textFieldStyle(.roundedBorder)
                             }
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("子目录（可选）")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                TextField("Movies", text: $subpath)
+                                TextField("留空访问根目录，如 Movies", text: $subpath)
                                     .textFieldStyle(.roundedBorder)
                             }
                         }
                     } else if selectedKind == .nfs {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text("导出路径")
+                                Text("导出路径（必填，以 / 开头）")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                TextField("/fs/1000/nfs", text: $shareOrExport)
+                                TextField("如 /volume1/video 或 /fs/1000/nfs", text: $shareOrExport)
                                     .textFieldStyle(.roundedBorder)
                             }
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("子目录（可选）")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                TextField("download", text: $subpath)
+                                TextField("留空访问导出根目录", text: $subpath)
                                     .textFieldStyle(.roundedBorder)
                             }
                         }
-                        Text("若连接被拒，请在 NAS 中为该 NFS 共享开启 insecure。")
+                        Text("免挂载 NFS 需在 NAS 共享权限中开启 insecure 并放行本机 IP。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     } else {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("子目录（可选）")
+                            Text("远程目录（可选）")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
-                            TextField("download", text: $subpath)
+                            TextField("留空访问根目录，如 /download", text: $subpath)
                                 .textFieldStyle(.roundedBorder)
                         }
+                    }
+
+                    if let preview = targetPreviewURL {
+                        HStack(spacing: 6) {
+                            Text("目标地址")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(preview)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.cyan.opacity(0.92))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
 
                     if selectedKind == .webdav || selectedKind == .ftps {
@@ -412,15 +487,21 @@ struct AddSourceSheet: View {
                                 Text("用户名")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                TextField(selectedKind == .smb ? "留空则访客登录" : "输入账号", text: $username)
-                                    .textFieldStyle(.roundedBorder)
+                                TextField(
+                                    selectedKind == .smb ? "NAS 账号（留空尝试访客）" : "账号（留空则匿名）",
+                                    text: $username
+                                )
+                                .textFieldStyle(.roundedBorder)
                             }
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(editingSource == nil ? "密码" : "新密码")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                SecureField(editingSource == nil ? "输入密码" : "留空不修改", text: $password)
-                                    .textFieldStyle(.roundedBorder)
+                                SecureField(
+                                    editingSource == nil ? "输入密码（访客/匿名可留空）" : "留空则保持原密码不变",
+                                    text: $password
+                                )
+                                .textFieldStyle(.roundedBorder)
                             }
                         }
                     }
@@ -470,6 +551,7 @@ struct AddSourceSheet: View {
             }
             .padding(24)
         }
+        .scrollIndicators(.hidden)
     }
 
     private var canSubmitRemote: Bool {
@@ -563,19 +645,12 @@ struct AddSourceSheet: View {
     }
 
     private func connectAndSaveRemote() {
-        if editingSource == nil && saveToPrivateSpace && !library.isPrivateMode {
-            PrivateSpaceManager.shared.refreshConfiguredState()
-            pendingRemoteSubmit = true
-            showPrivateAuthSheet = true
-            return
-        }
-        executeRemoteSave()
-    }
-
-    private func executeRemoteSave() {
         isTesting = true
         errorMessage = nil
-        let port = Int(portText.trimmingCharacters(in: .whitespaces)) ?? selectedKind.defaultPort
+        let defaultP = selectedKind == .webdav ? (useTLS ? 5006 : 5005) : selectedKind.defaultPort
+        let port = Int(portText.trimmingCharacters(in: .whitespaces)) ?? defaultP
+        let norm = normalizedShareAndSubpath
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
 
         Task {
             do {
@@ -584,10 +659,10 @@ struct AddSourceSheet: View {
                         existing: existing,
                         name: displayName,
                         contentType: contentType,
-                        host: host,
+                        host: cleanHost,
                         port: port,
-                        shareOrExport: shareOrExport,
-                        subpath: subpath,
+                        shareOrExport: norm.share,
+                        subpath: norm.subpath,
                         username: username,
                         password: password,
                         useTLS: useTLS,
@@ -598,10 +673,10 @@ struct AddSourceSheet: View {
                         kind: selectedKind,
                         name: displayName,
                         contentType: contentType,
-                        host: host,
+                        host: cleanHost,
                         port: port,
-                        shareOrExport: shareOrExport,
-                        subpath: subpath,
+                        shareOrExport: norm.share,
+                        subpath: norm.subpath,
                         username: username,
                         password: password,
                         useTLS: useTLS,
@@ -621,16 +696,10 @@ struct AddSourceSheet: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "添加到媒体库"
+        panel.prompt = library.isPrivateMode ? "添加到隐私空间" : "添加到媒体库"
         if panel.runModal() == .OK, let url = panel.url {
-            if saveToPrivateSpace && !library.isPrivateMode {
-                PrivateSpaceManager.shared.refreshConfiguredState()
-                pendingLocalURL = url
-                showPrivateAuthSheet = true
-            } else {
-                library.addLocalSource(url: url, name: displayName, contentType: contentType)
-                dismiss()
-            }
+            library.addLocalSource(url: url, name: displayName, contentType: contentType)
+            dismiss()
         }
     }
 }
