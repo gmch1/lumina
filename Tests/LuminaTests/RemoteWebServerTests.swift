@@ -13,6 +13,29 @@ final class RemoteWebServerTests: XCTestCase {
         }
     }
 
+    func testPowerStatePolicyBlocksSleepAssertionOnBatteryLowPowerAndSleep() {
+        // AC power + normal mode + awake -> allowed
+        XCTAssertTrue(PowerStateMonitor.shouldAllowPreventSleep(
+            isServerRunning: true, userOptIn: true, isOnACPower: true, isLowPowerMode: false, isSystemSleeping: false
+        ))
+        // Battery power -> MUST release sleep assertion to avoid heat/battery drain
+        XCTAssertFalse(PowerStateMonitor.shouldAllowPreventSleep(
+            isServerRunning: true, userOptIn: true, isOnACPower: false, isLowPowerMode: false, isSystemSleeping: false
+        ))
+        // Low Power Mode -> MUST release sleep assertion
+        XCTAssertFalse(PowerStateMonitor.shouldAllowPreventSleep(
+            isServerRunning: true, userOptIn: true, isOnACPower: true, isLowPowerMode: true, isSystemSleeping: false
+        ))
+        // Lid closed / entering sleep -> MUST release sleep assertion
+        XCTAssertFalse(PowerStateMonitor.shouldAllowPreventSleep(
+            isServerRunning: true, userOptIn: true, isOnACPower: true, isLowPowerMode: false, isSystemSleeping: true
+        ))
+        // Background pre-warming policy: allowed only on AC + normal mode + awake
+        XCTAssertTrue(PowerStateMonitor.shouldAllowBackgroundWork(isOnACPower: true, isLowPowerMode: false, isSystemSleeping: false))
+        XCTAssertFalse(PowerStateMonitor.shouldAllowBackgroundWork(isOnACPower: false, isLowPowerMode: false, isSystemSleeping: false))
+        XCTAssertFalse(PowerStateMonitor.shouldAllowBackgroundWork(isOnACPower: true, isLowPowerMode: true, isSystemSleeping: false))
+    }
+
     func testTimelineFixHiddenFromUserQualityMenu() {
         XCTAssertFalse(PlaybackQuality.userSelectableCases.contains(.timelineFix))
         XCTAssertTrue(PlaybackQuality.userSelectableCases.contains(.original))
@@ -79,11 +102,12 @@ final class RemoteWebServerTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTAssertTrue(server.isRunning)
-        XCTAssertTrue(server.isPreventingSleep, "PreventUserIdleSystemSleep assertion should be active when running & enabled")
+        let expectedSleepAssertion = PowerStateMonitor.shared.isOnACPower && !PowerStateMonitor.shared.isLowPowerMode
+        XCTAssertEqual(server.isPreventingSleep, expectedSleepAssertion, "Sleep assertion should match AC/normal power policy")
         server.preventSystemSleep = false
         XCTAssertFalse(server.isPreventingSleep, "Disabling preventSystemSleep should immediately release IOPMAssertion")
         server.preventSystemSleep = true
-        XCTAssertTrue(server.isPreventingSleep)
+        XCTAssertEqual(server.isPreventingSleep, expectedSleepAssertion)
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]

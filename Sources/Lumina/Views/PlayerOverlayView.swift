@@ -302,6 +302,11 @@ struct PlayerOverlayView: View {
             installMonitors()
             revealHUD()
         }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
+            if player.isPlaying {
+                player.pause()
+            }
+        }
         .onChange(of: item.id) { _, _ in
             selectedQuality = item.needsTimelineFix ? .timelineFix : .original
             cancelUpNext()

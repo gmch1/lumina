@@ -122,7 +122,7 @@ final class SMBStreamingServer {
     private let registryLock = NSLock()
     private var targets: [UUID: StreamTarget] = [:]
     private var transcodeTelemetry: [UUID: TranscodeTelemetry] = [:]
-    private var activePrivateProcesses: [UUID: Process] = [:]
+    private var activeTranscodeProcesses: [UUID: (process: Process, isPrivate: Bool)] = [:]
     private let throughputLock = NSLock()
     private var recentBytesWindow: [(Date, Int)] = []
 
@@ -240,14 +240,41 @@ final class SMBStreamingServer {
             targets.removeValue(forKey: id)
             transcodeTelemetry.removeValue(forKey: id)
         }
-        let procs = Array(activePrivateProcesses.values)
-        activePrivateProcesses.removeAll()
+        let procs = activeTranscodeProcesses.values.filter(\.isPrivate).map(\.process)
+        activeTranscodeProcesses = activeTranscodeProcesses.filter { !$0.value.isPrivate }
         registryLock.unlock()
 
         for proc in procs where proc.isRunning {
             proc.terminate()
         }
         purgePrivateSMBHandles()
+    }
+
+    /// Immediately terminates all local ffmpeg transcoders and closes all pooled SMB2 handles on Mac sleep/lid-close.
+    func suspendForSystemSleep() {
+        registryLock.lock()
+        let procs = activeTranscodeProcesses.values.map(\.process)
+        activeTranscodeProcesses.removeAll()
+        for key in transcodeTelemetry.keys {
+            transcodeTelemetry[key]?.isActive = false
+        }
+        registryLock.unlock()
+
+        for proc in procs where proc.isRunning {
+            proc.terminate()
+        }
+        purgeAllSMBHandles()
+    }
+
+    private func purgeAllSMBHandles() {
+        var toClose: [SMBReadHandle] = []
+        smbPoolLock.lock()
+        for list in smbHandlePool.values {
+            toClose.append(contentsOf: list.map(\.handle))
+        }
+        smbHandlePool.removeAll()
+        smbPoolLock.unlock()
+        for h in toClose { h.close() }
     }
 
     private func smbPoolKey(config: SMBConfig, relativePath: String, isPrivate: Bool) -> String {
@@ -1289,11 +1316,9 @@ final class SMBStreamingServer {
         let procId = UUID()
         do {
             try process.run()
-            if isPrivateTarget {
-                registryLock.lock()
-                activePrivateProcesses[procId] = process
-                registryLock.unlock()
-            }
+            registryLock.lock()
+            activeTranscodeProcesses[procId] = (process, isPrivateTarget)
+            registryLock.unlock()
         } catch {
             if !isPrivateTarget {
                 print("[SMBBridge] Failed to launch transcoder: \(error)")
@@ -1342,11 +1367,9 @@ final class SMBStreamingServer {
             if process.isRunning {
                 process.terminate()
             }
-            if isPrivateTarget {
-                self?.registryLock.lock()
-                self?.activePrivateProcesses.removeValue(forKey: procId)
-                self?.registryLock.unlock()
-            }
+            self?.registryLock.lock()
+            self?.activeTranscodeProcesses.removeValue(forKey: procId)
+            self?.registryLock.unlock()
             try? pipe.fileHandleForReading.close()
             try? progressPipe.fileHandleForReading.close()
             self?.updateTranscodeTelemetry(itemId: itemId) { $0.isActive = false }

@@ -99,6 +99,30 @@ final class SeekThumbnailService: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Cancels all background timeline pre-warming (e.g. when MacBook switches to battery or Low Power Mode).
+    func stopAllPrewarms() {
+        lock.lock()
+        prewarmTokens.removeAll()
+        let bgProcs = Array(activeBackgroundProcByItem.values)
+        activeBackgroundProcByItem.removeAll()
+        lock.unlock()
+        for p in bgProcs where p.isRunning { p.terminate() }
+    }
+
+    /// Immediately stops all background and interactive thumbnail extraction on system sleep / lid close.
+    func suspendAllActivity() {
+        lock.lock()
+        prewarmTokens.removeAll()
+        var toTerminate: [Process] = Array(activeBackgroundProcByItem.values)
+        activeBackgroundProcByItem.removeAll()
+        for procs in activeInteractiveProcsByItem.values {
+            toTerminate.append(contentsOf: procs)
+        }
+        activeInteractiveProcsByItem.removeAll()
+        lock.unlock()
+        for p in toTerminate where p.isRunning { p.terminate() }
+    }
+
     func cachedJPEG(itemId: UUID, bucketSeconds: Int, isPrivate: Bool) -> Data? {
         let key = cacheKey(itemId: itemId, bucket: bucketSeconds, isPrivate: isPrivate)
         let cache = isPrivate ? privateCache : normalCache
@@ -106,9 +130,9 @@ final class SeekThumbnailService: @unchecked Sendable {
     }
 
     /// Gently pre-warms 12 evenly-spaced timeline keyframes in RAM at `.background` QoS.
-    /// Yields automatically whenever an interactive hover request is running, and never touches disk.
+    /// Automatically skipped on MacBook battery power / Low Power Mode to save energy and avoid heat.
     func prewarmTimeline(itemId: UUID, input: String, duration: Double, isPrivate: Bool) {
-        guard duration >= 30 else { return }
+        guard duration >= 30, PowerStateMonitor.canRunBackgroundWorkNow else { return }
         let itemKey = (isPrivate ? "prv:" : "pub:") + itemId.uuidString
         let runToken = UUID()
 

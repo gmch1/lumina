@@ -128,6 +128,8 @@ final class RemoteWebServer: ObservableObject {
     private let transcoderRegistry = RemoteProcessRegistry()
     private let privateTranscoderRegistry = RemoteProcessRegistry()
     private var sleepAssertionID: IOPMAssertionID = 0
+    private var wasRunningBeforeSleep = false
+    private var wakeResumeTask: Task<Void, Never>?
     /// In-memory per-browser-tab session tokens for Web Private Space (never persisted to disk).
     private var privateSessionTokens: Set<String> = []
     private var webPrivateDatabase: DatabaseManager?
@@ -156,6 +158,8 @@ final class RemoteWebServer: ObservableObject {
             self.allowWebPrivateAccess = UserDefaults.standard.bool(forKey: Self.allowWebPrivateKey)
         }
         self.lanAddresses = NetworkInterfaceHelper.activeLANIPv4Addresses()
+        // Activate macOS AC/Battery + Low Power + Lid-Close/Sleep monitoring immediately
+        _ = PowerStateMonitor.shared
     }
 
     func attach(library: LibraryManager) {
@@ -254,12 +258,57 @@ final class RemoteWebServer: ObservableObject {
     }
 
     func stop() {
+        wakeResumeTask?.cancel()
+        wakeResumeTask = nil
+        wasRunningBeforeSleep = false
         listener?.cancel()
         listener = nil
         isRunning = false
         syncSleepAssertion()
         revokeAllPrivateSessions()
         transcoderRegistry.terminateAll()
+    }
+
+    /// Reacts to AC <-> Battery or macOS Low Power Mode changes in real time.
+    func handlePowerStateChanged() {
+        syncSleepAssertion()
+    }
+
+    /// Invoked immediately on `NSWorkspace.willSleepNotification` (MacBook lid close or system sleep).
+    /// Releases sleep assertion, stops all active transcoders, and pauses the HTTP listener cleanly so
+    /// the laptop sleeps cool with zero dark-wake battery drain.
+    func handleSystemWillSleep() {
+        wakeResumeTask?.cancel()
+        wakeResumeTask = nil
+        wasRunningBeforeSleep = isRunning || isEnabledPreference
+        // Release sleep assertion first so macOS can sleep with zero resistance
+        releaseSleepAssertion()
+        // Terminate all active normal & private ffmpeg transcoders immediately
+        transcoderRegistry.terminateAll()
+        privateTranscoderRegistry.terminateAll()
+        // Pause listener cleanly while sleeping (user preference stays intact for wake resume)
+        listener?.cancel()
+        listener = nil
+        isRunning = false
+    }
+
+    /// Invoked on `NSWorkspace.didWakeNotification` (MacBook lid reopened / system awake).
+    /// Waits briefly for Wi-Fi to re-associate, refreshes LAN IPv4 addresses, and resumes if enabled.
+    func handleSystemDidWake() {
+        let shouldResume = wasRunningBeforeSleep && isEnabledPreference
+        wasRunningBeforeSleep = false
+        wakeResumeTask?.cancel()
+        wakeResumeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.refreshAddresses()
+            if shouldResume && !self.isRunning && self.isEnabledPreference {
+                let validPort = (1024...65535).contains(self.configuredPort) ? UInt16(self.configuredPort) : 8096
+                self.start(port: validPort)
+            } else {
+                self.syncSleepAssertion()
+            }
+        }
     }
 
     /// Immediately revokes all browser Private Space sessions, kills private web transcoders, and closes web private DB handle.
@@ -274,14 +323,29 @@ final class RemoteWebServer: ObservableObject {
         }
     }
 
-    /// Holds `PreventUserIdleSystemSleep` while Remote Mode is running and user opted in.
-    /// Allows the display to dim/turn off normally while keeping CPU + network awake for LAN browsers.
+    private func releaseSleepAssertion() {
+        if sleepAssertionID != 0 {
+            IOPMAssertionRelease(sleepAssertionID)
+            sleepAssertionID = 0
+        }
+        isPreventingSleep = false
+    }
+
+    /// Holds `PreventUserIdleSystemSleep` ONLY when running, opted in, on AC power, not in Low Power Mode, and not sleeping.
+    /// Automatically releases on MacBook battery power or lid-close sleep so the Mac never overheats or drains battery.
     private func syncSleepAssertion() {
-        let shouldHold = isRunning && preventSystemSleep
+        let power = PowerStateMonitor.shared
+        let shouldHold = PowerStateMonitor.shouldAllowPreventSleep(
+            isServerRunning: isRunning,
+            userOptIn: preventSystemSleep,
+            isOnACPower: power.isOnACPower,
+            isLowPowerMode: power.isLowPowerMode,
+            isSystemSleeping: power.isSystemSleeping
+        )
         if shouldHold {
             guard sleepAssertionID == 0 else { return }
             var id: IOPMAssertionID = 0
-            let reason = "Lumina 局域网远程访问服务运行中" as CFString
+            let reason = "Lumina 局域网网页服务运行中（插电模式）" as CFString
             let rc = IOPMAssertionCreateWithName(
                 kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -293,11 +357,7 @@ final class RemoteWebServer: ObservableObject {
                 isPreventingSleep = true
             }
         } else {
-            if sleepAssertionID != 0 {
-                IOPMAssertionRelease(sleepAssertionID)
-                sleepAssertionID = 0
-            }
-            isPreventingSleep = false
+            releaseSleepAssertion()
         }
     }
 

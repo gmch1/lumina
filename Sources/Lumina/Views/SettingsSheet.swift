@@ -4,6 +4,7 @@ import AppKit
 struct SettingsSheet: View {
     @EnvironmentObject private var library: LibraryManager
     @ObservedObject private var remoteServer = RemoteWebServer.shared
+    @ObservedObject private var powerMonitor = PowerStateMonitor.shared
     @Environment(\.dismiss) private var dismiss
 
     enum SettingsTab: String, CaseIterable, Identifiable {
@@ -199,6 +200,13 @@ struct SettingsSheet: View {
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 2)
                                         .background(Color.cyan.opacity(0.16), in: Capsule())
+                                } else if remoteServer.preventSystemSleep && (!powerMonitor.isOnACPower || powerMonitor.isLowPowerMode) {
+                                    Text(powerMonitor.isLowPowerMode ? "低电量" : "电池模式")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Color.orange.opacity(0.16), in: Capsule())
                                 }
                             }
                         }
@@ -224,9 +232,9 @@ struct SettingsSheet: View {
 
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("阻止系统休眠")
+                        Text("插电时阻止系统休眠")
                             .font(.callout.weight(.medium))
-                        Text("允许熄屏，仅保持网络在线")
+                        Text("使用电池、低电量或合盖睡眠时自动恢复休眠并停止转码")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

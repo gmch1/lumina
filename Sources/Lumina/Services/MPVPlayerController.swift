@@ -600,6 +600,13 @@ final class MPVPlayerController: ObservableObject {
         }
     }
 
+    func pause() {
+        mpvQueue.async { [weak self] in
+            guard let self, self.mpv != nil, !self.isShuttingDown else { return }
+            self.setFlagProperty("pause", true)
+        }
+    }
+
     func togglePlayPause() {
         mpvQueue.async { [weak self] in
             guard let self, let mpv = self.mpv, !self.isShuttingDown else { return }
