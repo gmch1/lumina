@@ -939,7 +939,7 @@ enum RemoteWebUI {
       </div>
       <div>
         <div class="brand-title">Lumina</div>
-        <div class="brand-sub" id="serverHostSub">局域网网页端</div>
+        <div class="brand-sub" id="serverHostSub"></div>
       </div>
     </div>
 
@@ -968,8 +968,6 @@ enum RemoteWebUI {
     <div id="sourceNavList"></div>
 
     <div class="sidebar-footer">
-      <div><span class="status-dot"></span>Mac 硬件转码服务在线</div>
-      <div id="serverVersionLine">Lumina Remote (IPv4)</div>
       <button class="clear-priv-btn" id="clearPrivProgressBtn">清理观看进度</button>
     </div>
   </aside>
@@ -1013,7 +1011,7 @@ enum RemoteWebUI {
 
     <div class="player-loading" id="playerLoading">
       <div class="spinner"></div>
-      <span id="playerLoadingText">正在由 Mac 硬件实时转码加载...</span>
+      <span id="playerLoadingText">正在加载...</span>
     </div>
 
     <div class="autoplay-gate" id="autoplayGate">
@@ -1084,7 +1082,6 @@ enum RemoteWebUI {
         </div>
 
         <div class="ctrl-group">
-          <span class="stream-hint" id="streamModeHint">原画</span>
           <button class="ctrl-icon-btn" id="nextEpBtn" style="display:none;" title="下一集">
             <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zm10-12v12h2V6h-2z"/></svg>
           </button>
@@ -1117,14 +1114,14 @@ enum RemoteWebUI {
       </svg>
     </div>
     <div class="pin-title" id="pinTitle">解锁隐私空间</div>
-    <div class="pin-sub" id="pinSub">输入 4 位数字密码进入独立隐私空间，关闭浏览器标签页自动锁定</div>
+    <div class="pin-sub" id="pinSub">输入 4 位密码</div>
     <div class="pin-dots" id="pinDots">
       <div class="pin-box"></div>
       <div class="pin-box"></div>
       <div class="pin-box"></div>
       <div class="pin-box"></div>
     </div>
-    <div class="pin-msg muted" id="pinMsg">直接用键盘输入 4 位数字即可自动提交</div>
+    <div class="pin-msg muted" id="pinMsg"></div>
     <div class="pin-pad" id="pinPad">
       <button class="pin-key" data-digit="1">1</button>
       <button class="pin-key" data-digit="2">2</button>
@@ -1324,11 +1321,11 @@ enum RemoteWebUI {
     const webPrivOn = state.info?.webPrivateEnabled !== false;
     $('privateKeyBtn').style.display = (!state.isPrivate && webPrivOn) ? 'grid' : 'none';
     $('privateLockBtn').style.display = state.isPrivate ? 'inline-flex' : 'none';
-    $('clearPrivProgressBtn').textContent = state.isPrivate ? '一键清理隐私观看进度' : '清理观看进度';
+    $('clearPrivProgressBtn').textContent = state.isPrivate ? '清理隐私进度' : '清理观看进度';
     if (state.info) {
       $('serverHostSub').textContent = state.isPrivate
-        ? '隐私空间 · 独立加密'
-        : `${state.info.hostName} · 局域网服务`;
+        ? '隐私空间'
+        : (state.info.hostName || '');
     }
   }
 
@@ -1355,7 +1352,6 @@ enum RemoteWebUI {
     }
 
     updateSpaceChrome();
-    $('serverVersionLine').textContent = `Lumina v${state.info.version} · IPv4 :${state.info.port}`;
     $('countMovies').textContent = (state.lib.movies || []).length;
     $('countShows').textContent = (state.lib.series || []).length;
     $('countHomeMedia').textContent = (state.lib.homeMedia || []).length;
@@ -1538,8 +1534,8 @@ enum RemoteWebUI {
         html += `<div class="section"><div class="section-head"><h2>最近添加</h2><span class="section-count">${lib.recentlyAdded.length}</span></div><div class="shelf">${lib.recentlyAdded.map(mediaCardHTML).join('')}</div></div>`;
       }
       container.innerHTML = html || (state.isPrivate
-        ? `<div class="empty">隐私空间已解锁，当前暂无视频。<br><span style="font-size:13px;opacity:0.7;">请在 Mac 端 Lumina 中添加隐私媒体库。</span></div>`
-        : `<div class="empty">Mac 端媒体库暂无视频，请在 Lumina 应用中添加媒体库。</div>`);
+        ? `<div class="empty">隐私空间暂无内容</div>`
+        : `<div class="empty">暂无媒体内容</div>`);
       bindCards(container);
     } else if (state.nav === 'movies') {
       $('pageTitle').textContent = '电影';
@@ -1672,21 +1668,8 @@ enum RemoteWebUI {
     state.streamOffset = useDirect ? 0 : Math.max(0, seconds);
 
     if (!silentLoading || !$('seekBlurBackdrop').classList.contains('show')) {
+      $('playerLoadingText').textContent = '正在加载...';
       $('playerLoading').classList.add('show');
-    }
-    if (useDirect) {
-      $('playerLoadingText').textContent = '正在加载原画流...';
-      $('streamModeHint').textContent = '原画直连';
-    } else if (useRemux) {
-      $('playerLoadingText').textContent = '正在无损封装原画视频流...';
-      $('streamModeHint').textContent = '原画无损封装';
-    } else if (q === 'original') {
-      $('playerLoadingText').textContent = '正在由 Mac 硬件无损高码转码...';
-      $('streamModeHint').textContent = '原画 · Mac 硬件转码';
-    } else {
-      const labelMap = { '1080p_12m': '1080p 12M', '1080p_6m': '1080p 6M', '720p_3m': '720p 3M', '480p_1.5m': '480p 1.5M' };
-      $('playerLoadingText').textContent = '正在由 Mac 硬件实时转码...';
-      $('streamModeHint').textContent = `${labelMap[q] || q} · Mac 硬件转码`;
     }
 
     // Remove existing text tracks
@@ -2141,9 +2124,9 @@ enum RemoteWebUI {
       if (pinState.cooldown <= 0) {
         clearInterval(pinState.timer);
         pinState.cooldown = 0;
-        setPinMessage('直接用键盘输入 4 位数字即可自动提交', false);
+        setPinMessage('', false);
       } else {
-        setPinMessage(`尝试次数过多，请等待 ${pinState.cooldown} 秒后再试`, true);
+        setPinMessage(`请等待 ${pinState.cooldown} 秒后重试`, true);
       }
       renderPinUI();
     }, 1000);
@@ -2161,17 +2144,15 @@ enum RemoteWebUI {
       const st = await res.json();
       pinState.mode = st.configured ? 'unlock' : 'setup';
       $('pinTitle').textContent = st.configured ? '解锁隐私空间' : '启用隐私空间';
-      $('pinSub').textContent = st.configured
-        ? '输入 4 位数字密码进入独立隐私空间，关闭浏览器标签页自动锁定'
-        : '首次启用请设置 4 位数字密码，隐私库数据与封面独立加密存储';
+      $('pinSub').textContent = st.configured ? '输入 4 位密码' : '设置 4 位数字密码';
       if (st.cooldownSeconds > 0) {
         startPinCooldown(st.cooldownSeconds);
       } else {
-        setPinMessage('直接用键盘输入 4 位数字即可自动提交', false);
+        setPinMessage('', false);
       }
     } catch {
       pinState.mode = 'unlock';
-      setPinMessage('直接用键盘输入 4 位数字即可自动提交', false);
+      setPinMessage('', false);
     }
     pinState.open = true;
     $('pinModal').classList.add('open');
@@ -2201,8 +2182,8 @@ enum RemoteWebUI {
         pinState.firstPin = entered;
         pinState.digits = '';
         pinState.step = 1;
-        $('pinTitle').textContent = '确认 4 位数字密码';
-        $('pinSub').textContent = '请再次输入相同的 4 位数字密码';
+        $('pinTitle').textContent = '确认密码';
+        $('pinSub').textContent = '再次输入以确认';
         renderPinUI();
         return;
       }

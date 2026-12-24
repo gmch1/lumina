@@ -50,15 +50,8 @@ struct SettingsSheet: View {
         VStack(spacing: 0) {
             // Header
             HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(library.isPrivateMode ? "隐私空间偏好设置" : "偏好设置")
-                        .font(.title2.weight(.semibold))
-                    Text(library.isPrivateMode
-                         ? "仅管理当前隐私空间的独立加密存储、观看进度与 4 位密码"
-                         : "管理局域网网页服务、本地缓存、在线字幕源与端侧安全")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Text(library.isPrivateMode ? "隐私空间设置" : "偏好设置")
+                    .font(.title2.weight(.semibold))
                 Spacer()
                 Button {
                     dismiss()
@@ -70,7 +63,7 @@ struct SettingsSheet: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 24)
-            .padding(.top, 22)
+            .padding(.top, 20)
             .padding(.bottom, 14)
 
             Picker("", selection: $selectedTab) {
@@ -116,7 +109,7 @@ struct SettingsSheet: View {
                 .padding(24)
             }
         }
-        .frame(width: 590, height: 590)
+        .frame(width: 560, height: 500)
         .background(Color(red: 0.085, green: 0.09, blue: 0.11))
         .onAppear {
             if library.isPrivateMode && selectedTab == .remote {
@@ -193,7 +186,7 @@ struct SettingsSheet: View {
                             Text("局域网网页服务")
                                 .font(.headline)
                             if remoteServer.isRunning {
-                                Text("运行中 · IPv4")
+                                Text("运行中")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.black)
                                     .padding(.horizontal, 7)
@@ -209,7 +202,7 @@ struct SettingsSheet: View {
                                 }
                             }
                         }
-                        Text("开启后，局域网内的 Windows 电脑、平板或手机无需安装客户端，直接打开浏览器即可浏览与播放本机影视库。")
+                        Text("允许同局域网设备通过浏览器直接观影（仅 IPv4）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -220,7 +213,7 @@ struct SettingsSheet: View {
                         get: { remoteServer.isEnabledPreference },
                         set: { enabled in
                             remoteServer.setEnabled(enabled)
-                            feedbackMessage = enabled ? "局域网网页服务已开启（仅监听 IPv4）" : "局域网网页服务已关闭"
+                            feedbackMessage = enabled ? "网页服务已开启" : "网页服务已关闭"
                         }
                     ))
                     .labelsHidden()
@@ -231,9 +224,9 @@ struct SettingsSheet: View {
 
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("服务运行时阻止 Mac 空闲休眠")
+                        Text("阻止系统休眠")
                             .font(.callout.weight(.medium))
-                        Text("允许屏幕正常熄屏省电，仅保持系统与网络在线，避免其他设备观影中途断连（关闭网页服务或退出应用即自动恢复休眠）。")
+                        Text("允许熄屏，仅保持网络在线")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -248,9 +241,9 @@ struct SettingsSheet: View {
 
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("允许网页端通过 4 位密码解锁隐私空间")
+                        Text("允许网页端解锁隐私空间")
                             .font(.callout.weight(.medium))
-                        Text("浏览器端通过右上角钥匙图标输入 4 位密码进入，会话仅保存在当前标签页内存，关闭浏览器重进自动重新锁定。")
+                        Text("需 4 位密码，关闭浏览器后自动锁定")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -264,18 +257,18 @@ struct SettingsSheet: View {
                 Divider().opacity(0.2)
 
                 HStack(spacing: 12) {
-                    Text("服务端口 (IPv4)")
+                    Text("端口")
                         .font(.callout.weight(.medium))
                     TextField("8096", text: $remotePortText)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 92)
-                    Button("应用端口") {
+                        .frame(width: 84)
+                    Button("应用") {
                         let parsed = Int(remotePortText.trimmingCharacters(in: .whitespaces)) ?? 8096
                         let clamped = min(max(parsed, 1024), 65535)
                         remotePortText = "\(clamped)"
                         remoteServer.configuredPort = clamped
                         remoteServer.restartWithConfiguredPort()
-                        feedbackMessage = "网页服务端口已更新为 \(clamped)"
+                        feedbackMessage = "端口已更新为 \(clamped)"
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -285,7 +278,7 @@ struct SettingsSheet: View {
                     Button {
                         remoteServer.refreshAddresses()
                     } label: {
-                        Label("刷新 IP", systemImage: "arrow.clockwise")
+                        Label("刷新", systemImage: "arrow.clockwise")
                             .font(.caption)
                     }
                     .buttonStyle(.bordered)
@@ -312,12 +305,12 @@ struct SettingsSheet: View {
             // Active LAN IPv4 URLs
             if remoteServer.isRunning {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("访问地址（在同局域网设备的浏览器中打开）")
+                    Text("访问地址")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
 
                     if remoteServer.lanAddresses.isEmpty {
-                        Text("未检测到活跃的局域网 IPv4 网卡，请检查 Wi-Fi 或以太网连接。")
+                        Text("未检测到局域网 IPv4 地址")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(12)
@@ -337,7 +330,7 @@ struct SettingsSheet: View {
                                         .textSelection(.enabled)
                                 }
                                 Spacer()
-                                Button("复制地址") {
+                                Button("复制") {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(urlStr, forType: .string)
                                     feedbackMessage = "已复制 \(urlStr)"
@@ -345,7 +338,7 @@ struct SettingsSheet: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
 
-                                Button("打开网页") {
+                                Button("打开") {
                                     if let u = URL(string: urlStr) {
                                         NSWorkspace.shared.open(u)
                                     }
@@ -359,17 +352,6 @@ struct SettingsSheet: View {
                     }
                 }
             }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Label("说明与范围", systemImage: "info.circle")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                bulletRow("仅监听本机 IPv4 地址（不开启 IPv6），适合家庭与办公内网跨设备观影")
-                bulletRow("普通影视库免登录直接访问；隐私空间在网页端同样需要 4 位数字密码单独解锁，各浏览器会话互相隔离，关闭浏览器自动锁定")
-                bulletRow("浏览器无法直接解码的 MKV / HEVC / DTS 片源将自动由本机 Apple Silicon 硬件无损封装或实时转码，观看进度与 Mac 端双向同步")
-            }
-            .padding(16)
-            .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
     }
 
@@ -388,27 +370,27 @@ struct SettingsSheet: View {
                 }
 
                 storageRow(
-                    title: "封面缩略图缓存",
+                    title: "封面缓存",
                     detail: stats.orphanThumbnailCount > 0
-                        ? "\(stats.thumbnailCount) 张（含 \(stats.orphanThumbnailCount) 张可清理冗余图）"
-                        : "\(stats.thumbnailCount) 张（全部有效）",
+                        ? "\(stats.thumbnailCount) 张 · \(stats.orphanThumbnailCount) 张可清理"
+                        : "\(stats.thumbnailCount) 张",
                     size: StorageStats.format(stats.thumbnailBytes)
                 )
                 storageRow(
-                    title: "临时外挂字幕缓存",
-                    detail: "\(stats.tempSubtitleCount) 个临时转码副本（清理时自动释放）",
+                    title: "临时字幕",
+                    detail: "\(stats.tempSubtitleCount) 个",
                     size: StorageStats.format(stats.tempSubtitleBytes)
                 )
                 storageRow(
-                    title: "已保存字幕（在线下载 / 本地导入）",
-                    detail: "\(stats.savedSubtitleCount) 个（常规清理不会误删）",
+                    title: "已保存字幕",
+                    detail: "\(stats.savedSubtitleCount) 个",
                     size: StorageStats.format(stats.savedSubtitleBytes)
                 )
                 storageRow(
-                    title: "加密索引数据库 (SQLite WAL)",
+                    title: "索引数据库",
                     detail: photoCount > 0
-                        ? "\(library.sources.count) 个媒体库 · \(videoCount) 视频 · \(photoCount) 照片"
-                        : "\(library.sources.count) 个媒体库 · \(videoCount) 个视频",
+                        ? "\(library.sources.count) 个库 · \(videoCount) 视频 · \(photoCount) 照片"
+                        : "\(library.sources.count) 个库 · \(videoCount) 视频",
                     size: StorageStats.format(stats.databaseBytes)
                 )
             }
@@ -423,21 +405,21 @@ struct SettingsSheet: View {
 
                 actionRow(
                     icon: "sparkles",
-                    title: "一键清理冗余并压缩数据库（推荐）",
-                    subtitle: "清理孤儿封面图与临时字幕副本并执行 VACUUM，保留有效封面、已下载字幕与播放进度",
-                    buttonTitle: "立即清理",
+                    title: "清理冗余缓存",
+                    subtitle: "清理无效封面与临时字幕，并压缩数据库",
+                    buttonTitle: "清理",
                     prominent: true
                 ) {
                     let res = StorageManager.pruneOrphansAndOptimize(clearSubtitles: true, database: library.activeDatabase)
                     refreshStats()
-                    feedbackMessage = "已清理 \(res.removedFiles) 个冗余文件（释放 \(StorageStats.format(res.freedBytes))）并完成数据库压缩"
+                    feedbackMessage = "已清理 \(res.removedFiles) 个文件（释放 \(StorageStats.format(res.freedBytes))）"
                 }
 
                 actionRow(
                     icon: "photo.on.rectangle.angled",
-                    title: library.isPrivateMode ? "清空隐私空间加密封面缓存" : "清空全部封面缩略图缓存",
-                    subtitle: "删除所有本地封面图，并在后台按需重新抽帧生成",
-                    buttonTitle: "清空封面",
+                    title: "清空封面缓存",
+                    subtitle: "清空后按需在后台重新生成",
+                    buttonTitle: "清空",
                     prominent: false
                 ) {
                     confirmClearThumbnails = true
@@ -445,11 +427,9 @@ struct SettingsSheet: View {
 
                 actionRow(
                     icon: "clock.arrow.circlepath",
-                    title: library.isPrivateMode ? "一键清理隐私空间观看进度" : "清除全部观看历史与断点进度",
-                    subtitle: library.isPrivateMode
-                        ? "仅清除隐私空间内的播放进度与已看状态，保留媒体库和封面（不影响普通空间）"
-                        : "清除已加密的播放进度与已看状态，保留媒体库与封面",
-                    buttonTitle: library.isPrivateMode ? "一键清理" : "清除记录",
+                    title: library.isPrivateMode ? "清理隐私观看进度" : "清理观看进度",
+                    subtitle: "清除断点与已看状态，保留媒体库",
+                    buttonTitle: "清理",
                     prominent: false
                 ) {
                     confirmClearHistory = true
@@ -463,34 +443,34 @@ struct SettingsSheet: View {
     private var subtitlesTabView: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 12) {
-                Label("在线字幕接口配置", systemImage: "captions.bubble")
+                Label("在线字幕接口", systemImage: "captions.bubble")
                     .font(.headline)
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("OpenSubtitles API Key（国际影视 · 支持 64KB 文件哈希精准匹配）")
+                    Text("OpenSubtitles API Key")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    SecureField("选填，免费申请自 opensubtitles.com", text: $openSubtitlesKey)
+                    SecureField("opensubtitles.com（选填）", text: $openSubtitlesKey)
                         .textFieldStyle(.roundedBorder)
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("伪射手 Assrt Token（中文双语 · 特效 ASS 字幕）")
+                    Text("伪射手 Assrt Token")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    SecureField("选填，免费申请自 assrt.net", text: $assrtToken)
+                    SecureField("assrt.net（选填）", text: $assrtToken)
                         .textFieldStyle(.roundedBorder)
                 }
 
                 HStack {
-                    Text("API Key 经硬件绑定 AES-256-GCM 加密后仅保存在本机")
+                    Text("仅加密保存在本机")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("保存配置") {
+                    Button("保存") {
                         SubtitleService.openSubtitlesAPIKey = openSubtitlesKey
                         SubtitleService.assrtToken = assrtToken
-                        feedbackMessage = "在线字幕服务配置已加密保存"
+                        feedbackMessage = "字幕配置已保存"
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -500,18 +480,6 @@ struct SettingsSheet: View {
             .padding(16)
             .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(.white.opacity(0.1), lineWidth: 0.8))
-
-            VStack(alignment: .leading, spacing: 8) {
-                Label("字幕匹配与隐私规则", systemImage: "lock.shield")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                bulletRow("播放时自动扫描同目录及 Subs / Subtitles / 字幕 子目录的外挂字幕")
-                bulletRow("自动识别 GB18030 / GBK / Big5 / UTF-16 编码并转为 UTF-8，彻底消除中文乱码")
-                bulletRow("下载或导入的字幕仅存在本机应用目录，绝不向 NAS 写入或修改任何文件")
-                bulletRow("「家庭视频与照片」媒体库严格离线隔离，永不触发任何在线字幕搜索")
-            }
-            .padding(16)
-            .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
     }
 
@@ -521,27 +489,27 @@ struct SettingsSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             if library.isPrivateMode {
                 VStack(alignment: .leading, spacing: 10) {
-                    Label("隐私空间管理（已解锁 · 不限时）", systemImage: "lock.shield.fill")
+                    Label("隐私空间", systemImage: "lock.shield.fill")
                         .font(.headline)
                         .foregroundStyle(Color.indigo.opacity(0.95))
 
                     actionRow(
                         icon: "clock.arrow.circlepath",
-                        title: "一键清理隐私观看进度",
-                        subtitle: "立即抹除隐私空间内所有播放断点与已看状态，不影响普通空间",
-                        buttonTitle: "一键清理",
+                        title: "清理观看进度",
+                        subtitle: "清除隐私空间内全部播放断点与已看状态",
+                        buttonTitle: "清理",
                         prominent: true
                     ) {
                         library.clearActivePlaybackHistory()
                         refreshStats()
-                        feedbackMessage = "已一键清理隐私空间全部观看进度"
+                        feedbackMessage = "已清理隐私空间观看进度"
                     }
 
                     actionRow(
                         icon: "key.fill",
-                        title: "修改 4 位数字密码",
-                        subtitle: "重新封装隐私主密钥，无需重新加密媒体库与封面",
-                        buttonTitle: "修改密码",
+                        title: "修改密码",
+                        subtitle: "更新 4 位数字解锁密码",
+                        buttonTitle: "修改",
                         prominent: false
                     ) {
                         showChangePinSheet = true
@@ -549,9 +517,9 @@ struct SettingsSheet: View {
 
                     actionRow(
                         icon: "lock.fill",
-                        title: "立即锁定并退出隐私空间",
-                        subtitle: "销毁内存密钥与封面缓存，立即切回普通模式（快捷键 ⌘⇧L）",
-                        buttonTitle: "立即锁定",
+                        title: "锁定退出",
+                        subtitle: "立即锁定并返回普通模式 (⌘⇧L)",
+                        buttonTitle: "锁定",
                         prominent: false
                     ) {
                         dismiss()
@@ -560,9 +528,9 @@ struct SettingsSheet: View {
 
                     actionRow(
                         icon: "trash",
-                        title: "重置并清空隐私空间",
-                        subtitle: "永久删除整个隐私数据库与加密封面（不影响普通空间）",
-                        buttonTitle: "重置空间",
+                        title: "重置隐私空间",
+                        subtitle: "清空隐私空间内所有数据",
+                        buttonTitle: "重置",
                         prominent: false
                     ) {
                         confirmResetPrivate = true
@@ -571,47 +539,20 @@ struct SettingsSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 10) {
-                Label("端侧隐私与零挂载架构", systemImage: "checkmark.shield.fill")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                bulletRow("所有 NAS 凭据、播放进度与敏感路径均使用硬件 UUID 派生密钥 (HKDF-SHA256) + AES-256-GCM 加密存储")
-                bulletRow("应用独立维护加密保险库，不触发 macOS 钥匙串授权弹窗，磁盘不留明文密钥文件")
-                bulletRow("SMB / WebDAV / FTPS / FTP / NFS 全程在应用用户态直连，绝不在访达挂载任何网络卷")
-                bulletRow("本地码率转码与时间轴修复流完全在内存环形缓存中运行，零 SSD 写放大")
-            }
-            .padding(16)
-            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(.white.opacity(0.1), lineWidth: 0.8))
-
-            VStack(alignment: .leading, spacing: 10) {
-                Text("架构与数据版本")
+                Text("关于 Lumina")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
 
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 10) {
-                    versionPill("应用版本", "v\(AppVersions.appVersion)")
-                    versionPill("数据库 Schema", "v\(DatabaseManager.shared.currentSchemaVersion)")
-                    versionPill("刮削规则版本", "v\(AppVersions.scraperVersion)")
-                    versionPill("抽帧算法版本", "v\(AppVersions.thumbnailVersion)")
-                    versionPill("凭据加密信封", "v\(AppVersions.vaultFormatVersion) · AES-256-GCM")
-                    versionPill("密钥派生", "HKDF + 硬件 UUID")
+                    versionPill("版本", "v\(AppVersions.appVersion)")
+                    versionPill("数据库", "Schema v\(DatabaseManager.shared.currentSchemaVersion)")
+                    versionPill("数据加密", "AES-256-GCM")
+                    versionPill("网络协议", "SMB / WebDAV / FTP / NFS")
                 }
             }
             .padding(16)
-            .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-    }
-
-    private func bulletRow(_ text: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Circle()
-                .fill(.white.opacity(0.45))
-                .frame(width: 4, height: 4)
-                .padding(.top, 6)
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.8))
-                .fixedSize(horizontal: false, vertical: true)
+            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(.white.opacity(0.1), lineWidth: 0.8))
         }
     }
 

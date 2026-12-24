@@ -41,13 +41,8 @@ struct AddSourceSheet: View {
         VStack(spacing: 0) {
             // Header
             HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(editingSource == nil ? "添加媒体库" : "编辑媒体库（\(selectedKind.shortBadge)）")
-                        .font(.title2.weight(.semibold))
-                    Text(headerSubtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Text(editingSource == nil ? "添加媒体库" : "编辑媒体库")
+                    .font(.title2.weight(.semibold))
                 Spacer()
                 Button {
                     dismiss()
@@ -59,8 +54,8 @@ struct AddSourceSheet: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 24)
-            .padding(.top, 22)
-            .padding(.bottom, 16)
+            .padding(.top, 20)
+            .padding(.bottom, 14)
 
             if editingSource == nil {
                 protocolSelectorBar
@@ -177,12 +172,7 @@ struct AddSourceSheet: View {
     }
 
     private func moreProtocolLabel(_ kind: SourceKind) -> String {
-        switch kind {
-        case .ftps: return "FTPS（TLS 加密）"
-        case .ftp: return "FTP"
-        case .nfs: return "NFS（免挂载）"
-        default: return kind.shortBadge
-        }
+        kind.shortBadge
     }
 
     private func selectProtocol(_ newKind: SourceKind) {
@@ -201,20 +191,6 @@ struct AddSourceSheet: View {
             useTLS = true
         } else if newKind == .ftp {
             useTLS = false
-        }
-    }
-
-    private var headerSubtitle: String {
-        if editingSource != nil {
-            return "修改分类或连接信息不会丢失已生成的封面与观看进度"
-        }
-        switch selectedKind {
-        case .smb: return "内置用户态 SMB2/3 协议直连 NAS，不会在访达挂载磁盘"
-        case .webdav: return "直连 HTTP / HTTPS WebDAV 服务，支持局域网自签名证书与断点续传"
-        case .ftps: return "通过显式 / 隐式 TLS (FTPS) 加密直连 NAS，自动适配 21 / 990 端口"
-        case .ftp: return "内置 FTP 协议直连局域网服务器，支持断点拖动与中文目录"
-        case .nfs: return "内置用户态 NFSv3 / NFSv4 协议直连，不会在访达挂载磁盘"
-        case .local: return "直接扫描 Mac 本地文件夹或外接硬盘"
         }
     }
 
@@ -271,11 +247,9 @@ struct AddSourceSheet: View {
                         .font(.callout)
                         .foregroundStyle(saveToPrivateSpace ? Color.indigo : .secondary)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("隐私空间媒体库")
+                        Text("隐私空间")
                             .font(.caption.weight(.semibold))
-                        Text(saveToPrivateSpace
-                             ? "数据、封面与播放进度独立加密存储，需 4 位密码解锁访问且不记日志"
-                             : "开启后将隔离存入独立隐私空间，不会出现在普通首页与搜索中")
+                        Text("独立加密存储，需 4 位密码访问")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -336,7 +310,7 @@ struct AddSourceSheet: View {
                     }
 
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("快速粘贴地址（自动识别协议、端口与路径）")
+                        Text("快速粘贴地址")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                         TextField(quickURLPlaceholder, text: $quickURL)
@@ -367,7 +341,7 @@ struct AddSourceSheet: View {
                     if selectedKind == .smb {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text("共享名 (Share)")
+                                Text("共享名")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
                                 TextField("download", text: $shareOrExport)
@@ -384,7 +358,7 @@ struct AddSourceSheet: View {
                     } else if selectedKind == .nfs {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text("导出路径 (Export Path)")
+                                Text("导出路径")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
                                 TextField("/fs/1000/nfs", text: $shareOrExport)
@@ -398,17 +372,12 @@ struct AddSourceSheet: View {
                                     .textFieldStyle(.roundedBorder)
                             }
                         }
-                        HStack(spacing: 6) {
-                            Image(systemName: "info.circle")
-                                .font(.caption2)
-                                .foregroundStyle(.cyan)
-                            Text("免挂载 NFS 无需密码；若被服务器拒绝，请在 NAS 的 NFS 共享权限中开启「允许非特权端口 / insecure」。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
+                        Text("若连接被拒，请在 NAS 中为该 NFS 共享开启 insecure。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     } else {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("初始目录（留空则扫描根目录，建议填如 download）")
+                            Text("子目录（可选）")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
                             TextField("download", text: $subpath)
@@ -447,7 +416,7 @@ struct AddSourceSheet: View {
                                     .textFieldStyle(.roundedBorder)
                             }
                             VStack(alignment: .leading, spacing: 5) {
-                                Text(editingSource == nil ? "密码（应用本地加密保存）" : "新密码（留空则保持原密码）")
+                                Text(editingSource == nil ? "密码" : "新密码")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
                                 SecureField(editingSource == nil ? "输入密码" : "留空不修改", text: $password)
@@ -552,13 +521,11 @@ struct AddSourceSheet: View {
                     .font(.system(size: 46))
                     .foregroundStyle(.white.opacity(0.85))
                 VStack(spacing: 6) {
-                    Text(contentType == .homeMedia ? "选择本地家庭视频与照片目录" : "选择本地影视文件夹")
+                    Text(contentType == .homeMedia ? "选择家庭视频与照片目录" : "选择本地文件夹")
                         .font(.title3.weight(.semibold))
-                    Text("授权后应用会记住文件夹访问权限，支持增量扫描与离线播放")
+                    Text("支持本地磁盘与外接硬盘")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 380)
                 }
                 Button {
                     chooseLocalFolder()

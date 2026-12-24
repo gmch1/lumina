@@ -174,13 +174,15 @@ struct MainContentView: View {
             // Minimalist brand header
             HStack(spacing: 10) {
                 LuminaBrandMark(size: 26)
-                VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text("Lumina")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
                         .foregroundStyle(.white.opacity(0.96))
-                    Text(library.isPrivateMode ? "隐私空间 · 独立加密" : "原生影音中心")
-                        .font(.system(size: 10))
-                        .foregroundStyle(library.isPrivateMode ? Color.indigo.opacity(0.95) : .secondary)
+                    if library.isPrivateMode {
+                        Text("隐私空间")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color.indigo.opacity(0.95))
+                    }
                 }
             }
             .padding(.vertical, 6)
@@ -216,17 +218,17 @@ struct MainContentView: View {
                     }
                     .tag(SidebarDestination.source(src.id))
                     .contextMenu {
-                        Button("增量刷新（仅扫新增/变更）", systemImage: "arrow.clockwise") {
+                        Button("刷新", systemImage: "arrow.clockwise") {
                             Task { await library.scanSource(src) }
                         }
-                        Button("编辑媒体库...", systemImage: "pencil") {
+                        Button("编辑...", systemImage: "pencil") {
                             editingSource = src
                         }
-                        Button("强制重新刮削与抽帧", systemImage: "sparkles") {
+                        Button("重新扫描封面", systemImage: "sparkles") {
                             library.forceRescrapeSource(src)
                         }
                         Divider()
-                        Button("移除媒体库并清理缓存", systemImage: "trash", role: .destructive) {
+                        Button("移除媒体库", systemImage: "trash", role: .destructive) {
                             if selection == .source(src.id) { selection = .home }
                             library.removeSource(src)
                         }

@@ -106,18 +106,6 @@ struct MediaDetailView: View {
                 .padding(16)
                 .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                if item.needsTimelineFix {
-                    HStack(spacing: 7) {
-                        Image(systemName: "wand.and.stars")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text("播放时将自动优化时间轴，确保画面流畅")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.top, -6)
-                }
-
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
                         Text("文件来源")

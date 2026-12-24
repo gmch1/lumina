@@ -22,10 +22,10 @@ struct SubtitleSearchSheet: View {
         VStack(spacing: 0) {
             // Header
             HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("匹配与搜索字幕")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("搜索字幕")
                         .font(.title3.weight(.semibold))
-                    Text("\(item.title) · 自动转 UTF-8 存本地，不改动 NAS 源文件")
+                    Text(item.title)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -62,21 +62,21 @@ struct SubtitleSearchSheet: View {
                     } label: {
                         HStack(spacing: 4) {
                             if isComputingHash { ProgressView().controlSize(.mini) }
-                            Text("哈希精准匹配")
+                            Text("哈希匹配")
                         }
                     }
                     .buttonStyle(.bordered)
                     .disabled(isSearching || isComputingHash)
-                    .help("仅读取视频首尾各 64KB 计算 OpenSubtitles 哈希")
+                    .help("按文件哈希精准匹配")
                 }
 
                 HStack {
                     if let hash = movieHash {
-                        Text("文件哈希: \(hash)")
+                        Text("哈希: \(hash)")
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("支持 OpenSubtitles 与 伪射手（在「偏好设置 ⌘,」→「字幕服务」填入免费 Key 即可启用）")
+                        Text("支持 OpenSubtitles / 伪射手（在偏好设置中配置 Key）")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -84,7 +84,7 @@ struct SubtitleSearchSheet: View {
                     Button {
                         importLocalSubtitleFile()
                     } label: {
-                        Label("导入本地字幕 / ZIP...", systemImage: "doc.badge.plus")
+                        Label("导入本地...", systemImage: "doc.badge.plus")
                             .font(.caption)
                     }
                     .buttonStyle(.bordered)
@@ -124,7 +124,7 @@ struct SubtitleSearchSheet: View {
                         Image(systemName: "captions.bubble")
                             .font(.system(size: 36, weight: .light))
                             .foregroundStyle(.white.opacity(0.3))
-                        Text(statusMessage ?? "点击「搜索」或「哈希精准匹配」查找在线字幕，也可直接导入本地 .srt / .ass / .zip")
+                        Text(statusMessage ?? "输入片名搜索，或导入本地字幕文件")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)

@@ -237,13 +237,11 @@ struct HomeView: View {
                 .font(.system(size: 46, weight: .light))
                 .foregroundStyle(.white.opacity(0.45))
             VStack(spacing: 6) {
-                Text("当前仅有家庭视频与照片媒体库")
+                Text("暂无影视内容")
                     .font(.title3.weight(.semibold))
-                Text("为保护隐私，家庭视频与照片已独立收纳在专属空间，不会混入影视推荐页。")
+                Text("家庭视频与照片在左侧独立浏览")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
             }
             HStack(spacing: 12) {
                 Button {
@@ -284,15 +282,13 @@ struct HomeView: View {
                 .shadow(color: Color.cyan.opacity(0.28), radius: 28, y: 10)
 
             VStack(spacing: 8) {
-                Text(library.isPrivateMode ? "隐私空间已解锁" : "欢迎使用 Lumina")
+                Text(library.isPrivateMode ? "隐私空间" : "Lumina")
                     .font(.system(size: 30, weight: .bold, design: .rounded))
                 Text(library.isPrivateMode
-                     ? "独立加密数据库与封面存储，不记录任何日志，默认不限时\n点击右上角「锁定退出」或关闭应用即自动回到锁定状态"
-                     : "专为 Apple Silicon 打造的原生影音中心\n支持本地文件夹与免挂载 SMB / WebDAV / FTP(S) / NFS，本地智能刮削与 VideoToolbox 硬件直解")
+                     ? "添加独立加密的隐私媒体库"
+                     : "添加本地或 NAS 媒体库开始观影")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(4)
             }
 
             Button {

@@ -45,15 +45,13 @@ struct PrivatePinSheet: View {
     private var subtitle: String {
         switch mode {
         case .setup:
-            return step == 0
-                ? "设置 4 位数字密码，隐私库数据与封面将独立加密隔离，关闭应用自动锁定"
-                : "请再次输入相同的 4 位数字密码"
+            return step == 0 ? "设置 4 位数字密码" : "再次输入以确认"
         case .unlock:
-            return "输入 4 位数字密码进入独立隐私空间（不记录任何日志）"
+            return "输入 4 位密码"
         case .changePin:
-            if step == 0 { return "请输入当前的 4 位数字密码" }
-            if step == 1 { return "密码修改仅重加密密钥头，不影响现有媒体与进度" }
-            return "请再次输入新的 4 位数字密码"
+            if step == 0 { return "输入当前密码" }
+            if step == 1 { return "输入新密码" }
+            return "再次输入新密码"
         }
     }
 
@@ -124,7 +122,7 @@ struct PrivatePinSheet: View {
                 } else if isBusy {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
-                        Text("正在校验密钥...")
+                        Text("正在校验...")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -133,9 +131,7 @@ struct PrivatePinSheet: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 } else {
-                    Text("直接用键盘输入 4 位数字即可自动提交")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    Color.clear
                 }
             }
             .frame(height: 18)
@@ -163,7 +159,7 @@ struct PrivatePinSheet: View {
             .padding(.top, 2)
 
             if mode == .unlock, onResetSpace != nil {
-                Button("忘记密码？重置并清空隐私空间") {
+                Button("忘记密码？重置空间") {
                     confirmReset = true
                 }
                 .buttonStyle(.plain)

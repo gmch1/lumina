@@ -377,7 +377,7 @@ struct PlayerOverlayView: View {
 
             // Quality / Bitrate & Hardware/Software Decode Menu
             Menu {
-                Section("画质与码率") {
+                Section("画质") {
                     ForEach(PlaybackQuality.userSelectableCases) { q in
                         Button {
                             switchQuality(q)
@@ -392,7 +392,7 @@ struct PlayerOverlayView: View {
                     }
                 }
                 Divider()
-                Section("解码方式（热切换）") {
+                Section("解码") {
                     ForEach(DecodeMode.allCases) { mode in
                         Button {
                             player.setDecodeMode(mode)
@@ -407,7 +407,7 @@ struct PlayerOverlayView: View {
                     }
                 }
                 Divider()
-                Section("局域网预读缓冲") {
+                Section("预读缓冲") {
                     ForEach(BufferPreset.allCases) { preset in
                         Button {
                             player.setBufferPreset(preset)

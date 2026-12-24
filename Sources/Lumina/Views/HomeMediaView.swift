@@ -26,11 +26,6 @@ struct HomeMediaView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("本地隐私空间 · 不联网刮削")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
                     Spacer()
                     Picker("", selection: $browseMode) {
                         ForEach(BrowseMode.allCases, id: \.self) { m in
@@ -38,22 +33,20 @@ struct HomeMediaView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 220)
+                    .frame(width: 200)
                 }
                 .padding(.horizontal, 28)
 
                 if homeItems.isEmpty {
-                    VStack(spacing: 14) {
+                    VStack(spacing: 12) {
                         Image(systemName: "photo.on.rectangle.angled")
                             .font(.system(size: 46, weight: .light))
                             .foregroundStyle(.white.opacity(0.32))
-                        Text("还没有家庭视频或照片")
+                        Text("暂无家庭视频或照片")
                             .font(.headline)
-                        Text("点击右上角「添加媒体库」，将分类选为「家庭视频与照片」即可按时间轴和相册浏览，全程绝不联网刮削")
+                        Text("添加媒体库时选择「家庭视频与照片」即可在此浏览")
                             .font(.callout)
                             .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 420)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 110)

@@ -75,10 +75,10 @@ enum LibraryContentType: String, Codable, Hashable, CaseIterable, Identifiable {
 
     var descriptionText: String {
         switch self {
-        case .mixed: return "自动识别电影与剧集，支持智能刮削与字幕匹配"
-        case .movies: return "按电影刮削归类，支持智能抽帧与字幕匹配"
-        case .shows: return "按剧集 / 季 / 集自动聚合与连播"
-        case .homeMedia: return "本地时间轴与相册浏览，绝不联网刮削或匹配在线字幕"
+        case .mixed: return "自动归类电影与剧集"
+        case .movies: return "按电影归类"
+        case .shows: return "按季与集聚合"
+        case .homeMedia: return "按时间轴与相册浏览，不联网匹配"
         }
     }
 
