@@ -66,6 +66,7 @@ final class LibraryManager: ObservableObject {
         statusBanner = nil
         errorBanner = nil
 
+        RemoteWebServer.shared.revokeAllPrivateSessions()
         SMBStreamingServer.shared.purgePrivateTargets()
         privateDatabase?.close()
         privateDatabase = nil
@@ -83,6 +84,7 @@ final class LibraryManager: ObservableObject {
 
     func resetPrivateSpaceCompletely() {
         probeTask?.cancel()
+        RemoteWebServer.shared.revokeAllPrivateSessions()
         SMBStreamingServer.shared.purgePrivateTargets()
         privateDatabase?.close()
         privateDatabase = nil

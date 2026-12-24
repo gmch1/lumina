@@ -41,6 +41,158 @@ enum RemoteWebUI {
     background:
       radial-gradient(ellipse 70% 45% at 60% 0%, rgba(0,164,220,0.09), transparent 70%),
       var(--bg);
+    transition: background 0.25s ease;
+  }
+  .app.private-mode {
+    background:
+      radial-gradient(ellipse 75% 50% at 55% 0%, rgba(99,102,241,0.18), transparent 72%),
+      #0c0a16;
+  }
+  .app.private-mode .sidebar {
+    background: rgba(16, 13, 28, 0.94);
+    border-right-color: rgba(129,140,248,0.18);
+  }
+  .app.private-mode .nav-item.active {
+    background: rgba(99,102,241,0.24);
+  }
+  .app.private-mode .brand-sub {
+    color: #a5b4fc;
+  }
+  .lock-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 99px;
+    background: rgba(99,102,241,0.78);
+    border: 1px solid rgba(165,180,252,0.55);
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s;
+  }
+  .lock-pill:hover { background: rgba(99,102,241,0.95); }
+  .clear-priv-btn {
+    margin-top: 8px;
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: rgba(255,255,255,0.07);
+    border: 1px solid rgba(255,255,255,0.12);
+    color: rgba(255,255,255,0.84);
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  .clear-priv-btn:hover { background: rgba(255,255,255,0.14); color: #fff; }
+
+  /* 4-Digit PIN Modal */
+  .pin-modal {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.72);
+    backdrop-filter: blur(14px);
+    z-index: 1200;
+    display: none;
+    place-items: center;
+  }
+  .pin-modal.open { display: grid; }
+  .pin-card {
+    width: 348px;
+    padding: 24px 24px 22px;
+    border-radius: 18px;
+    background: #141724;
+    border: 1px solid rgba(255,255,255,0.14);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.6);
+    text-align: center;
+    position: relative;
+  }
+  .pin-close {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(255,255,255,0.08);
+    color: rgba(255,255,255,0.7);
+    cursor: pointer;
+    font-size: 14px;
+  }
+  .pin-icon {
+    width: 50px;
+    height: 50px;
+    border-radius: 50%;
+    margin: 2px auto 12px;
+    background: rgba(99,102,241,0.22);
+    color: #a5b4fc;
+    display: grid;
+    place-items: center;
+  }
+  .pin-title { font-size: 18px; font-weight: 700; margin-bottom: 5px; }
+  .pin-sub { font-size: 12px; color: var(--muted); line-height: 1.5; margin-bottom: 18px; }
+  .pin-dots {
+    display: flex;
+    justify-content: center;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .pin-box {
+    width: 48px;
+    height: 54px;
+    border-radius: 12px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.16);
+    display: grid;
+    place-items: center;
+    transition: border-color 0.14s, background 0.14s;
+  }
+  .pin-box.filled {
+    background: rgba(99,102,241,0.22);
+    border-color: rgba(129,140,248,0.85);
+  }
+  .pin-box.filled::after {
+    content: "";
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: #fff;
+  }
+  .pin-msg {
+    min-height: 18px;
+    font-size: 12px;
+    color: #fb923c;
+    margin-bottom: 14px;
+  }
+  .pin-msg.muted { color: var(--muted); }
+  .pin-pad {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 9px;
+    max-width: 230px;
+    margin: 0 auto;
+  }
+  .pin-key {
+    height: 40px;
+    border-radius: 10px;
+    border: 1px solid rgba(255,255,255,0.10);
+    background: rgba(255,255,255,0.08);
+    color: #fff;
+    font-size: 17px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .pin-key:hover { background: rgba(255,255,255,0.15); }
+  .pin-key:disabled { opacity: 0.35; cursor: not-allowed; }
+  .pin-shake { animation: pinShake 0.28s ease; }
+  @keyframes pinShake {
+    0%, 100% { transform: translateX(0); }
+    25% { transform: translateX(-8px); }
+    55% { transform: translateX(8px); }
+    80% { transform: translateX(-4px); }
   }
 
   /* Sidebar (Jellyfin style) */
@@ -680,7 +832,7 @@ enum RemoteWebUI {
 </style>
 </head>
 <body>
-<div class="app">
+<div class="app" id="appRoot">
   <aside class="sidebar">
     <div class="brand">
       <div class="brand-mark">
@@ -719,6 +871,7 @@ enum RemoteWebUI {
     <div class="sidebar-footer">
       <div><span class="status-dot"></span>Mac 硬件转码服务在线</div>
       <div id="serverVersionLine">Lumina Remote (IPv4)</div>
+      <button class="clear-priv-btn" id="clearPrivProgressBtn" style="display:none;">一键清理隐私观看进度</button>
     </div>
   </aside>
 
@@ -731,6 +884,17 @@ enum RemoteWebUI {
         </svg>
         <input id="searchInput" type="search" placeholder="搜索影片、剧集、文件名..." />
       </div>
+      <button class="icon-btn" id="privateKeyBtn" title="隐私空间" style="display:none;">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>
+        </svg>
+      </button>
+      <button class="lock-pill" id="privateLockBtn" style="display:none;" title="立即锁定并退出隐私空间 (Ctrl/⌘+Shift+L)">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>
+        </svg>
+        <span>锁定退出</span>
+      </button>
       <button class="icon-btn" id="refreshBtn" title="刷新媒体库">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
           <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>
@@ -829,11 +993,50 @@ enum RemoteWebUI {
   <img id="lightboxImg" alt="" />
 </div>
 
+<!-- 4-Digit Private Space PIN Modal -->
+<div class="pin-modal" id="pinModal">
+  <div class="pin-card" id="pinCard">
+    <button class="pin-close" id="pinCloseBtn">✕</button>
+    <div class="pin-icon">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>
+      </svg>
+    </div>
+    <div class="pin-title" id="pinTitle">解锁隐私空间</div>
+    <div class="pin-sub" id="pinSub">输入 4 位数字密码进入独立隐私空间，关闭浏览器标签页自动锁定</div>
+    <div class="pin-dots" id="pinDots">
+      <div class="pin-box"></div>
+      <div class="pin-box"></div>
+      <div class="pin-box"></div>
+      <div class="pin-box"></div>
+    </div>
+    <div class="pin-msg muted" id="pinMsg">直接用键盘输入 4 位数字即可自动提交</div>
+    <div class="pin-pad" id="pinPad">
+      <button class="pin-key" data-digit="1">1</button>
+      <button class="pin-key" data-digit="2">2</button>
+      <button class="pin-key" data-digit="3">3</button>
+      <button class="pin-key" data-digit="4">4</button>
+      <button class="pin-key" data-digit="5">5</button>
+      <button class="pin-key" data-digit="6">6</button>
+      <button class="pin-key" data-digit="7">7</button>
+      <button class="pin-key" data-digit="8">8</button>
+      <button class="pin-key" data-digit="9">9</button>
+      <div></div>
+      <button class="pin-key" data-digit="0">0</button>
+      <button class="pin-key" id="pinBackspaceBtn">⌫</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (() => {
+  const PRIVATE_TOKEN_KEY = 'lumina.web.private.token';
+
   const state = {
     info: null,
     lib: null,
+    isPrivate: false,
+    privateToken: sessionStorage.getItem(PRIVATE_TOKEN_KEY) || '',
     nav: 'home',
     sourceId: null,
     selectedSeries: null,
@@ -858,15 +1061,54 @@ enum RemoteWebUI {
     return h > 0 ? `${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}` : `${m}:${String(s).padStart(2,'0')}`;
   }
 
+  function apiHeaders(extra = {}) {
+    const h = Object.assign({}, extra);
+    if (state.isPrivate && state.privateToken) {
+      h['X-Lumina-Private-Token'] = state.privateToken;
+    }
+    return h;
+  }
+
+  function updateSpaceChrome() {
+    $('appRoot').classList.toggle('private-mode', state.isPrivate);
+    const webPrivOn = state.info?.webPrivateEnabled !== false;
+    $('privateKeyBtn').style.display = (!state.isPrivate && webPrivOn) ? 'grid' : 'none';
+    $('privateLockBtn').style.display = state.isPrivate ? 'inline-flex' : 'none';
+    $('clearPrivProgressBtn').style.display = state.isPrivate ? 'block' : 'none';
+    if (state.info) {
+      $('serverHostSub').textContent = state.isPrivate
+        ? '隐私空间 · 独立加密'
+        : `${state.info.hostName} · 远程模式`;
+    }
+  }
+
   async function loadAll() {
-    const [infoRes, libRes] = await Promise.all([fetch('/api/info'), fetch('/api/library')]);
+    const infoRes = await fetch('/api/info');
     state.info = await infoRes.json();
-    state.lib = await libRes.json();
-    $('serverHostSub').textContent = `${state.info.hostName} · 远程模式`;
+
+    // Re-validate sessionStorage private token on refresh (closing browser/tab clears sessionStorage!)
+    if (state.privateToken && state.info.webPrivateEnabled !== false) {
+      const libRes = await fetch('/api/private/library', { headers: { 'X-Lumina-Private-Token': state.privateToken } });
+      if (libRes.ok) {
+        state.isPrivate = true;
+        state.lib = await libRes.json();
+      } else {
+        state.privateToken = '';
+        state.isPrivate = false;
+        sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
+      }
+    }
+
+    if (!state.isPrivate) {
+      const libRes = await fetch('/api/library');
+      state.lib = await libRes.json();
+    }
+
+    updateSpaceChrome();
     $('serverVersionLine').textContent = `Lumina v${state.info.version} · IPv4 :${state.info.port}`;
-    $('countMovies').textContent = state.info.counts.movies;
-    $('countShows').textContent = state.info.counts.shows;
-    $('countHomeMedia').textContent = state.info.counts.homeMedia;
+    $('countMovies').textContent = (state.lib.movies || []).length;
+    $('countShows').textContent = (state.lib.series || []).length;
+    $('countHomeMedia').textContent = (state.lib.homeMedia || []).length;
     renderSourceSidebar();
     renderMain();
   }
@@ -1031,7 +1273,9 @@ enum RemoteWebUI {
       if (lib.recentlyAdded?.length) {
         html += `<div class="section"><div class="section-head"><h2>最近添加</h2><span class="section-count">${lib.recentlyAdded.length}</span></div><div class="shelf">${lib.recentlyAdded.map(mediaCardHTML).join('')}</div></div>`;
       }
-      container.innerHTML = html || `<div class="empty">Mac 端媒体库暂无视频，请在 Lumina 应用中添加媒体库。</div>`;
+      container.innerHTML = html || (state.isPrivate
+        ? `<div class="empty">隐私空间已解锁，当前暂无视频。<br><span style="font-size:13px;opacity:0.7;">请在 Mac 端 Lumina 中添加隐私媒体库。</span></div>`
+        : `<div class="empty">Mac 端媒体库暂无视频，请在 Lumina 应用中添加媒体库。</div>`);
       bindCards(container);
     } else if (state.nav === 'movies') {
       $('pageTitle').textContent = '电影';
@@ -1085,7 +1329,9 @@ enum RemoteWebUI {
   // --- Photo Lightbox ---
   function openPhotoLightbox(item) {
     $('lightboxTitle').textContent = item.title;
-    $('lightboxImg').src = `/api/photo/${item.id}`;
+    $('lightboxImg').src = state.isPrivate
+      ? `/api/private/photo/${item.id}?pt=${encodeURIComponent(state.privateToken)}`
+      : `/api/photo/${item.id}`;
     $('lightbox').classList.add('open');
   }
   $('closeLightboxBtn').onclick = () => {
@@ -1119,7 +1365,8 @@ enum RemoteWebUI {
     // Fetch available subtitles asynchronously
     $('subtitleSelect').innerHTML = '<option value="-1">字幕：关闭</option>';
     state.currentSubtitles = [];
-    fetch(`/api/subtitles/${item.id}`).then(r => r.json()).then(d => {
+    const subListUrl = state.isPrivate ? `/api/private/subtitles/${item.id}` : `/api/subtitles/${item.id}`;
+    fetch(subListUrl, { headers: apiHeaders() }).then(r => r.json()).then(d => {
       state.currentSubtitles = d.subtitles || [];
       if (state.currentSubtitles.length) {
         $('subtitleSelect').innerHTML = '<option value="-1">字幕：关闭</option>' +
@@ -1160,11 +1407,15 @@ enum RemoteWebUI {
     // Remove existing text tracks
     videoEl.querySelectorAll('track').forEach(t => t.remove());
 
+    const ptQuery = state.isPrivate ? `&pt=${encodeURIComponent(state.privateToken)}` : '';
+    const apiPrefix = state.isPrivate ? '/api/private' : '/api';
     if (useDirect) {
-      videoEl.src = `/api/direct/${item.id}.mp4`;
+      videoEl.src = state.isPrivate
+        ? `${apiPrefix}/direct/${item.id}.mp4?pt=${encodeURIComponent(state.privateToken)}`
+        : `${apiPrefix}/direct/${item.id}.mp4`;
       videoEl.currentTime = Math.max(0, seconds);
     } else {
-      videoEl.src = `/api/transcode/${item.id}.mp4?ss=${state.streamOffset.toFixed(1)}&q=${encodeURIComponent(q)}`;
+      videoEl.src = `${apiPrefix}/transcode/${item.id}.mp4?ss=${state.streamOffset.toFixed(1)}&q=${encodeURIComponent(q)}${ptQuery}`;
     }
     videoEl.playbackRate = Number($('speedSelect').value) || 1;
     videoEl.play().catch(() => {});
@@ -1179,9 +1430,10 @@ enum RemoteWebUI {
     if (!item || videoEl.paused) return;
     const pos = effectiveCurrentTime();
     if (pos < 2) return;
-    fetch(`/api/items/${item.id}/progress`, {
+    const url = state.isPrivate ? `/api/private/items/${item.id}/progress` : `/api/items/${item.id}/progress`;
+    fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ position: pos, duration: item.duration || videoEl.duration || 0 })
     }).catch(() => {});
   }
@@ -1338,7 +1590,229 @@ enum RemoteWebUI {
     setTimeout(loadAll, 800);
   };
 
+  // --- Web Private Space PIN Modal & Lock/Unlock ---
+  const pinState = {
+    open: false,
+    mode: 'unlock', // 'unlock' | 'setup'
+    step: 0,
+    firstPin: '',
+    digits: '',
+    busy: false,
+    cooldown: 0,
+    timer: null
+  };
+
+  function renderPinUI() {
+    const boxes = $('pinDots').querySelectorAll('.pin-box');
+    boxes.forEach((b, i) => b.classList.toggle('filled', i < pinState.digits.length));
+    const disabled = pinState.busy || pinState.cooldown > 0;
+    $('pinPad').querySelectorAll('button').forEach(btn => { btn.disabled = disabled; });
+  }
+
+  function setPinMessage(text, isError = false) {
+    $('pinMsg').textContent = text;
+    $('pinMsg').classList.toggle('muted', !isError);
+  }
+
+  function shakePinCard() {
+    const card = $('pinCard');
+    card.classList.remove('pin-shake');
+    void card.offsetWidth;
+    card.classList.add('pin-shake');
+  }
+
+  function startPinCooldown(secs) {
+    clearInterval(pinState.timer);
+    pinState.cooldown = secs;
+    pinState.digits = '';
+    setPinMessage(`尝试次数过多，请等待 ${secs} 秒后再试`, true);
+    renderPinUI();
+    pinState.timer = setInterval(() => {
+      pinState.cooldown -= 1;
+      if (pinState.cooldown <= 0) {
+        clearInterval(pinState.timer);
+        pinState.cooldown = 0;
+        setPinMessage('直接用键盘输入 4 位数字即可自动提交', false);
+      } else {
+        setPinMessage(`尝试次数过多，请等待 ${pinState.cooldown} 秒后再试`, true);
+      }
+      renderPinUI();
+    }, 1000);
+  }
+
+  async function openPinModal() {
+    pinState.digits = '';
+    pinState.firstPin = '';
+    pinState.step = 0;
+    pinState.busy = false;
+    clearInterval(pinState.timer);
+    pinState.cooldown = 0;
+    try {
+      const res = await fetch('/api/private/status');
+      const st = await res.json();
+      pinState.mode = st.configured ? 'unlock' : 'setup';
+      $('pinTitle').textContent = st.configured ? '解锁隐私空间' : '启用隐私空间';
+      $('pinSub').textContent = st.configured
+        ? '输入 4 位数字密码进入独立隐私空间，关闭浏览器标签页自动锁定'
+        : '首次启用请设置 4 位数字密码，隐私库数据与封面独立加密存储';
+      if (st.cooldownSeconds > 0) {
+        startPinCooldown(st.cooldownSeconds);
+      } else {
+        setPinMessage('直接用键盘输入 4 位数字即可自动提交', false);
+      }
+    } catch {
+      pinState.mode = 'unlock';
+      setPinMessage('直接用键盘输入 4 位数字即可自动提交', false);
+    }
+    pinState.open = true;
+    $('pinModal').classList.add('open');
+    renderPinUI();
+  }
+
+  function closePinModal() {
+    pinState.open = false;
+    pinState.digits = '';
+    clearInterval(pinState.timer);
+    $('pinModal').classList.remove('open');
+  }
+
+  function appendPinDigit(d) {
+    if (!pinState.open || pinState.busy || pinState.cooldown > 0 || pinState.digits.length >= 4) return;
+    pinState.digits += d;
+    renderPinUI();
+    if (pinState.digits.length === 4) {
+      const entered = pinState.digits;
+      setTimeout(() => submitPin(entered), 80);
+    }
+  }
+
+  async function submitPin(entered) {
+    if (pinState.mode === 'setup') {
+      if (pinState.step === 0) {
+        pinState.firstPin = entered;
+        pinState.digits = '';
+        pinState.step = 1;
+        $('pinTitle').textContent = '确认 4 位数字密码';
+        $('pinSub').textContent = '请再次输入相同的 4 位数字密码';
+        renderPinUI();
+        return;
+      }
+      if (entered !== pinState.firstPin) {
+        pinState.firstPin = '';
+        pinState.step = 0;
+        pinState.digits = '';
+        $('pinTitle').textContent = '启用隐私空间';
+        setPinMessage('两次输入的密码不一致，请重新设置', true);
+        shakePinCard();
+        renderPinUI();
+        return;
+      }
+    }
+
+    pinState.busy = true;
+    setPinMessage('正在校验密钥...', false);
+    renderPinUI();
+    try {
+      const endpoint = pinState.mode === 'setup' ? '/api/private/setup' : '/api/private/unlock';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: entered })
+      });
+      const data = await res.json();
+      pinState.busy = false;
+      if (res.ok && data.token) {
+        state.privateToken = data.token;
+        state.isPrivate = true;
+        sessionStorage.setItem(PRIVATE_TOKEN_KEY, data.token);
+        state.nav = 'home';
+        state.sourceId = null;
+        state.selectedSeries = null;
+        state.search = '';
+        $('searchInput').value = '';
+        closePinModal();
+        await loadAll();
+        updateNavHighlight();
+      } else if (data.cooldownSeconds > 0) {
+        shakePinCard();
+        startPinCooldown(data.cooldownSeconds);
+      } else {
+        pinState.digits = '';
+        setPinMessage(data.error || '密码错误', true);
+        shakePinCard();
+        renderPinUI();
+      }
+    } catch {
+      pinState.busy = false;
+      pinState.digits = '';
+      setPinMessage('连接服务失败，请重试', true);
+      renderPinUI();
+    }
+  }
+
+  async function lockPrivateSpace() {
+    if (!state.isPrivate) return;
+    if ($('playerOverlay').classList.contains('open')) {
+      videoEl.pause();
+      videoEl.removeAttribute('src');
+      videoEl.load();
+      clearInterval(state.progressTimer);
+      $('playerOverlay').classList.remove('open');
+      state.playingItem = null;
+    }
+    $('lightbox').classList.remove('open');
+    $('lightboxImg').src = '';
+
+    const tok = state.privateToken;
+    state.privateToken = '';
+    state.isPrivate = false;
+    sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
+    state.nav = 'home';
+    state.sourceId = null;
+    state.selectedSeries = null;
+    state.search = '';
+    $('searchInput').value = '';
+
+    fetch('/api/private/lock', {
+      method: 'POST',
+      headers: tok ? { 'X-Lumina-Private-Token': tok } : {}
+    }).catch(() => {});
+
+    await loadAll();
+    updateNavHighlight();
+  }
+
+  $('privateKeyBtn').onclick = openPinModal;
+  $('privateLockBtn').onclick = lockPrivateSpace;
+  $('pinCloseBtn').onclick = closePinModal;
+  $('pinPad').querySelectorAll('[data-digit]').forEach(btn => {
+    btn.onclick = () => appendPinDigit(btn.dataset.digit);
+  });
+  $('pinBackspaceBtn').onclick = () => {
+    if (!pinState.busy && pinState.digits.length) {
+      pinState.digits = pinState.digits.slice(0, -1);
+      renderPinUI();
+    }
+  };
+  $('clearPrivProgressBtn').onclick = async () => {
+    if (!state.isPrivate) return;
+    if (!confirm('确定一键清理隐私空间的全部观看进度？')) return;
+    await fetch('/api/private/clear-progress', { method: 'POST', headers: apiHeaders() });
+    await loadAll();
+  };
+
   window.addEventListener('keydown', (e) => {
+    if (pinState.open) {
+      if (e.key === 'Escape') { closePinModal(); return; }
+      if (e.key === 'Backspace') { $('pinBackspaceBtn').click(); return; }
+      if (/^[0-9]$/.test(e.key)) { appendPinDigit(e.key); return; }
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'l' && state.isPrivate) {
+      e.preventDefault();
+      lockPrivateSpace();
+      return;
+    }
     if (!$('playerOverlay').classList.contains('open')) return;
     if (e.code === 'Space') { e.preventDefault(); $('playPauseBtn').click(); }
     else if (e.code === 'ArrowLeft') $('back10Btn').click();

@@ -107,6 +107,46 @@ final class RemoteWebServerTests: XCTestCase {
         let (libData, libResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(testPort)/api/library")!)
         XCTAssertEqual((libResp as? HTTPURLResponse)?.statusCode, 200)
         let libStr = String(data: libData, encoding: .utf8) ?? ""
-        XCTAssertFalse(libStr.contains(secretMarker), "Remote Web API must strictly isolate and never expose Private Space data")
+        XCTAssertFalse(libStr.contains(secretMarker), "Normal Remote Web API must NEVER expose Private Space data")
+
+        // 4. /api/private/library without token -> 401 Unauthorized
+        let (_, unauthResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(testPort)/api/private/library")!)
+        XCTAssertEqual((unauthResp as? HTTPURLResponse)?.statusCode, 401)
+
+        // 5. Wrong PIN on /api/private/unlock -> 401
+        var wrongReq = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/private/unlock")!)
+        wrongReq.httpMethod = "POST"
+        wrongReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        wrongReq.httpBody = Data(#"{"pin":"0000"}"#.utf8)
+        let (_, wrongResp) = try await session.data(for: wrongReq)
+        XCTAssertEqual((wrongResp as? HTTPURLResponse)?.statusCode, 401)
+
+        // 6. Valid PIN -> returns token, unlocks /api/private/library cleanly
+        var unlockReq = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/private/unlock")!)
+        unlockReq.httpMethod = "POST"
+        unlockReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        unlockReq.httpBody = Data(#"{"pin":"7410"}"#.utf8)
+        let (unlockData, unlockResp) = try await session.data(for: unlockReq)
+        XCTAssertEqual((unlockResp as? HTTPURLResponse)?.statusCode, 200)
+        let unlockJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: unlockData) as? [String: Any])
+        let token = try XCTUnwrap(unlockJSON["token"] as? String)
+        XCTAssertFalse(token.isEmpty)
+
+        var privLibReq = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/private/library")!)
+        privLibReq.setValue(token, forHTTPHeaderField: "X-Lumina-Private-Token")
+        let (privLibData, privLibResp) = try await session.data(for: privLibReq)
+        XCTAssertEqual((privLibResp as? HTTPURLResponse)?.statusCode, 200)
+        let privLibStr = String(data: privLibData, encoding: .utf8) ?? ""
+        XCTAssertTrue(privLibStr.contains(secretMarker), "Authenticated private web session should see private items")
+
+        // 7. Lock revokes token immediately -> subsequent access returns 401
+        var lockReq = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/private/lock")!)
+        lockReq.httpMethod = "POST"
+        lockReq.setValue(token, forHTTPHeaderField: "X-Lumina-Private-Token")
+        let (_, lockResp) = try await session.data(for: lockReq)
+        XCTAssertEqual((lockResp as? HTTPURLResponse)?.statusCode, 200)
+
+        let (_, afterLockResp) = try await session.data(for: privLibReq)
+        XCTAssertEqual((afterLockResp as? HTTPURLResponse)?.statusCode, 401, "Revoked token must be rejected immediately")
     }
 }

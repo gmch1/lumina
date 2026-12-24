@@ -231,6 +231,23 @@ struct SettingsSheet: View {
 
                 Divider().opacity(0.2)
 
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("允许网页端通过 4 位密码解锁隐私空间")
+                            .font(.callout.weight(.medium))
+                        Text("浏览器端通过右上角钥匙图标输入 4 位密码进入，会话仅保存在当前标签页内存，关闭浏览器重进自动重新锁定。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $remoteServer.allowWebPrivateAccess)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+
+                Divider().opacity(0.2)
+
                 HStack(spacing: 12) {
                     Text("服务端口 (IPv4)")
                         .font(.callout.weight(.medium))
@@ -333,9 +350,8 @@ struct SettingsSheet: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
                 bulletRow("仅监听本机 IPv4 地址（不开启 IPv6），适合家庭与办公内网跨设备观影")
-                bulletRow("当前免账号密码直接访问，请仅在可信的局域网环境中开启")
-                bulletRow("网页端严格隔离隐私空间，即使本机已解锁隐私模式也绝不通过网页暴露隐私内容")
-                bulletRow("浏览器无法直接解码的 MKV / HEVC / DTS 片源将自动由本机 Apple Silicon 硬件实时转码，观看进度与 Mac 端双向同步")
+                bulletRow("普通影视库免登录直接访问；隐私空间在网页端同样需要 4 位数字密码单独解锁，各浏览器会话互相隔离，关闭浏览器自动锁定")
+                bulletRow("浏览器无法直接解码的 MKV / HEVC / DTS 片源将自动由本机 Apple Silicon 硬件无损封装或实时转码，观看进度与 Mac 端双向同步")
             }
             .padding(16)
             .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
