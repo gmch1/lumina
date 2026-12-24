@@ -589,22 +589,32 @@ final class LibraryManager: ObservableObject {
                 }
                 let basePrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
                 var allLowerPaths: Set<String> = []
-                var mediaCandidates: [(relPath: String, name: String, size: Int64, modifiedAt: Date)] = []
+                var mediaCandidates: [(relPath: String, name: String, parsePath: String, size: Int64, modifiedAt: Date, isTempExt: Bool)] = []
 
                 while let fileURL = enumerator.nextObject() as? URL {
                     guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
                           values.isRegularFile == true else { continue }
                     let name = fileURL.lastPathComponent
                     let relPath = fileURL.path.hasPrefix(basePrefix) ? String(fileURL.path.dropFirst(basePrefix.count)) : name
+                    if DownloadCompletenessDetector.isIgnoredPath(relPath) { continue }
                     allLowerPaths.insert(relPath.lowercased())
                     if FilenameParser.isVideoFile(name) || (includePhotos && FilenameParser.isPhotoFile(name)) {
-                        mediaCandidates.append((relPath, name, Int64(values.fileSize ?? 0), values.contentModificationDate ?? Date()))
+                        mediaCandidates.append((relPath, name, relPath, Int64(values.fileSize ?? 0), values.contentModificationDate ?? Date(), false))
+                    } else if let strippedRel = DownloadCompletenessDetector.stripTempDownloadExtension(from: relPath) {
+                        mediaCandidates.append((relPath, name, strippedRel, Int64(values.fileSize ?? 0), values.contentModificationDate ?? Date(), true))
                     }
                 }
 
-                return mediaCandidates.map { c in
-                    let parsed = FilenameParser.parse(relativePath: c.relPath, contentType: source.contentType)
-                    let isDownloading = DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: c.relPath, allLowercasePaths: allLowerPaths)
+                return mediaCandidates.compactMap { c in
+                    // Skip sidecar temp file (e.g. `foo.mkv.aria2`) if the real `foo.mkv` already exists
+                    if c.isTempExt && allLowerPaths.contains(c.parsePath.lowercased()) {
+                        return nil
+                    }
+                    let parsed = FilenameParser.parse(relativePath: c.parsePath, contentType: source.contentType)
+                    let isVideo = parsed.mediaKind != .photo
+                    let isDownloading = c.isTempExt
+                        || (isVideo && c.size < 16 * 1024)
+                        || DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: c.relPath, allLowercasePaths: allLowerPaths)
                     return MediaItem(
                         id: UUID(), sourceId: source.id, relativePath: c.relPath, fileName: c.name,
                         fileSize: c.size, modifiedAt: c.modifiedAt,
@@ -620,16 +630,27 @@ final class LibraryManager: ObservableObject {
             case .smb, .webdav, .ftp, .nfs:
                 let entries = try access.listFilesRecursive()
                 var allLowerPaths: Set<String> = []
-                var mediaEntries: [SMBFileEntry] = []
+                var mediaEntries: [(entry: SMBFileEntry, parsePath: String, isTempExt: Bool)] = []
                 for entry in entries where !entry.isDirectory {
-                    allLowerPaths.insert(entry.relativePath.replacingOccurrences(of: "\\", with: "/").lowercased())
+                    let normRel = entry.relativePath.replacingOccurrences(of: "\\", with: "/")
+                    if DownloadCompletenessDetector.isIgnoredPath(normRel) { continue }
+                    allLowerPaths.insert(normRel.lowercased())
                     if FilenameParser.isVideoFile(entry.name) || (includePhotos && FilenameParser.isPhotoFile(entry.name)) {
-                        mediaEntries.append(entry)
+                        mediaEntries.append((entry, normRel, false))
+                    } else if let strippedRel = DownloadCompletenessDetector.stripTempDownloadExtension(from: normRel) {
+                        mediaEntries.append((entry, strippedRel, true))
                     }
                 }
-                return mediaEntries.map { entry in
-                    let parsed = FilenameParser.parse(relativePath: entry.relativePath, contentType: source.contentType)
-                    let isDownloading = DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: entry.relativePath, allLowercasePaths: allLowerPaths)
+                return mediaEntries.compactMap { m in
+                    let entry = m.entry
+                    if m.isTempExt && allLowerPaths.contains(m.parsePath.lowercased()) {
+                        return nil
+                    }
+                    let parsed = FilenameParser.parse(relativePath: m.parsePath, contentType: source.contentType)
+                    let isVideo = parsed.mediaKind != .photo
+                    let isDownloading = m.isTempExt
+                        || (isVideo && entry.size < 16 * 1024)
+                        || DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: entry.relativePath, allLowercasePaths: allLowerPaths)
                     return MediaItem(
                         id: UUID(), sourceId: source.id, relativePath: entry.relativePath, fileName: entry.name,
                         fileSize: entry.size, modifiedAt: entry.modifiedAt,

@@ -237,7 +237,7 @@ enum NFSClient {
             let ent = entPtr.pointee
             guard let namePtr = ent.name else { continue }
             let name = String(cString: namePtr)
-            if name == "." || name == ".." || name.hasPrefix("._") || name == ".DS_Store" || name == "@eaDir" || name == "#recycle" {
+            if name == "." || name == ".." || name.hasPrefix("._") || name == ".DS_Store" || DownloadCompletenessDetector.isIgnoredDirectory(name) {
                 continue
             }
             let rel = relativeDir.isEmpty ? name : "\(relativeDir)/\(name)"
@@ -280,7 +280,7 @@ enum NFSClient {
                 let ent = entPtr.pointee
                 guard let namePtr = ent.name else { continue }
                 let name = String(cString: namePtr)
-                if name == "." || name == ".." || name.hasPrefix("._") || name == ".DS_Store" || name == "@eaDir" || name == "#recycle" {
+                if name == "." || name == ".." || name.hasPrefix("._") || name == ".DS_Store" || DownloadCompletenessDetector.isIgnoredDirectory(name) {
                     continue
                 }
                 let childRel = relDir.isEmpty ? name : "\(relDir)/\(name)"

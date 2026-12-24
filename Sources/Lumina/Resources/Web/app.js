@@ -442,7 +442,7 @@
       ? `<span class="dur-pill">${esc(single.formattedDuration)}</span>`
       : `<span class="dur-pill">${folder.itemCount} 项</span>`;
 
-    const playHover = (single && single.mediaKind !== 'photo')
+    const playHover = (single && single.mediaKind !== 'photo' && !isAllDl)
       ? `<div class="play-hover"><div class="play-circle"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div></div>`
       : '';
 
@@ -522,13 +522,16 @@
     const ep = item.episodeCode ? `<span class="dur-pill">${esc(item.episodeCode)}</span>` : '<span></span>';
     const dur = item.formattedDuration ? `<span class="dur-pill">${esc(item.formattedDuration)}</span>` : '';
     const subParts = item.isDownloading ? ['下载未完成'] : [item.year, item.secondaryTitle || item.videoCodec].filter(Boolean);
+    const playHover = !item.isDownloading
+      ? `<div class="play-hover"><div class="play-circle"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div></div>`
+      : '';
     return `
       <div class="card" data-play-id="${item.id}" data-kind="${item.mediaKind}">
         <div class="card-thumb ${item.thumbUrl ? '' : 'img-ready'}">
           ${item.thumbUrl ? `<img src="${item.thumbUrl}" loading="lazy" alt="" onload="this.classList.add('loaded');this.parentElement.classList.add('img-ready')" onerror="this.parentElement.classList.add('img-ready')" />` : ''}
           <div class="card-vignette"></div>
           <div class="card-top"><div style="display:flex;align-items:center;gap:5px;">${badges.join('')}${watchedDot}</div>${moreBtn}</div>
-          <div class="play-hover"><div class="play-circle"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div></div>
+          ${playHover}
           <div class="card-bottom" style="bottom:${item.isInProgress ? '12px' : '9px'}">${ep}${dur}</div>
           ${progress}
         </div>
@@ -1277,6 +1280,10 @@
         if (item.mediaKind === 'photo') {
           openPhotoLightbox(item);
         } else {
+          if (item.isTempDownload) {
+            showToast('该文件为下载临时文件，请等待下载完成后刷新', true);
+            return;
+          }
           if (item.isDownloading && !confirm('该视频尚未下载完成，仍要播放吗？')) {
             return;
           }

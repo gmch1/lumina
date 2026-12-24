@@ -87,7 +87,7 @@ enum FTPListingParser {
             name = String(name[..<arrow.lowerBound])
         }
 
-        if name.isEmpty || name == "." || name == ".." || name.hasPrefix("._") || name == ".DS_Store" || name == "@eaDir" || name == "#recycle" {
+        if name.isEmpty || name == "." || name == ".." || name.hasPrefix("._") || name == ".DS_Store" || DownloadCompletenessDetector.isIgnoredDirectory(name) {
             return nil
         }
 

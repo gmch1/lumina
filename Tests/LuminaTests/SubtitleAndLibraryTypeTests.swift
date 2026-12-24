@@ -177,5 +177,25 @@ final class SubtitleAndLibraryTypeTests: XCTestCase {
         var validMP4 = Data(repeating: 0x3C, count: 400_000)
         validMP4.replaceSubrange(4..<8, with: Data("ftyp".utf8))
         XCTAssertFalse(DownloadCompletenessDetector.isIncompleteVideo(reader: SubtitleTestReader(validMP4), fileName: "good.mp4"))
+
+        // 6. qBittorrent .!qB temp extension detection, stripping & .unwanted directory exclusion
+        XCTAssertTrue(DownloadCompletenessDetector.hasTempDownloadExtension("Movie.2025.2160p.mkv.!qB"))
+        XCTAssertEqual(
+            DownloadCompletenessDetector.stripTempDownloadExtension(from: "Downloads/Movie.2025.2160p.mkv.!qB"),
+            "Downloads/Movie.2025.2160p.mkv"
+        )
+        XCTAssertTrue(DownloadCompletenessDetector.isIgnoredDirectory(".unwanted"))
+        XCTAssertTrue(DownloadCompletenessDetector.isIgnoredPath("Show.S01/.unwanted/Show.S01E03.mkv"))
+        XCTAssertFalse(DownloadCompletenessDetector.isIgnoredPath("Show.S01/Show.S01E01.mkv"))
+
+        // 7. 0-byte freshly allocated qBittorrent file -> incomplete!
+        XCTAssertTrue(DownloadCompletenessDetector.isIncompleteVideo(reader: SubtitleTestReader(Data()), fileName: "empty.mkv"))
+
+        // 8. 85%-downloaded MKV with first/last pieces present but a zero hole near 62% -> caught by 16-point sampling!
+        var almostDoneMKV = Data(repeating: 0x5A, count: 1_000_000)
+        almostDoneMKV[0] = 0x1A; almostDoneMKV[1] = 0x45; almostDoneMKV[2] = 0xDF; almostDoneMKV[3] = 0xA3
+        let holeStart = 600_000
+        almostDoneMKV.replaceSubrange(holeStart..<(holeStart + 80_000), with: Data(repeating: 0x00, count: 80_000))
+        XCTAssertTrue(DownloadCompletenessDetector.isIncompleteVideo(reader: SubtitleTestReader(almostDoneMKV), fileName: "almost_done.mkv"))
     }
 }

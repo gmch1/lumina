@@ -850,7 +850,7 @@ final class RemoteWebServer: ObservableObject {
         let isPriv = context.isPrivate
 
         if method == "GET" && segments == ["library"] {
-            let etag = "\"lib-v3-\(isPriv ? "p" : "n")-\(snap.dataVersion)\""
+            let etag = "\"lib-v4-\(isPriv ? "p" : "n")-\(snap.dataVersion)\""
             if !isPriv && ifNoneMatch == etag {
                 sendNotModified(connection, etag: etag, cacheControl: "no-cache")
                 return
@@ -1640,6 +1640,7 @@ final class RemoteWebServer: ObservableObject {
                 "isInProgress": item.isInProgress,
                 "isWatched": item.isWatched,
                 "isDownloading": item.isIncompleteDownload,
+                "isTempDownload": item.isTempDownloadFile,
                 "hasThumbnail": item.thumbnailPath != nil,
                 "thumbUrl": item.thumbnailPath != nil ? thumbURL(for: item.id) : "",
                 "technicalBadges": item.technicalBadges,

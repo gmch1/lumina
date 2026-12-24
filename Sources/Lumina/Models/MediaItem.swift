@@ -62,7 +62,13 @@ struct MediaItem: Identifiable, Hashable, Codable {
     var addedAt: Date
 
     var isIncompleteDownload: Bool {
-        probeStatus == .downloading
+        probeStatus == .downloading || isTempDownloadFile
+    }
+
+    /// True when the file is literally a downloader temporary file (e.g. qBittorrent `.!qB`, `.part`, or 0 bytes)
+    /// and should never be opened in the player.
+    var isTempDownloadFile: Bool {
+        fileSize < 16 * 1024 || DownloadCompletenessDetector.hasTempDownloadExtension(fileName)
     }
 
     static func makeFingerprint(size: Int64, modifiedAt: Date) -> String {

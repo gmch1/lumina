@@ -162,8 +162,8 @@ struct MediaCardView: View {
                     Spacer()
                 }
 
-                // Hover play indicator (purely visual cue; clicking anywhere on card plays immediately)
-                if isHovered {
+                // Hover play indicator (hidden for downloading/temp files so they never pretend to be playable)
+                if isHovered && !item.isIncompleteDownload {
                     ZStack {
                         Circle()
                             .fill(.ultraThinMaterial)
@@ -270,11 +270,18 @@ struct MediaCardView: View {
                 onPlay()
             }
         }
-        .confirmationDialog("该视频可能尚未下载完成", isPresented: $confirmPlayIncomplete) {
-            Button("继续播放") { onPlay() }
-            Button("取消", role: .cancel) {}
+        .confirmationDialog(
+            item.isTempDownloadFile ? "该文件正在下载中，暂无法播放" : "该视频可能尚未下载完成",
+            isPresented: $confirmPlayIncomplete
+        ) {
+            if !item.isTempDownloadFile {
+                Button("继续播放") { onPlay() }
+            }
+            Button(item.isTempDownloadFile ? "知道了" : "取消", role: .cancel) {}
         } message: {
-            Text("该文件可能尚未下载完成，播放容易中断。下载完成后刷新即可。")
+            Text(item.isTempDownloadFile
+                 ? "检测到下载临时文件（如 .!qB / 空文件），请等待下载完成后刷新媒体库。"
+                 : "该文件可能尚未下载完成，播放容易中断。下载完成后刷新即可。")
         }
         .contextMenu {
             Button(item.isInProgress ? "继续播放" : "立即播放", systemImage: "play.fill", action: onPlay)

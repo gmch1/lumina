@@ -430,7 +430,7 @@ enum WebDAVClient {
             }
 
             let name = relPath.split(separator: "/").last.map(String.init) ?? item.displayName ?? ""
-            if name.isEmpty || name == "." || name == ".." || name.hasPrefix("._") || name == ".DS_Store" || name == "@eaDir" || name == "#recycle" {
+            if name.isEmpty || name == "." || name == ".." || name.hasPrefix("._") || name == ".DS_Store" || DownloadCompletenessDetector.isIgnoredDirectory(name) {
                 continue
             }
 

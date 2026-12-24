@@ -18,15 +18,69 @@ struct MediaProbeResult {
     var isIncompleteDownload: Bool = false
 }
 
-/// Detects unfinished / BitTorrent preallocated video downloads with minimal I/O:
-/// 1. Companion control files (`.aria2`, `.!qB`, `.part`, `.xltd`, `.td`, `.bc!`, etc.) — 0 extra I/O.
-/// 2. 5-point 4 KB sampling (head, 25%, 50%, 75%, tail = 20 KB total, <10ms on LAN) checking for
-///    all-zero preallocated BT holes and missing MKV/MP4 container headers.
+/// Detects unfinished / qBittorrent / BitTorrent temporary & preallocated video downloads with minimal I/O:
+/// 1. Ignored torrent/NAS junk directories (`.unwanted`, `@eaDir`, `#recycle`, `.Trash`, etc.) — skipped completely.
+/// 2. Explicit downloader temp suffixes (`filename.mkv.!qB`, `.!ut`, `.part`, `.xltd`, `.td`, `.bc!`, etc.) and 0-byte/tiny files — 0 extra I/O.
+/// 3. Companion control files (`.aria2`, `.!qB`, `.part`, `.xltd.cfg`, etc.) — 0 extra I/O.
+/// 4. 16-point 4 KB-aligned sampling (~64 KB total, ~15ms on LAN) checking for sparse/preallocated BT zero holes
+///    and missing MKV/MP4/AVI/TS/FLV container headers before spawning ffprobe/ffmpeg.
 enum DownloadCompletenessDetector {
-    private static let companionSuffixes = [
-        ".aria2", ".!qb", ".part", ".xltd", ".xltd.cfg",
-        ".td", ".td.cfg", ".bc!", ".download", ".crdownload", ".tmp"
+    /// Directories that contain downloader partial junk or NAS metadata and must NEVER be indexed.
+    static let ignoredDirectoryNames: Set<String> = [
+        ".unwanted", "@eadir", "#recycle", ".recycle.bin", "$recycle.bin",
+        ".trash", ".trashes", ".@__thumb", ".spotlight-v100", ".fseventsd",
+        "system volume information"
     ]
+
+    /// Temporary extensions appended directly to downloading media files (e.g. qBittorrent `movie.mkv.!qB`).
+    static let tempDownloadSuffixes: [String] = [
+        ".!qb", ".!ut", ".part", ".xltd", ".td", ".bc!",
+        ".download", ".downloading", ".crdownload", ".incomplete", ".tmp"
+    ]
+
+    /// Sidecar companion control files placed alongside an actively downloading video file.
+    private static let companionSuffixes: [String] = [
+        ".aria2", ".!qb", ".!ut", ".part", ".xltd", ".xltd.cfg",
+        ".td", ".td.cfg", ".bc!", ".download", ".downloading", ".crdownload", ".tmp"
+    ]
+
+    /// True if a directory name should be skipped during recursive media scans (e.g. qBittorrent `.unwanted`).
+    static func isIgnoredDirectory(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return ignoredDirectoryNames.contains(lower)
+    }
+
+    /// True if any path component belongs to an ignored directory (e.g. `Series/.unwanted/ep01.mkv`).
+    static func isIgnoredPath(_ relativePath: String) -> Bool {
+        let parts = relativePath
+            .replacingOccurrences(of: "\\", with: "/")
+            .split(separator: "/", omittingEmptySubsequences: true)
+        for comp in parts.dropLast() {
+            if isIgnoredDirectory(String(comp)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// True if `fileName` ends with a downloader temporary suffix such as qBittorrent's `.!qB`.
+    static func hasTempDownloadExtension(_ fileName: String) -> Bool {
+        let lower = fileName.lowercased()
+        return tempDownloadSuffixes.contains { lower.hasSuffix($0) }
+    }
+
+    /// If `path` is a downloader temporary file wrapping a video (e.g. `Movie.2025.mkv.!qB`),
+    /// returns the underlying video path (`Movie.2025.mkv`); otherwise returns `nil`.
+    static func stripTempDownloadExtension(from path: String) -> String? {
+        let lower = path.lowercased()
+        for suffix in tempDownloadSuffixes where lower.hasSuffix(suffix) {
+            let stripped = String(path.dropLast(suffix.count))
+            if FilenameParser.isVideoFile(stripped) {
+                return stripped
+            }
+        }
+        return nil
+    }
 
     /// True if a BitTorrent / download-manager control file exists beside `relativePath`.
     static func hasDownloadingCompanion(relativePath: String, allLowercasePaths: Set<String>) -> Bool {
@@ -39,34 +93,52 @@ enum DownloadCompletenessDetector {
         return false
     }
 
-    /// Fast multi-point 4 KB sampling to catch preallocated BT files containing all-zero holes
-    /// or missing container headers before spawning ffprobe/ffmpeg.
-    static func isIncompleteVideo(reader: RandomAccessByteReader, fileName: String, sampleCount: Int = 5) -> Bool {
+    /// Fast multi-point 4 KB-aligned sampling to catch sparse/preallocated qBittorrent/BT files
+    /// containing zero holes or missing container headers before spawning ffprobe/ffmpeg.
+    static func isIncompleteVideo(reader: RandomAccessByteReader, fileName: String, sampleCount: Int = 17) -> Bool {
+        if hasTempDownloadExtension(fileName) {
+            return true
+        }
         let total = reader.totalSize
-        let chunkSize = 4096
-        guard total >= Int64(256 * 1024) else { return false }
-
-        let offsets: [Int64]
-        if sampleCount <= 3 {
-            offsets = [0, total / 2, max(0, total - Int64(chunkSize))]
-        } else {
-            offsets = [
-                0,
-                total / 4,
-                total / 2,
-                (total * 3) / 4,
-                max(0, total - Int64(chunkSize))
-            ]
+        // 0-byte or <16 KB video file is never a valid playable video (e.g. freshly started sparse qBittorrent file)
+        if total < Int64(16 * 1024) {
+            return true
         }
 
-        let ext = URL(fileURLWithPath: fileName).pathExtension.lowercased()
+        let chunkSize = 4096
+        let effectiveName = stripTempDownloadExtension(from: fileName) ?? fileName
+        let ext = URL(fileURLWithPath: effectiveName).pathExtension.lowercased()
+
+        // Build evenly spaced 4 KB-aligned offsets spanning [0% .. 100%]
+        let clampedSamples = max(3, min(sampleCount, 24))
+        var offsets: [Int64] = [0]
+        if total > Int64(chunkSize * 2) {
+            let interiorCount = clampedSamples - 2
+            let usableSpan = total - Int64(chunkSize)
+            if interiorCount > 0 && usableSpan > Int64(chunkSize) {
+                for i in 1...interiorCount {
+                    let pos = (total * Int64(i)) / Int64(interiorCount + 1)
+                    if pos > 0 && pos < usableSpan && pos != offsets.last {
+                        offsets.append(pos)
+                    }
+                }
+            }
+            let tailOffset = max(0, total - Int64(chunkSize))
+            if tailOffset != offsets.last {
+                offsets.append(tailOffset)
+            }
+        }
+
         for (idx, offset) in offsets.enumerated() {
-            guard let data = reader.read(at: offset, count: chunkSize), data.count >= 512 else {
+            guard let data = reader.read(at: offset, count: chunkSize), data.count >= 16 else {
                 continue
             }
-            // Normal compressed video entropy never produces a continuous 4 KB block of 0x00 bytes
-            if isAllZero(data) {
-                return true
+            // Normal compressed video entropy never produces a 4 KB block of all 0x00 bytes
+            // (or >=87.5% zeros in interior media payload blocks).
+            if idx == 0 {
+                if isAllZero(data) { return true }
+            } else {
+                if isZeroHole(data) { return true }
             }
             // Validate container magic bytes on head block (offset 0)
             if idx == 0 && data.count >= 16 {
@@ -80,6 +152,14 @@ enum DownloadCompletenessDetector {
                     if !validAtoms.contains(atomType) {
                         return true
                     }
+                } else if ext == "avi" {
+                    let magic = String(bytes: data[0..<4], encoding: .ascii) ?? ""
+                    if magic != "RIFF" { return true }
+                } else if ext == "flv" {
+                    let magic = String(bytes: data[0..<3], encoding: .ascii) ?? ""
+                    if magic != "FLV" { return true }
+                } else if ext == "ts" && data.count >= 189 {
+                    if data[0] != 0x47 || data[188] != 0x47 { return true }
                 }
             }
         }
@@ -93,6 +173,18 @@ enum DownloadCompletenessDetector {
             }
             return true
         }
+    }
+
+    /// True if all bytes are zero or >= 87.5% of a >= 1 KB interior video block consists of 0x00 bytes.
+    private static func isZeroHole(_ data: Data) -> Bool {
+        guard data.count >= 1024 else { return isAllZero(data) }
+        var zeroCount = 0
+        data.withUnsafeBytes { raw in
+            for b in raw where b == 0 {
+                zeroCount += 1
+            }
+        }
+        return zeroCount * 8 >= data.count * 7
     }
 }
 
@@ -163,24 +255,24 @@ enum MediaProbeService {
         remoteAccess: (RemoteSourceAccess, String, Int64)? = nil,
         isPrivate: Bool = false
     ) -> MediaProbeResult? {
-        // Fast pre-check (~5-10ms): detect preallocated BT / unfinished downloads before spawning ffprobe/ffmpeg
+        // Fast pre-check (~10-15ms): detect qBittorrent temp files & sparse/preallocated BT zero holes before spawning ffprobe/ffmpeg
+        var precheckReader: RandomAccessByteReader?
         if !fileName.isEmpty {
-            let reader: RandomAccessByteReader?
             let samples: Int
             if let (access, relPath, knownSize) = remoteAccess {
-                reader = access.makeByteReader(relativePath: relPath, knownFileSize: knownSize > 0 ? knownSize : nil)
+                precheckReader = access.makeByteReader(relativePath: relPath, knownFileSize: knownSize > 0 ? knownSize : nil)
                 switch access {
-                case .webdav, .ftp: samples = 3
-                default: samples = 5
+                case .webdav, .ftp: samples = 9
+                default: samples = 17
                 }
             } else if !input.hasPrefix("http://") && !input.hasPrefix("https://") {
-                reader = LocalFileByteReader(path: input)
-                samples = 5
+                precheckReader = LocalFileByteReader(path: input)
+                samples = 17
             } else {
-                reader = nil
-                samples = 5
+                samples = 17
             }
-            if let reader, DownloadCompletenessDetector.isIncompleteVideo(reader: reader, fileName: fileName, sampleCount: samples) {
+            if DownloadCompletenessDetector.hasTempDownloadExtension(fileName)
+                || (precheckReader.map { DownloadCompletenessDetector.isIncompleteVideo(reader: $0, fileName: fileName, sampleCount: samples) } ?? false) {
                 return MediaProbeResult(
                     duration: 0, width: 0, height: 0,
                     videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
@@ -203,6 +295,16 @@ enum MediaProbeService {
             ],
             timeout: 25
         ) else {
+            // If ffprobe couldn't even parse container headers on a readable file, treat it as incomplete/downloading
+            // rather than leaving it unbadged & falsely playable.
+            if let reader = precheckReader, reader.totalSize >= 0 {
+                return MediaProbeResult(
+                    duration: 0, width: 0, height: 0,
+                    videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
+                    thumbnailPath: nil, needsTimelineFix: false, timelineIssue: nil,
+                    capturedAt: nil, cameraModel: nil, isIncompleteDownload: true
+                )
+            }
             return nil
         }
 
@@ -265,6 +367,11 @@ enum MediaProbeService {
         // Multi-point intelligent thumbnail selection (skips intros/black frames)
         let thumbPath = extractSmartThumbnail(input: input, duration: duration, itemId: itemId, isPrivate: isPrivate)
 
+        // Post-probe completeness guard: if ffprobe succeeded on the header (e.g. qBittorrent
+        // "download first and last pieces first") but ffmpeg could not decode a single keyframe
+        // across 3 interior timestamps, the video payload is incomplete / missing pieces!
+        let missingMediaPayload = (thumbPath == nil && duration > 5 && width > 0)
+
         return MediaProbeResult(
             duration: duration,
             width: width,
@@ -277,17 +384,19 @@ enum MediaProbeService {
             needsTimelineFix: needsTimelineFix,
             timelineIssue: timelineIssue,
             capturedAt: capturedAt,
-            cameraModel: nil
+            cameraModel: nil,
+            isIncompleteDownload: missingMediaPayload
         )
     }
 
     private static func extractSmartThumbnail(input: String, duration: Double, itemId: UUID, isPrivate: Bool) -> String? {
-        // Sample 2-3 timestamps across 15%-35% to avoid studio logos / black transitions
+        // Sample up to 3 timestamps across 16%-55% to avoid studio logos / black frames
+        // and verify interior media payload is actually present.
         let timestamps: [Double]
         if duration > 120 {
-            timestamps = [duration * 0.16, duration * 0.30]
+            timestamps = [duration * 0.16, duration * 0.30, duration * 0.55]
         } else if duration > 15 {
-            timestamps = [duration * 0.22, duration * 0.45]
+            timestamps = [duration * 0.22, duration * 0.45, duration * 0.70]
         } else {
             timestamps = [max(0, duration * 0.3)]
         }

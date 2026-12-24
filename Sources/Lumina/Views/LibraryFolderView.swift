@@ -128,7 +128,7 @@ struct FolderCardView: View {
                         endPoint: .bottom
                     )
 
-                    if isHovered && canDirectPlaySingle && folder.singleItem?.mediaKind != .photo {
+                    if isHovered && canDirectPlaySingle && folder.singleItem?.mediaKind != .photo && !folder.isAllDownloading {
                         ZStack {
                             Circle()
                                 .fill(.ultraThinMaterial)
@@ -258,15 +258,22 @@ struct FolderCardView: View {
                 onOpen()
             }
         }
-        .confirmationDialog("该视频可能尚未下载完成", isPresented: $confirmPlayIncomplete) {
-            Button("继续播放") {
-                if let single = folder.singleItem {
-                    onPlaySingleItem?(single)
+        .confirmationDialog(
+            (folder.singleItem?.isTempDownloadFile ?? false) ? "该文件正在下载中，暂无法播放" : "该视频可能尚未下载完成",
+            isPresented: $confirmPlayIncomplete
+        ) {
+            if !(folder.singleItem?.isTempDownloadFile ?? false) {
+                Button("继续播放") {
+                    if let single = folder.singleItem {
+                        onPlaySingleItem?(single)
+                    }
                 }
             }
-            Button("取消", role: .cancel) {}
+            Button((folder.singleItem?.isTempDownloadFile ?? false) ? "知道了" : "取消", role: .cancel) {}
         } message: {
-            Text("该文件可能尚未下载完成，播放容易中断。下载完成后刷新即可。")
+            Text((folder.singleItem?.isTempDownloadFile ?? false)
+                 ? "检测到下载临时文件（如 .!qB / 空文件），请等待下载完成后刷新媒体库。"
+                 : "该文件可能尚未下载完成，播放容易中断。下载完成后刷新即可。")
         }
     }
 }
