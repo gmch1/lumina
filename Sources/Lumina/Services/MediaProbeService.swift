@@ -398,7 +398,7 @@ enum MediaProbeService {
         let readGroup = DispatchGroup()
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            outData = (try? stdoutPipe.fileHandleForReading.readToEnd()) ?? Data()
             readGroup.leave()
         }
 

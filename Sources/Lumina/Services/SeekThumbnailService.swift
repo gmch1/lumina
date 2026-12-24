@@ -346,7 +346,7 @@ final class SeekThumbnailService: @unchecked Sendable {
         let readGroup = DispatchGroup()
         readGroup.enter()
         DispatchQueue.global(qos: isInteractive ? .userInitiated : .background).async {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outData = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
             readGroup.leave()
         }
 

@@ -56,10 +56,19 @@ final class DatabaseManager {
 
         let dbURL = appSupportDirectory.appendingPathComponent(dbFileName)
         if sqlite3_open(dbURL.path, &db) != SQLITE_OK {
-            fatalError("Unable to open SQLite database at \(dbURL.path)")
+            if !isPrivate {
+                print("[Database] Failed to open \(dbURL.path), falling back to in-memory SQLite")
+            }
+            if let bad = db {
+                sqlite3_close(bad)
+                db = nil
+            }
+            _ = sqlite3_open(":memory:", &db)
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dbURL.path)
         }
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dbURL.path)
 
+        execute("PRAGMA busy_timeout = 5000;")
         execute("PRAGMA journal_mode = WAL;")
         execute("PRAGMA foreign_keys = ON;")
         runMigrations()

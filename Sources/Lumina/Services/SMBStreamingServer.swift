@@ -1524,13 +1524,15 @@ final class SMBStreamingServer {
         }
 
         // Parse real-time ffmpeg `-progress pipe:2` telemetry (out_time_us, speed, bitrate)
+        // Uses Swift throwing `read(upToCount:)` instead of legacy `availableData` to avoid uncatchable ObjC NSException on concurrent close!
+        let cancelled = ManagedFlag()
+        let cleanedUp = ManagedFlag()
         let progressQueue = DispatchQueue(label: "com.lumina.transcode.progress", qos: .utility)
         progressQueue.async { [weak self] in
             let fh = progressPipe.fileHandleForReading
             var pendingText = ""
-            while true {
-                let data = fh.availableData
-                if data.isEmpty { break }
+            while !cancelled.isSet {
+                guard let data = try? fh.read(upToCount: 4096), !data.isEmpty else { break }
                 if let str = String(data: data, encoding: .utf8) {
                     pendingText += str
                     let lines = pendingText.components(separatedBy: "\n")
@@ -1551,14 +1553,15 @@ final class SMBStreamingServer {
                     }
                 }
             }
+            try? fh.close()
             self?.updateTranscodeTelemetry(itemId: itemId) { $0.isActive = false }
         }
 
-        let cancelled = ManagedFlag()
         let cleanup: () -> Void = { [weak self] in
             if !cancelled.isSet {
                 cancelled.set()
             }
+            guard cleanedUp.claimOnce() else { return }
             if process.isRunning {
                 process.terminate()
             }
@@ -1566,7 +1569,6 @@ final class SMBStreamingServer {
             self?.activeTranscodeProcesses.removeValue(forKey: procId)
             self?.registryLock.unlock()
             try? pipe.fileHandleForReading.close()
-            try? progressPipe.fileHandleForReading.close()
             self?.updateTranscodeTelemetry(itemId: itemId) { $0.isActive = false }
         }
 
@@ -1702,5 +1704,13 @@ private final class ManagedFlag {
         lock.lock()
         flag = true
         lock.unlock()
+    }
+
+    func claimOnce() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if flag { return false }
+        flag = true
+        return true
     }
 }

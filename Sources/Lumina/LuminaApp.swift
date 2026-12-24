@@ -1,10 +1,16 @@
 import SwiftUI
 import AppKit
+import Darwin
 
 @main
 struct LuminaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var library = LibraryManager()
+
+    init() {
+        // Prevent SIGPIPE from killing the app when remote HTTP/SMB clients or ffmpeg pipes close early
+        signal(SIGPIPE, SIG_IGN)
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -32,7 +38,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        SeekThumbnailService.shared.suspendAllActivity()
         RemoteWebServer.shared.stop()
+        SMBStreamingServer.shared.suspendForSystemSleep()
         SMBStreamingServer.shared.purgePrivateTargets()
         PrivateSpaceManager.shared.lock()
     }

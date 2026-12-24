@@ -1729,8 +1729,10 @@ final class RemoteWebServer: ObservableObject {
         registry.register(id: procId, process: process)
 
         let cancelled = RemoteFlag()
+        let cleanedUp = RemoteFlag()
         let cleanup: () -> Void = {
             if !cancelled.isSet { cancelled.set() }
+            guard cleanedUp.claimOnce() else { return }
             if process.isRunning { process.terminate() }
             try? pipe.fileHandleForReading.close()
             registry.unregister(id: procId)
@@ -1923,6 +1925,14 @@ private final class RemoteFlag: @unchecked Sendable {
         lock.lock()
         flag = true
         lock.unlock()
+    }
+
+    func claimOnce() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if flag { return false }
+        flag = true
+        return true
     }
 }
 

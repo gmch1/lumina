@@ -774,6 +774,50 @@ enum RemoteWebUI {
     transition: transform 0.14s ease;
   }
   .autoplay-play-btn:hover { transform: scale(1.04); }
+  .player-error-gate {
+    position: absolute;
+    inset: 0;
+    z-index: 13;
+    display: none;
+    place-items: center;
+    background: rgba(8,10,16,0.78);
+    backdrop-filter: blur(8px);
+  }
+  .player-error-gate.show { display: grid; }
+  .player-error-card {
+    padding: 22px 26px;
+    border-radius: 16px;
+    background: rgba(20,23,33,0.94);
+    border: 1px solid rgba(255,255,255,0.14);
+    text-align: center;
+    max-width: 360px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+  .player-error-msg { font-size: 14px; color: rgba(255,255,255,0.88); line-height: 1.5; }
+  .toast-bar {
+    position: fixed;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%) translateY(14px);
+    padding: 9px 18px;
+    border-radius: 99px;
+    background: rgba(22,25,36,0.92);
+    border: 1px solid rgba(255,255,255,0.18);
+    backdrop-filter: blur(14px);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 500;
+    z-index: 2000;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+  }
+  .toast-bar.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .toast-bar.err { border-color: rgba(251,146,60,0.55); color: #fdba74; }
   .seek-blur-backdrop {
     position: absolute;
     inset: 0;
@@ -1021,6 +1065,16 @@ enum RemoteWebUI {
       </button>
     </div>
 
+    <div class="player-error-gate" id="playerErrorGate">
+      <div class="player-error-card">
+        <div class="player-error-msg" id="playerErrorMsg">播放中断，请检查 Mac 或网络连接</div>
+        <div class="btn-row">
+          <button class="btn-primary" id="playerRetryBtn" type="button">重试</button>
+          <button class="btn-secondary" id="playerErrBackBtn" type="button">返回</button>
+        </div>
+      </div>
+    </div>
+
     <div class="player-hud-top">
       <button class="back-btn" id="closePlayerBtn">← 返回</button>
       <div class="player-title-wrap">
@@ -1139,6 +1193,8 @@ enum RemoteWebUI {
   </div>
 </div>
 
+<div class="toast-bar" id="toastBar"></div>
+
 <script>
 (() => {
   const PRIVATE_TOKEN_KEY = 'lumina.web.private.token';
@@ -1164,6 +1220,27 @@ enum RemoteWebUI {
 
   const $ = (id) => document.getElementById(id);
   const videoEl = $('videoEl');
+
+  // --- Global Frontend Error Boundary & Toast Feedback ---
+  let toastTimer = null;
+  function showToast(msg, isError = false) {
+    const el = $('toastBar');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.toggle('err', isError);
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), isError ? 3600 : 2200);
+  }
+  window.addEventListener('error', (e) => {
+    if (e?.message && !String(e.message).includes('ResizeObserver')) {
+      showToast('页面出现异常，请刷新重试', true);
+    }
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    if (e?.reason?.name === 'AbortError') return;
+    showToast('请求异常，请检查 Mac 服务是否在线', true);
+  });
 
   // --- History API SPA Router (/watch/:id, /series/:id, /movies, /shows, /home-media, /library/:id, /private/...) ---
   function routePrefix() {
@@ -1330,37 +1407,49 @@ enum RemoteWebUI {
   }
 
   async function loadAll(applyRoute = false) {
-    const infoRes = await fetch('/api/info');
-    state.info = await infoRes.json();
+    try {
+      const infoRes = await fetch('/api/info');
+      if (!infoRes.ok) throw new Error(`HTTP ${infoRes.status}`);
+      state.info = await infoRes.json();
 
-    // Re-validate sessionStorage private token on refresh (closing browser/tab clears sessionStorage!)
-    if (state.privateToken && state.info.webPrivateEnabled !== false) {
-      const libRes = await fetch('/api/private/library', { headers: { 'X-Lumina-Private-Token': state.privateToken } });
-      if (libRes.ok) {
-        state.isPrivate = true;
-        state.lib = await libRes.json();
-      } else {
-        state.privateToken = '';
-        state.isPrivate = false;
-        sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
+      // Re-validate sessionStorage private token on refresh (closing browser/tab clears sessionStorage!)
+      if (state.privateToken && state.info.webPrivateEnabled !== false) {
+        const libRes = await fetch('/api/private/library', { headers: { 'X-Lumina-Private-Token': state.privateToken } });
+        if (libRes.ok) {
+          state.isPrivate = true;
+          state.lib = await libRes.json();
+        } else {
+          state.privateToken = '';
+          state.isPrivate = false;
+          sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
+        }
       }
-    }
 
-    if (!state.isPrivate) {
-      const libRes = await fetch('/api/library');
-      state.lib = await libRes.json();
-    }
+      if (!state.isPrivate) {
+        const libRes = await fetch('/api/library');
+        if (!libRes.ok) throw new Error(`HTTP ${libRes.status}`);
+        state.lib = await libRes.json();
+      }
 
-    updateSpaceChrome();
-    $('countMovies').textContent = (state.lib.movies || []).length;
-    $('countShows').textContent = (state.lib.series || []).length;
-    $('countHomeMedia').textContent = (state.lib.homeMedia || []).length;
-    renderSourceSidebar();
-    if (applyRoute) {
-      applyRouteFromLocation(false);
-    } else {
-      renderMain();
-      syncDocumentTitle();
+      updateSpaceChrome();
+      $('countMovies').textContent = (state.lib.movies || []).length;
+      $('countShows').textContent = (state.lib.series || []).length;
+      $('countHomeMedia').textContent = (state.lib.homeMedia || []).length;
+      renderSourceSidebar();
+      if (applyRoute) {
+        applyRouteFromLocation(false);
+      } else {
+        renderMain();
+        syncDocumentTitle();
+      }
+    } catch {
+      $('content').innerHTML = `
+        <div class="empty">
+          <div style="margin-bottom:14px;">无法连接 Mac 端 Lumina 服务，请确认设备未休眠且在同一局域网</div>
+          <button class="btn-primary" id="retryLoadAllBtn" type="button">重新连接</button>
+        </div>`;
+      const btn = $('retryLoadAllBtn');
+      if (btn) btn.onclick = () => loadAll(applyRoute);
     }
   }
 
@@ -1590,7 +1679,9 @@ enum RemoteWebUI {
   // --- Photo Lightbox ---
   function openPhotoLightbox(item) {
     $('lightboxTitle').textContent = item.title;
-    $('lightboxImg').src = state.isPrivate
+    const img = $('lightboxImg');
+    img.onerror = () => showToast('照片加载失败', true);
+    img.src = state.isPrivate
       ? `/api/private/photo/${item.id}?pt=${encodeURIComponent(state.privateToken)}`
       : `/api/photo/${item.id}`;
     $('lightbox').classList.add('open');
@@ -1626,6 +1717,7 @@ enum RemoteWebUI {
     $('seekbarPreviewImg').classList.remove('loaded');
     $('seekbarPreviewImg').removeAttribute('src');
     $('autoplayGate').classList.remove('show');
+    $('playerErrorGate').classList.remove('show');
 
     $('playerOverlay').classList.add('open');
     const needEpSuffix = item.episodeCode && !(item.title || '').includes(item.episodeCode);
@@ -1687,6 +1779,7 @@ enum RemoteWebUI {
     }
     videoEl.playbackRate = Number($('speedSelect').value) || 1;
     $('autoplayGate').classList.remove('show');
+    $('playerErrorGate').classList.remove('show');
     const playPromise = videoEl.play();
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch((err) => {
@@ -1739,6 +1832,7 @@ enum RemoteWebUI {
     pendingSeekTarget = null;
     clearPreviewObjectURLs();
     $('autoplayGate').classList.remove('show');
+    $('playerErrorGate').classList.remove('show');
     $('seekBlurBackdrop').classList.remove('show');
     $('seekBlurBackdrop').removeAttribute('src');
     $('seekbarPreview').classList.remove('loading');
@@ -1880,11 +1974,25 @@ enum RemoteWebUI {
 
   videoEl.addEventListener('playing', () => {
     $('autoplayGate').classList.remove('show');
+    $('playerErrorGate').classList.remove('show');
     $('playerLoading').classList.remove('show');
     $('seekBlurBackdrop').classList.remove('show');
     $('playPauseBtn').innerHTML = ICON_PAUSE;
     revealHUD();
   });
+  videoEl.addEventListener('error', () => {
+    // Ignore intentional reset when closing the player
+    if (!state.playingItem || !videoEl.getAttribute('src') || !$('playerOverlay').classList.contains('open')) return;
+    $('playerLoading').classList.remove('show');
+    $('autoplayGate').classList.remove('show');
+    $('playerErrorMsg').textContent = '播放中断，请检查 Mac 或网络连接';
+    $('playerErrorGate').classList.add('show');
+  });
+  $('playerRetryBtn').onclick = () => {
+    $('playerErrorGate').classList.remove('show');
+    startStreamAt(effectiveCurrentTime());
+  };
+  $('playerErrBackBtn').onclick = () => closePlayer({ updateUrl: true });
   $('autoplayGate').onclick = () => {
     $('autoplayGate').classList.remove('show');
     videoEl.play().catch(() => {});
@@ -2078,8 +2186,14 @@ enum RemoteWebUI {
     renderMain();
   };
   $('refreshBtn').onclick = async () => {
-    await fetch('/api/scan', { method: 'POST' });
-    setTimeout(loadAll, 800);
+    try {
+      const res = await fetch('/api/scan', { method: 'POST' });
+      if (!res.ok) throw new Error();
+      showToast('已开始刷新媒体库');
+      setTimeout(() => loadAll(false), 800);
+    } catch {
+      showToast('刷新失败，请检查 Mac 连接', true);
+    }
   };
 
   // --- Web Private Space PIN Modal & Lock/Unlock ---
@@ -2291,10 +2405,16 @@ enum RemoteWebUI {
   };
   $('clearPrivProgressBtn').onclick = async () => {
     const label = state.isPrivate ? '隐私空间' : '当前媒体库';
-    if (!confirm(`确定一键清理${label}的全部观看进度？`)) return;
-    const endpoint = state.isPrivate ? '/api/private/clear-progress' : '/api/clear-progress';
-    await fetch(endpoint, { method: 'POST', headers: apiHeaders() });
-    await loadAll();
+    if (!confirm(`确定清理${label}的全部观看进度？`)) return;
+    try {
+      const endpoint = state.isPrivate ? '/api/private/clear-progress' : '/api/clear-progress';
+      const res = await fetch(endpoint, { method: 'POST', headers: apiHeaders() });
+      if (!res.ok) throw new Error();
+      showToast('观看进度已清理');
+      await loadAll(false);
+    } catch {
+      showToast('清理失败，请重试', true);
+    }
   };
 
   window.addEventListener('keydown', (e) => {
