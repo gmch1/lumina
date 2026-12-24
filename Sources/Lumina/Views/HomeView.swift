@@ -1,0 +1,268 @@
+import SwiftUI
+
+struct HomeView: View {
+    @EnvironmentObject private var library: LibraryManager
+
+    let onAddSource: () -> Void
+    let onPlay: (MediaItem, Bool) -> Void
+    let onInspect: (MediaItem) -> Void
+    let onOpenSeries: (SeriesGroup) -> Void
+
+    var body: some View {
+        if library.sources.isEmpty {
+            onboardingView
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 34) {
+                    if let hero = library.heroItem {
+                        heroBanner(for: hero)
+                            .padding(.horizontal, 28)
+                    }
+
+                    if !library.continueWatchingItems.isEmpty {
+                        horizontalMediaShelf(title: "继续观看", items: library.continueWatchingItems)
+                    }
+
+                    if !library.seriesGroups.isEmpty {
+                        horizontalSeriesShelf(title: "剧集", groups: library.seriesGroups)
+                    }
+
+                    if !library.movieItems.isEmpty {
+                        horizontalMediaShelf(title: "电影", items: library.movieItems)
+                    }
+
+                    if !library.recentlyAddedItems.isEmpty {
+                        horizontalMediaShelf(title: "最近添加", items: Array(library.recentlyAddedItems.prefix(16)))
+                    }
+                }
+                .padding(.top, 10)
+                .padding(.bottom, 48)
+            }
+        }
+    }
+
+    // MARK: - Apple TV Style Featured Hero Banner
+
+    private func heroBanner(for item: MediaItem) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            LocalThumbnailImage(path: item.thumbnailPath)
+                .frame(height: 350)
+                .frame(maxWidth: .infinity)
+                .clipped()
+
+            // Rich Apple TV multi-stop cinematic gradient
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.0),
+                    .init(color: .black.opacity(0.28), location: 0.45),
+                    .init(color: .black.opacity(0.88), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            LinearGradient(
+                colors: [.black.opacity(0.72), .clear],
+                startPoint: .leading,
+                endPoint: .center
+            )
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    if item.isInProgress {
+                        Text("继续观看")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(.white, in: Capsule())
+                    }
+                    ForEach(item.technicalBadges, id: \.self) { badge in
+                        TechPill(text: badge, accent: badge == "4K" || badge == "HDR10" || badge == "DV")
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.title)
+                        .font(.system(size: 34, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .shadow(color: .black.opacity(0.5), radius: 10)
+
+                    HStack(spacing: 8) {
+                        if let secondary = item.secondaryTitle {
+                            Text(secondary)
+                        }
+                        if let year = item.year {
+                            Text("· \(String(year))")
+                        }
+                        if !item.formattedDuration.isEmpty {
+                            Text("· \(item.formattedDuration)")
+                        }
+                        Text("· \(item.formattedFileSize)")
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.white.opacity(0.76))
+                }
+
+                if item.isInProgress {
+                    HStack(spacing: 10) {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(.white.opacity(0.28))
+                                Capsule().fill(.white).frame(width: max(12, geo.size.width * item.progress))
+                            }
+                        }
+                        .frame(width: 220, height: 4)
+                        Text("已观看 \(Int(item.progress * 100))%")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        onPlay(item, false)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "play.fill")
+                            Text(item.isInProgress ? "继续播放" : "立即播放")
+                                .fontWeight(.semibold)
+                        }
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 11)
+                        .background(.white, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        onInspect(item)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "info.circle")
+                            Text("影片详情")
+                                .fontWeight(.medium)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 11)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 4)
+            }
+            .padding(32)
+        }
+        .frame(height: 350)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(.white.opacity(0.14), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.55), radius: 26, y: 12)
+    }
+
+    // MARK: - Horizontal Shelves
+
+    private func horizontalMediaShelf(title: String, items: [MediaItem]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.95))
+                Text("\(items.count)")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.4))
+                Spacer()
+            }
+            .padding(.horizontal, 28)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 18) {
+                    ForEach(items) { item in
+                        MediaCardView(
+                            item: item,
+                            onPlay: { onPlay(item, false) },
+                            onInspect: { onInspect(item) },
+                            onPlayFromStart: { onPlay(item, true) },
+                            onToggleWatched: { library.toggleWatched(item: item) }
+                        )
+                        .frame(width: 280)
+                    }
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 6)
+            }
+        }
+    }
+
+    private func horizontalSeriesShelf(title: String, groups: [SeriesGroup]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.95))
+                Text("\(groups.count)")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.4))
+                Spacer()
+            }
+            .padding(.horizontal, 28)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 18) {
+                    ForEach(groups) { group in
+                        SeriesCardView(series: group) {
+                            onOpenSeries(group)
+                        }
+                        .frame(width: 280)
+                    }
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 6)
+            }
+        }
+    }
+
+    // MARK: - Empty Onboarding
+
+    private var onboardingView: some View {
+        VStack(spacing: 24) {
+            Spacer()
+            LuminaBrandMark(size: 84)
+                .shadow(color: Color.cyan.opacity(0.28), radius: 28, y: 10)
+
+            VStack(spacing: 8) {
+                Text("欢迎使用 Lumina")
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                Text("专为 Apple Silicon 打造的原生影音中心\n支持本地目录与免挂载 SMB2/3，离线智能抽帧刮削与 VideoToolbox 硬件直解")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(4)
+            }
+
+            Button {
+                onAddSource()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "plus.circle.fill")
+                    Text("添加第一个媒体库")
+                        .fontWeight(.semibold)
+                }
+                .foregroundStyle(.black)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 12)
+                .background(.white, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 6)
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}

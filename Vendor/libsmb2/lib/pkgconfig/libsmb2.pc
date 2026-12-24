@@ -1,0 +1,15 @@
+# libsmb2 pkg-config file
+
+prefix=/Users/ming/projects/mac-video-player/Vendor/libsmb2
+exec_prefix=/Users/ming/projects/mac-video-player/Vendor/libsmb2
+libdir=/Users/ming/projects/mac-video-player/Vendor/libsmb2/lib
+includedir=/Users/ming/projects/mac-video-player/Vendor/libsmb2/include
+
+Name: libsmb2
+Description: libsmb2 is a client library for accessing SMB shares over a network.
+Version: 7.0.0
+Requires:
+Conflicts:
+Libs: -L"${libdir}" -lsmb2
+Libs.private: -framework GSS -framework Kerberos
+Cflags: -I"${includedir}"

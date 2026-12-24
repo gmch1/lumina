@@ -1,0 +1,526 @@
+import SwiftUI
+
+enum SidebarDestination: Hashable {
+    case home
+    case movies
+    case shows
+    case homeMedia
+    case allVideos
+    case source(UUID)
+}
+
+struct MainContentView: View {
+    @EnvironmentObject private var library: LibraryManager
+
+    @State private var selection: SidebarDestination? = .home
+    @State private var searchText = ""
+    @State private var showAddSourceSheet = false
+    @State private var editingSource: MediaSource?
+    @State private var showSettingsSheet = false
+    @State private var inspectedItem: MediaItem?
+    @State private var selectedSeries: SeriesGroup?
+    @State private var activePlaybackItem: MediaItem?
+    @State private var activePlaybackStartFromZero = false
+    @State private var activePhotoLightbox: (photos: [MediaItem], index: Int)? = nil
+
+    private let backgroundCanvas = Color(red: 0.047, green: 0.052, blue: 0.068)
+
+    var body: some View {
+        ZStack {
+            NavigationSplitView {
+                sidebarView
+                    .navigationSplitViewColumnWidth(min: 215, ideal: 235, max: 280)
+            } detail: {
+                ZStack {
+                    // Deep Apple TV ambient dark background
+                    backgroundCanvas.ignoresSafeArea()
+                    RadialGradient(
+                        colors: [Color.white.opacity(0.05), .clear],
+                        center: .top,
+                        startRadius: 20,
+                        endRadius: 640
+                    )
+                    .ignoresSafeArea()
+
+                    if let series = selectedSeries {
+                        SeriesDetailView(
+                            series: refreshedSeries(series),
+                            onBack: { selectedSeries = nil },
+                            onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
+                            onInspect: { inspectedItem = $0 }
+                        )
+                    } else {
+                        detailContent
+                    }
+                }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    topBarView
+                }
+            }
+            .sheet(isPresented: $showAddSourceSheet) {
+                AddSourceSheet()
+                    .environmentObject(library)
+            }
+            .sheet(item: $editingSource) { src in
+                AddSourceSheet(editingSource: src)
+                    .environmentObject(library)
+            }
+            .sheet(isPresented: $showSettingsSheet) {
+                SettingsSheet()
+                    .environmentObject(library)
+            }
+            .sheet(item: $inspectedItem) { item in
+                MediaDetailView(
+                    item: refreshedItem(item),
+                    source: library.source(for: item),
+                    onPlay: { fromStart in
+                        inspectedItem = nil
+                        startPlayback(item, fromStart: fromStart)
+                    },
+                    onToggleWatched: {
+                        library.toggleWatched(item: item)
+                    }
+                )
+            }
+
+            // Full-bleed Photo Lightbox for Home Photos
+            if let lightbox = activePhotoLightbox {
+                PhotoLightboxView(
+                    photos: lightbox.photos,
+                    currentIndex: lightbox.index,
+                    onClose: { activePhotoLightbox = nil }
+                )
+                .environmentObject(library)
+                .transition(.opacity.animation(.easeInOut(duration: 0.2)))
+                .zIndex(95)
+            }
+
+            // Full-bleed Apple TV Theater Player overlay
+            if let playItem = activePlaybackItem {
+                PlayerOverlayView(
+                    item: playItem,
+                    startFromZero: activePlaybackStartFromZero,
+                    onClose: {
+                        activePlaybackItem = nil
+                    },
+                    onPlayNext: { next in
+                        activePlaybackStartFromZero = false
+                        activePlaybackItem = next
+                    },
+                    onPlayerReady: { controller in
+                        VerificationRunner.shared.activePlayer = controller
+                    }
+                )
+                .environmentObject(library)
+                .transition(.opacity.animation(.easeInOut(duration: 0.22)))
+                .zIndex(100)
+            }
+        }
+        .onChange(of: selection) { _, _ in
+            selectedSeries = nil
+        }
+        .task {
+            await VerificationRunner.shared.runIfRequested(
+                library: library,
+                openSeries: { selectedSeries = $0 },
+                closeSeries: { selectedSeries = nil },
+                playItem: { item, fromStart in startPlayback(item, fromStart: fromStart) },
+                closePlayer: { activePlaybackItem = nil }
+            )
+        }
+    }
+
+    // MARK: - Sidebar
+
+    private var sidebarView: some View {
+        List(selection: $selection) {
+            // Minimalist brand header
+            HStack(spacing: 10) {
+                LuminaBrandMark(size: 26)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Lumina")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.96))
+                    Text("原生影音中心")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 6)
+            .listRowSeparator(.hidden)
+
+            Section("浏览") {
+                sidebarRow("立即观看", icon: "play.tv")
+                    .tag(SidebarDestination.home)
+                sidebarRow("电影", icon: "film")
+                    .tag(SidebarDestination.movies)
+                sidebarRow("剧集", icon: "tv")
+                    .tag(SidebarDestination.shows)
+                sidebarRow("家庭视频与照片", icon: "photo.on.rectangle.angled")
+                    .tag(SidebarDestination.homeMedia)
+                sidebarRow("全部视频", icon: "square.grid.2x2")
+                    .tag(SidebarDestination.allVideos)
+            }
+
+            Section {
+                ForEach(library.sources) { src in
+                    HStack(spacing: 9) {
+                        Image(systemName: src.kind == .smb ? "server.rack" : "folder")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(src.kind == .smb ? Color.cyan : Color.blue)
+                            .frame(width: 20)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(src.name)
+                                .lineLimit(1)
+                            Text("\(src.contentType.label) · \(src.kind == .smb ? "SMB" : "本地")")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tag(SidebarDestination.source(src.id))
+                    .contextMenu {
+                        Button("增量刷新（仅扫新增/变更）", systemImage: "arrow.clockwise") {
+                            Task { await library.scanSource(src) }
+                        }
+                        if src.kind == .smb {
+                            Button("编辑连接信息...", systemImage: "pencil") {
+                                editingSource = src
+                            }
+                        }
+                        Button("强制重新刮削与抽帧", systemImage: "sparkles") {
+                            library.forceRescrapeSource(src)
+                        }
+                        Divider()
+                        Button("移除媒体库", systemImage: "trash", role: .destructive) {
+                            if selection == .source(src.id) { selection = .home }
+                            library.removeSource(src)
+                        }
+                    }
+                }
+
+                Button {
+                    showAddSourceSheet = true
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: "plus.circle")
+                            .font(.system(size: 14, weight: .medium))
+                            .frame(width: 20)
+                        Text("添加媒体库...")
+                    }
+                    .foregroundStyle(.white.opacity(0.82))
+                }
+                .buttonStyle(.plain)
+                .padding(.vertical, 4)
+            } header: {
+                Text("媒体库")
+            }
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom) {
+            if let banner = library.statusBanner {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(banner)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.ultraThinMaterial)
+            }
+        }
+    }
+
+    // MARK: - Top Bar
+
+    private var topBarView: some View {
+        HStack(spacing: 12) {
+            if selectedSeries != nil {
+                Button {
+                    selectedSeries = nil
+                } label: {
+                    Label("返回", systemImage: "chevron.left")
+                        .font(.callout.weight(.medium))
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial, in: Capsule())
+            } else {
+                Text(currentPageTitle)
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.95))
+            }
+
+            Spacer()
+
+            if let err = library.errorBanner {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.caption)
+                        .lineLimit(1)
+                    Button {
+                        library.errorBanner = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.orange.opacity(0.16), in: Capsule())
+            }
+
+            // Search pill
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("搜索影片、剧集、文件名...", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .frame(width: 210)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 0.8))
+
+            Button {
+                showSettingsSheet = true
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .frame(width: 30, height: 30)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .help("存储与缓存设置 (⌘,)")
+            .keyboardShortcut(",", modifiers: .command)
+
+            Button {
+                library.rescanAll()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .frame(width: 30, height: 30)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .help("刷新全部媒体库")
+            .disabled(library.sources.isEmpty || library.isScanning)
+
+            Button {
+                showAddSourceSheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("添加源")
+                        .font(.callout.weight(.medium))
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 6)
+                .background(.white.opacity(0.14), in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 26)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+        .background(
+            LinearGradient(
+                colors: [backgroundCanvas.opacity(0.95), backgroundCanvas.opacity(0.0)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+    }
+
+    // MARK: - Detail Views
+
+    @ViewBuilder
+    private var detailContent: some View {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            let matched = library.items.filter { item in
+                item.title.localizedCaseInsensitiveContains(query)
+                    || (item.secondaryTitle?.localizedCaseInsensitiveContains(query) ?? false)
+                    || (item.seriesName?.localizedCaseInsensitiveContains(query) ?? false)
+                    || item.fileName.localizedCaseInsensitiveContains(query)
+            }
+            mediaGrid(title: "搜索结果 (\(matched.count))", items: matched)
+        } else {
+            switch selection ?? .home {
+            case .home:
+                HomeView(
+                    onAddSource: { showAddSourceSheet = true },
+                    onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
+                    onInspect: { inspectedItem = $0 },
+                    onOpenSeries: { selectedSeries = $0 }
+                )
+
+            case .movies:
+                mediaGrid(title: "电影", items: library.movieItems)
+
+            case .shows:
+                showsGrid(groups: library.seriesGroups)
+
+            case .homeMedia:
+                HomeMediaView(
+                    onPlayVideo: { startPlayback($0, fromStart: false) },
+                    onOpenPhoto: { photo, all in
+                        let idx = all.firstIndex(where: { $0.id == photo.id }) ?? 0
+                        activePhotoLightbox = (all, idx)
+                    }
+                )
+
+            case .allVideos:
+                mediaGrid(title: "全部视频", items: library.recentlyAddedItems)
+
+            case .source(let srcId):
+                let src = library.sources.first(where: { $0.id == srcId })
+                if src?.contentType == .homeMedia {
+                    HomeMediaView(
+                        onPlayVideo: { startPlayback($0, fromStart: false) },
+                        onOpenPhoto: { photo, all in
+                            let idx = all.firstIndex(where: { $0.id == photo.id }) ?? 0
+                            activePhotoLightbox = (all, idx)
+                        }
+                    )
+                } else {
+                    let srcItems = library.items(for: srcId)
+                    mediaGrid(
+                        title: src?.name ?? "媒体库",
+                        subtitle: src?.displaySubtitle,
+                        items: srcItems
+                    )
+                }
+            }
+        }
+    }
+
+    private func mediaGrid(title: String, subtitle: String? = nil, items: [MediaItem]) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 28)
+                }
+
+                if items.isEmpty {
+                    emptySectionView(message: "当前分类下还没有视频文件")
+                } else {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
+                        spacing: 24
+                    ) {
+                        ForEach(items) { item in
+                            MediaCardView(
+                                item: item,
+                                onPlay: { startPlayback(item, fromStart: false) },
+                                onInspect: { inspectedItem = item },
+                                onPlayFromStart: { startPlayback(item, fromStart: true) },
+                                onToggleWatched: { library.toggleWatched(item: item) }
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                }
+            }
+            .padding(.top, 12)
+            .padding(.bottom, 40)
+        }
+    }
+
+    private func showsGrid(groups: [SeriesGroup]) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if groups.isEmpty {
+                    emptySectionView(message: "还没有识别到剧集（包含 S01E01 / EP01 / 第1集 等命名的文件会自动聚合）")
+                } else {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
+                        spacing: 24
+                    ) {
+                        ForEach(groups) { group in
+                            SeriesCardView(series: group) {
+                                selectedSeries = group
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                }
+            }
+            .padding(.top, 12)
+            .padding(.bottom, 40)
+        }
+    }
+
+    private func emptySectionView(message: String) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "film.stack")
+                .font(.system(size: 44, weight: .light))
+                .foregroundStyle(.white.opacity(0.3))
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 120)
+    }
+
+    private var currentPageTitle: String {
+        switch selection ?? .home {
+        case .home: return "立即观看"
+        case .movies: return "电影"
+        case .shows: return "剧集"
+        case .homeMedia: return "家庭视频与照片"
+        case .allVideos: return "全部视频"
+        case .source(let id):
+            return library.sources.first(where: { $0.id == id })?.name ?? "媒体库"
+        }
+    }
+
+    private func sidebarRow(_ title: String, icon: String) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .medium))
+                .frame(width: 20)
+            Text(title)
+        }
+    }
+
+    private func refreshedItem(_ item: MediaItem) -> MediaItem {
+        library.items.first(where: { $0.id == item.id }) ?? item
+    }
+
+    private func refreshedSeries(_ series: SeriesGroup) -> SeriesGroup {
+        library.seriesGroups.first(where: { $0.id == series.id }) ?? series
+    }
+
+    private func startPlayback(_ item: MediaItem, fromStart: Bool) {
+        activePlaybackStartFromZero = fromStart
+        activePlaybackItem = refreshedItem(item)
+    }
+}

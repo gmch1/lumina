@@ -1,0 +1,4 @@
+module CLibMPV [system] {
+    header "shim.h"
+    export *
+}

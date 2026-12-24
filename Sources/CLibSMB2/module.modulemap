@@ -1,0 +1,4 @@
+module CLibSMB2 [system] {
+    header "shim.h"
+    export *
+}

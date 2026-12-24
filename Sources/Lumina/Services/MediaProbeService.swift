@@ -1,0 +1,354 @@
+import Foundation
+import CoreGraphics
+import ImageIO
+
+struct MediaProbeResult {
+    let duration: Double
+    let width: Int
+    let height: Int
+    let videoCodec: String?
+    let audioCodec: String?
+    let frameRate: Double?
+    let hdrType: String?
+    let thumbnailPath: String?
+    let needsTimelineFix: Bool
+    let timelineIssue: String?
+    let capturedAt: Date?
+    let cameraModel: String?
+}
+
+enum MediaProbeService {
+    private static let ffprobePath: String = {
+        for candidate in ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"] {
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return "ffprobe"
+    }()
+
+    private static let ffmpegPath: String = {
+        for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return "ffmpeg"
+    }()
+
+    /// Probes technical metadata, checks MP4 B-frame missing-ctts timeline anomalies,
+    /// and extracts the sharpest, best-lit 16:9 keyframe thumbnail.
+    static func probeAndThumbnail(
+        input: String,
+        itemId: UUID,
+        fileName: String = "",
+        smbCheck: (SMBConfig, String)? = nil
+    ) -> MediaProbeResult? {
+        guard let probeData = runProcess(
+            executable: ffprobePath,
+            arguments: [
+                "-v", "quiet",
+                "-print_format", "json",
+                "-show_format",
+                "-show_streams",
+                "-analyzeduration", "3000000",
+                "-probesize", "5000000",
+                input
+            ],
+            timeout: 25
+        ) else {
+            return nil
+        }
+
+        guard let json = try? JSONSerialization.jsonObject(with: probeData) as? [String: Any] else {
+            return nil
+        }
+
+        let format = json["format"] as? [String: Any]
+        let streams = json["streams"] as? [[String: Any]] ?? []
+
+        let durationStr = format?["duration"] as? String
+        let duration = durationStr.flatMap(Double.init) ?? 0
+
+        let videoStream = streams.first(where: { ($0["codec_type"] as? String) == "video" && (($0["disposition"] as? [String: Any])?["attached_pic"] as? Int ?? 0) == 0 })
+        let audioStream = streams.first(where: { ($0["codec_type"] as? String) == "audio" })
+
+        let width = (videoStream?["width"] as? Int) ?? 0
+        let height = (videoStream?["height"] as? Int) ?? 0
+        let videoCodec = normalizeVideoCodec(videoStream?["codec_name"] as? String)
+        let audioCodec = normalizeAudioCodec(audioStream?["codec_name"] as? String)
+        let frameRate = parseFrameRate(videoStream?["avg_frame_rate"] as? String)
+        let hdrType = detectHDR(videoStream: videoStream)
+        let hasBFrames = ((videoStream?["has_b_frames"] as? Int) ?? 0) > 0
+
+        // Timelinefix box-level check: MP4/MOV/M4V + has_b_frames > 0 + missing/all-zero ctts
+        var needsTimelineFix = false
+        var timelineIssue: String? = nil
+        let effectiveName = fileName.isEmpty ? input : fileName
+        if hasBFrames && MP4TimelineInspector.isCandidateExtension(effectiveName) {
+            let boxResult: MP4TimelineInspectResult
+            if let (config, relPath) = smbCheck {
+                boxResult = MP4TimelineInspector.inspectSMB(config: config, relativePath: relPath)
+            } else if !input.hasPrefix("http://") && !input.hasPrefix("https://") {
+                boxResult = MP4TimelineInspector.inspectLocal(path: input)
+            } else {
+                boxResult = .notMP4
+            }
+            switch boxResult {
+            case .missingCTTS:
+                needsTimelineFix = true
+                timelineIssue = "缺时间戳表 ctts（B帧直放会掉帧，已自动启用时间轴修复流）"
+            case .allZeroCTTS:
+                needsTimelineFix = true
+                timelineIssue = "时间戳表 ctts 全零（B帧直放会掉帧，已自动启用时间轴修复流）"
+            default:
+                break
+            }
+        }
+
+        // Parse QuickTime / MP4 creation_time for home video timeline sorting
+        var capturedAt: Date?
+        if let tags = format?["tags"] as? [String: Any],
+           let ct = (tags["creation_time"] as? String) ?? (tags["com.apple.quicktime.creationdate"] as? String) {
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            capturedAt = iso.date(from: ct) ?? ISO8601DateFormatter().date(from: ct)
+        }
+
+        // Multi-point intelligent thumbnail selection (skips intros/black frames)
+        let thumbPath = extractSmartThumbnail(input: input, duration: duration, itemId: itemId)
+
+        return MediaProbeResult(
+            duration: duration,
+            width: width,
+            height: height,
+            videoCodec: videoCodec,
+            audioCodec: audioCodec,
+            frameRate: frameRate,
+            hdrType: hdrType,
+            thumbnailPath: thumbPath,
+            needsTimelineFix: needsTimelineFix,
+            timelineIssue: timelineIssue,
+            capturedAt: capturedAt,
+            cameraModel: nil
+        )
+    }
+
+    private static func extractSmartThumbnail(input: String, duration: Double, itemId: UUID) -> String? {
+        // Sample 2-3 timestamps across 15%-35% to avoid studio logos / black transitions
+        let timestamps: [Double]
+        if duration > 120 {
+            timestamps = [duration * 0.16, duration * 0.30]
+        } else if duration > 15 {
+            timestamps = [duration * 0.22, duration * 0.45]
+        } else {
+            timestamps = [max(0, duration * 0.3)]
+        }
+
+        var bestJPEG: Data?
+        var bestScore: Double = -Double.infinity
+
+        for ts in timestamps {
+            let tsStr = String(format: "%.2f", ts)
+            // Fast keyframe seek (-ss before -i uses HTTP Range on SMB bridge)
+            guard let jpeg = runProcess(
+                executable: ffmpegPath,
+                arguments: [
+                    "-nostdin",
+                    "-hide_banner", "-loglevel", "error",
+                    "-ss", tsStr,
+                    "-i", input,
+                    "-frames:v", "1",
+                    "-vf", "scale=720:-2:force_original_aspect_ratio=decrease",
+                    "-q:v", "3",
+                    "-f", "image2pipe",
+                    "-vcodec", "mjpeg",
+                    "pipe:1"
+                ],
+                timeout: 15
+            ), jpeg.count > 1024 else {
+                continue
+            }
+
+            let score = scoreFrameQuality(jpegData: jpeg)
+            if score > bestScore {
+                bestScore = score
+                bestJPEG = jpeg
+            }
+            // Early accept if we already got a crisp, well-lit frame (saves NAS reads!)
+            if score >= 42 {
+                break
+            }
+        }
+
+        guard let finalJPEG = bestJPEG else { return nil }
+        let outURL = DatabaseManager.shared.thumbnailsDirectory
+            .appendingPathComponent("\(itemId.uuidString).jpg")
+        do {
+            try finalJPEG.write(to: outURL, options: .atomic)
+            return outURL.path
+        } catch {
+            return nil
+        }
+    }
+
+    /// Evaluates frame quality based on brightness balance, luminance contrast, and edge sharpness.
+    /// Higher score = richer, sharper, non-black frame.
+    private static func scoreFrameQuality(jpegData: Data) -> Double {
+        guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return -100
+        }
+
+        let w = 96
+        let h = 54
+        var pixels = [UInt8](repeating: 0, count: w * h)
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return 0
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let count = Double(pixels.count)
+        let sum = pixels.reduce(0.0) { $0 + Double($1) }
+        let mean = sum / count
+
+        var varianceSum = 0.0
+        for p in pixels {
+            let d = Double(p) - mean
+            varianceSum += d * d
+        }
+        let stdDev = sqrt(varianceSum / count)
+
+        // Simple 4-neighbor Laplacian energy for sharpness
+        var edgeSum = 0.0
+        for y in 1..<(h - 1) {
+            for x in 1..<(w - 1) {
+                let c = Double(pixels[y * w + x])
+                let lap = abs(
+                    4.0 * c
+                    - Double(pixels[(y - 1) * w + x])
+                    - Double(pixels[(y + 1) * w + x])
+                    - Double(pixels[y * w + (x - 1)])
+                    - Double(pixels[y * w + (x + 1)])
+                )
+                edgeSum += lap
+            }
+        }
+        let sharpness = edgeSum / Double((w - 2) * (h - 2))
+
+        // Penalize dark/black screens and washed-out white frames
+        var brightnessPenalty = 0.0
+        if mean < 24 {
+            brightnessPenalty = (24 - mean) * 3.0
+        } else if mean > 232 {
+            brightnessPenalty = (mean - 232) * 3.0
+        }
+
+        return stdDev * 0.9 + sharpness * 1.4 - brightnessPenalty
+    }
+
+    private static func normalizeVideoCodec(_ raw: String?) -> String? {
+        guard let raw = raw?.lowercased() else { return nil }
+        switch raw {
+        case "hevc", "h265": return "HEVC"
+        case "h264", "avc": return "H.264"
+        case "av1": return "AV1"
+        case "vp9": return "VP9"
+        case "mpeg4": return "MPEG4"
+        case "mpeg2video": return "MPEG2"
+        default: return raw.uppercased()
+        }
+    }
+
+    private static func normalizeAudioCodec(_ raw: String?) -> String? {
+        guard let raw = raw?.lowercased() else { return nil }
+        switch raw {
+        case "eac3": return "DD+"
+        case "ac3": return "DD"
+        case "dts": return "DTS"
+        case "truehd": return "TrueHD"
+        case "aac": return "AAC"
+        case "flac": return "FLAC"
+        case "opus": return "Opus"
+        default: return raw.uppercased()
+        }
+    }
+
+    private static func parseFrameRate(_ raw: String?) -> Double? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let parts = raw.split(separator: "/")
+        if parts.count == 2, let num = Double(parts[0]), let den = Double(parts[1]), den > 0 {
+            let fps = num / den
+            return (fps > 1 && fps < 300) ? fps : nil
+        }
+        return Double(raw)
+    }
+
+    private static func detectHDR(videoStream: [String: Any]?) -> String? {
+        guard let stream = videoStream else { return nil }
+        if let sideData = stream["side_data_list"] as? [[String: Any]] {
+            for sd in sideData {
+                if let type = (sd["side_data_type"] as? String)?.lowercased(),
+                   type.contains("dovi") || type.contains("dolby") {
+                    return "DV"
+                }
+            }
+        }
+        let transfer = (stream["color_transfer"] as? String)?.lowercased() ?? ""
+        if transfer == "smpte2084" { return "HDR10" }
+        if transfer == "arib-std-b67" { return "HLG" }
+        return nil
+    }
+
+    private static func runProcess(executable: String, arguments: [String], timeout: TimeInterval) -> Data? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+
+        let stdoutPipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = stdoutPipe
+        process.standardError = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            print("[Probe] Failed to launch \(executable): \(error)")
+            fflush(stdout)
+            return nil
+        }
+
+        var outData = Data()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        let sem = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in sem.signal() }
+
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            _ = sem.wait(timeout: .now() + 2)
+            return nil
+        }
+        readGroup.wait()
+
+        guard process.terminationStatus == 0 else {
+            return nil
+        }
+        return outData
+    }
+}

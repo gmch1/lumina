@@ -1,0 +1,860 @@
+import Foundation
+import Network
+
+enum PlaybackQuality: String, CaseIterable, Identifiable, Hashable {
+    case original = "original"
+    case timelineFix = "timeline_fix"
+    case q1080High = "1080p_12m"
+    case q1080 = "1080p_6m"
+    case q720 = "720p_3m"
+    case q480 = "480p_1.5m"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .original: return "原画直解"
+        case .timelineFix: return "时间轴修复流（高码原分辨）"
+        case .q1080High: return "1080p · 12 Mbps"
+        case .q1080: return "1080p · 6 Mbps"
+        case .q720: return "720p · 3 Mbps"
+        case .q480: return "480p · 1.5 Mbps"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .original: return "原画"
+        case .timelineFix: return "时间轴修复"
+        case .q1080High: return "1080p 12M"
+        case .q1080: return "1080p 6M"
+        case .q720: return "720p 3M"
+        case .q480: return "480p 1.5M"
+        }
+    }
+
+    var maxHeight: Int {
+        switch self {
+        case .original: return 0
+        case .timelineFix: return 2160
+        case .q1080High, .q1080: return 1080
+        case .q720: return 720
+        case .q480: return 480
+        }
+    }
+
+    var bitrateKbps: Int {
+        switch self {
+        case .original: return 0
+        case .timelineFix: return 16000
+        case .q1080High: return 12000
+        case .q1080: return 6000
+        case .q720: return 3000
+        case .q480: return 1500
+        }
+    }
+
+    var isTranscoded: Bool { self != .original }
+}
+
+struct TranscodeTelemetry {
+    var startOffset: Double = 0
+    var transcodedUntil: Double = 0
+    var speed: String = ""
+    var bitrate: String = ""
+    var isActive: Bool = false
+}
+
+/// Localhost-only HTTP/1.1 streaming & on-the-fly transcoding bridge.
+/// - `/stream/<token>/<uuid>[.ext]`: zero-copy HTTP Range bridge over user-space libsmb2 (no Finder mount).
+/// - `/transcode/<token>/<uuid>.ts?h=1080&b=6000&ss=300&sw=0`: real-time local bitrate/resolution transcoder via ffmpeg.
+final class SMBStreamingServer {
+    static let shared = SMBStreamingServer()
+
+    enum TargetSource {
+        case smb(config: SMBConfig, relativePath: String, fileSize: Int64)
+        case local(path: String)
+    }
+
+    struct StreamTarget {
+        let source: TargetSource
+        let fileName: String
+
+        init(config: SMBConfig, relativePath: String, fileName: String, fileSize: Int64) {
+            self.source = .smb(config: config, relativePath: relativePath, fileSize: fileSize)
+            self.fileName = fileName
+        }
+
+        init(localPath: String, fileName: String) {
+            self.source = .local(path: localPath)
+            self.fileName = fileName
+        }
+    }
+
+    private let listenerQueue = DispatchQueue(label: "com.lumina.smb.http.listener")
+    private let registryLock = NSLock()
+    private var targets: [UUID: StreamTarget] = [:]
+    private var transcodeTelemetry: [UUID: TranscodeTelemetry] = [:]
+    private let throughputLock = NSLock()
+    private var recentBytesWindow: [(Date, Int)] = []
+
+    private var listener: NWListener?
+    private let sessionToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    private(set) var port: UInt16 = 0
+
+    private static let ffmpegPath: String = {
+        for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return "ffmpeg"
+    }()
+
+    private init() {
+        startIfNeeded()
+    }
+
+    func startIfNeeded() {
+        guard listener == nil else { return }
+        do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+
+            let listener = try NWListener(using: params)
+            let sem = DispatchSemaphore(value: 0)
+
+            listener.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready:
+                    if let assigned = listener.port?.rawValue {
+                        self?.port = assigned
+                        print("[SMBBridge] Listening on 127.0.0.1:\(assigned)")
+                        fflush(stdout)
+                    }
+                    sem.signal()
+                case .failed(let err):
+                    print("[SMBBridge] Listener failed: \(err)")
+                    fflush(stdout)
+                    sem.signal()
+                default:
+                    break
+                }
+            }
+
+            listener.newConnectionHandler = { [weak self] connection in
+                self?.handleConnection(connection)
+            }
+
+            listener.start(queue: listenerQueue)
+            self.listener = listener
+            _ = sem.wait(timeout: .now() + 3)
+        } catch {
+            print("[SMBBridge] Failed to start listener: \(error)")
+        }
+    }
+
+    func register(itemId: UUID, target: StreamTarget) -> URL? {
+        startIfNeeded()
+        guard port != 0 else { return nil }
+        registryLock.lock()
+        targets[itemId] = target
+        registryLock.unlock()
+
+        let ext = URL(fileURLWithPath: target.fileName).pathExtension
+        let suffix = ext.isEmpty ? "" : ".\(ext)"
+        return URL(string: "http://127.0.0.1:\(port)/stream/\(sessionToken)/\(itemId.uuidString)\(suffix)")
+    }
+
+    func registerTranscodeURL(
+        itemId: UUID,
+        target: StreamTarget,
+        quality: PlaybackQuality,
+        startSeconds: Double,
+        preferSoftwareEncoder: Bool = false
+    ) -> URL? {
+        _ = register(itemId: itemId, target: target)
+        guard port != 0, quality.isTranscoded else { return nil }
+        let ss = String(format: "%.2f", max(0, startSeconds))
+        let sw = preferSoftwareEncoder ? "1" : "0"
+        return URL(string: "http://127.0.0.1:\(port)/transcode/\(sessionToken)/\(itemId.uuidString).ts?h=\(quality.maxHeight)&b=\(quality.bitrateKbps)&ss=\(ss)&sw=\(sw)")
+    }
+
+    private func lookup(itemId: UUID) -> StreamTarget? {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        return targets[itemId]
+    }
+
+    func latestTranscodeTelemetry(for itemId: UUID) -> TranscodeTelemetry? {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        return transcodeTelemetry[itemId]
+    }
+
+    func currentTransferBytesPerSec() -> Double {
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-1.5)
+        throughputLock.lock()
+        recentBytesWindow.removeAll { $0.0 < cutoff }
+        let total = recentBytesWindow.reduce(0) { $0 + $1.1 }
+        throughputLock.unlock()
+        return Double(total) / 1.5
+    }
+
+    private func recordTransferredBytes(_ count: Int) {
+        guard count > 0 else { return }
+        let now = Date()
+        throughputLock.lock()
+        recentBytesWindow.append((now, count))
+        if recentBytesWindow.count > 256 {
+            let cutoff = now.addingTimeInterval(-1.5)
+            recentBytesWindow.removeAll { $0.0 < cutoff }
+        }
+        throughputLock.unlock()
+    }
+
+    private func updateTranscodeTelemetry(itemId: UUID, _ update: (inout TranscodeTelemetry) -> Void) {
+        registryLock.lock()
+        var current = transcodeTelemetry[itemId] ?? TranscodeTelemetry()
+        update(&current)
+        transcodeTelemetry[itemId] = current
+        registryLock.unlock()
+    }
+
+    private func handleConnection(_ connection: NWConnection) {
+        let connQueue = DispatchQueue(label: "com.lumina.smb.http.conn.\(UUID().uuidString.prefix(6))", qos: .userInitiated)
+        connection.start(queue: connQueue)
+        receiveHTTPRequest(connection: connection, buffer: Data(), queue: connQueue)
+    }
+
+    private func receiveHTTPRequest(connection: NWConnection, buffer: Data, queue: DispatchQueue) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            if error != nil {
+                connection.cancel()
+                return
+            }
+            var accumulated = buffer
+            if let data {
+                accumulated.append(data)
+            }
+
+            if let headerEnd = accumulated.range(of: Data("\r\n\r\n".utf8)) {
+                let headerData = accumulated.subdata(in: 0..<headerEnd.lowerBound)
+                guard let headerText = String(data: headerData, encoding: .utf8) else {
+                    self.sendError(connection, status: "400 Bad Request")
+                    return
+                }
+                self.processRequest(headerText: headerText, connection: connection, queue: queue)
+            } else if isComplete || accumulated.count > 65536 {
+                connection.cancel()
+            } else {
+                self.receiveHTTPRequest(connection: connection, buffer: accumulated, queue: queue)
+            }
+        }
+    }
+
+    private func processRequest(headerText: String, connection: NWConnection, queue: DispatchQueue) {
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else {
+            sendError(connection, status: "400 Bad Request")
+            return
+        }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else {
+            sendError(connection, status: "400 Bad Request")
+            return
+        }
+        let method = String(parts[0]).uppercased()
+        let fullTarget = String(parts[1])
+        let comps = URLComponents(string: "http://127.0.0.1\(fullTarget)")
+        let rawPath = comps?.path ?? fullTarget.components(separatedBy: "?").first ?? ""
+
+        // Expected: /(stream|transcode)/<token>/<uuid>[.ext]
+        let segments = rawPath.split(separator: "/").map(String.init)
+        guard segments.count == 3,
+              (segments[0] == "stream" || segments[0] == "transcode"),
+              segments[1] == sessionToken else {
+            sendError(connection, status: "403 Forbidden")
+            return
+        }
+
+        let mode = segments[0]
+        let idPart = segments[2].components(separatedBy: ".").first ?? segments[2]
+        guard let itemId = UUID(uuidString: idPart),
+              let target = lookup(itemId: itemId) else {
+            sendError(connection, status: "404 Not Found")
+            return
+        }
+
+        if mode == "transcode" {
+            let queryItems = comps?.queryItems ?? []
+            let maxHeight = Int(queryItems.first(where: { $0.name == "h" })?.value ?? "1080") ?? 1080
+            let bitrateKbps = Int(queryItems.first(where: { $0.name == "b" })?.value ?? "6000") ?? 6000
+            let startSec = Double(queryItems.first(where: { $0.name == "ss" })?.value ?? "0") ?? 0
+            let softwareEnc = (queryItems.first(where: { $0.name == "sw" })?.value ?? "0") == "1"
+            handleTranscodeRequest(
+                method: method,
+                itemId: itemId,
+                target: target,
+                maxHeight: maxHeight,
+                bitrateKbps: bitrateKbps,
+                startSeconds: startSec,
+                softwareEncoder: softwareEnc,
+                connection: connection,
+                queue: queue
+            )
+            return
+        }
+
+        // Direct Range stream
+        var rangeHeader: String?
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                if key == "range" {
+                    rangeHeader = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    break
+                }
+            }
+        }
+
+        switch target.source {
+        case .smb(let config, let relativePath, _):
+            serveSMBDirectStream(
+                method: method,
+                config: config,
+                relativePath: relativePath,
+                fileName: target.fileName,
+                rangeHeader: rangeHeader,
+                connection: connection,
+                queue: queue
+            )
+        case .local(let path):
+            serveLocalDirectStream(
+                method: method,
+                path: path,
+                fileName: target.fileName,
+                rangeHeader: rangeHeader,
+                connection: connection,
+                queue: queue
+            )
+        }
+    }
+
+    // MARK: - Direct SMB Range Streaming
+
+    private func serveSMBDirectStream(
+        method: String,
+        config: SMBConfig,
+        relativePath: String,
+        fileName: String,
+        rangeHeader: String?,
+        connection: NWConnection,
+        queue: DispatchQueue
+    ) {
+        do {
+            let handle = try SMBReadHandle(config: config, relativePath: relativePath)
+            let totalSize = handle.fileSize
+            guard totalSize > 0 else {
+                handle.close()
+                sendError(connection, status: "404 Not Found")
+                return
+            }
+
+            let range = parseRange(rangeHeader, totalSize: totalSize)
+            guard let (start, end, isPartial) = range else {
+                handle.close()
+                let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
+
+            let contentLength = end - start + 1
+            let mime = mimeType(for: fileName)
+            var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+            header += "Content-Type: \(mime)\r\n"
+            header += "Accept-Ranges: bytes\r\n"
+            header += "Content-Length: \(contentLength)\r\n"
+            if isPartial {
+                header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
+            }
+            header += "Connection: close\r\n\r\n"
+
+            if method == "HEAD" {
+                handle.close()
+                connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
+
+            let cancelled = ManagedFlag()
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .cancelled, .failed:
+                    cancelled.set()
+                default:
+                    break
+                }
+            }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+                if isComplete || error != nil {
+                    cancelled.set()
+                    connection.cancel()
+                }
+            }
+
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
+                if error != nil || cancelled.isSet {
+                    handle.close()
+                    connection.cancel()
+                    return
+                }
+                self?.streamSMBLoop(
+                    connection: connection,
+                    handle: handle,
+                    offset: UInt64(start),
+                    endInclusive: UInt64(end),
+                    cancelled: cancelled,
+                    queue: queue
+                )
+            })
+        } catch {
+            print("[SMBBridge] Open failed for \(relativePath): \(error)")
+            fflush(stdout)
+            sendError(connection, status: "502 Bad Gateway")
+        }
+    }
+
+    private func streamSMBLoop(
+        connection: NWConnection,
+        handle: SMBReadHandle,
+        offset: UInt64,
+        endInclusive: UInt64,
+        cancelled: ManagedFlag,
+        queue: DispatchQueue
+    ) {
+        if cancelled.isSet || offset > endInclusive {
+            handle.close()
+            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+            return
+        }
+
+        let chunkSize: UInt64 = 512 * 1024
+        let remaining = endInclusive - offset + 1
+        let toRead = Int(min(chunkSize, remaining))
+
+        do {
+            let chunk = try handle.pread(offset: offset, length: toRead)
+            if chunk.isEmpty || cancelled.isSet {
+                handle.close()
+                connection.cancel()
+                return
+            }
+            recordTransferredBytes(chunk.count)
+            let nextOffset = offset + UInt64(chunk.count)
+            connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+                if error != nil || cancelled.isSet {
+                    handle.close()
+                    connection.cancel()
+                    return
+                }
+                queue.async {
+                    self?.streamSMBLoop(
+                        connection: connection,
+                        handle: handle,
+                        offset: nextOffset,
+                        endInclusive: endInclusive,
+                        cancelled: cancelled,
+                        queue: queue
+                    )
+                }
+            })
+        } catch {
+            handle.close()
+            connection.cancel()
+        }
+    }
+
+    // MARK: - Direct Local File Range Streaming
+
+    private func serveLocalDirectStream(
+        method: String,
+        path: String,
+        fileName: String,
+        rangeHeader: String?,
+        connection: NWConnection,
+        queue: DispatchQueue
+    ) {
+        guard let fh = FileHandle(forReadingAtPath: path),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let totalSize = (attrs[.size] as? NSNumber)?.int64Value,
+              totalSize > 0 else {
+            sendError(connection, status: "404 Not Found")
+            return
+        }
+
+        guard let (start, end, isPartial) = parseRange(rangeHeader, totalSize: totalSize) else {
+            try? fh.close()
+            let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
+            connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+
+        let contentLength = end - start + 1
+        var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+        header += "Content-Type: \(mimeType(for: fileName))\r\n"
+        header += "Accept-Ranges: bytes\r\n"
+        header += "Content-Length: \(contentLength)\r\n"
+        if isPartial {
+            header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
+        }
+        header += "Connection: close\r\n\r\n"
+
+        if method == "HEAD" {
+            try? fh.close()
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+
+        let cancelled = ManagedFlag()
+        connection.stateUpdateHandler = { state in
+            if case .cancelled = state { cancelled.set() }
+            if case .failed = state { cancelled.set() }
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+            if isComplete || error != nil {
+                cancelled.set()
+                connection.cancel()
+            }
+        }
+
+        try? fh.seek(toOffset: UInt64(start))
+        connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
+            if error != nil || cancelled.isSet {
+                try? fh.close()
+                connection.cancel()
+                return
+            }
+            self?.streamLocalLoop(connection: connection, fh: fh, remaining: contentLength, cancelled: cancelled, queue: queue)
+        })
+    }
+
+    private func streamLocalLoop(connection: NWConnection, fh: FileHandle, remaining: Int64, cancelled: ManagedFlag, queue: DispatchQueue) {
+        if cancelled.isSet || remaining <= 0 {
+            try? fh.close()
+            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+        let toRead = Int(min(512 * 1024, remaining))
+        let chunk = (try? fh.read(upToCount: toRead)) ?? Data()
+        if chunk.isEmpty || cancelled.isSet {
+            try? fh.close()
+            connection.cancel()
+            return
+        }
+        let nextRem = remaining - Int64(chunk.count)
+        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            if error != nil || cancelled.isSet {
+                try? fh.close()
+                connection.cancel()
+                return
+            }
+            queue.async {
+                self?.streamLocalLoop(connection: connection, fh: fh, remaining: nextRem, cancelled: cancelled, queue: queue)
+            }
+        })
+    }
+
+    // MARK: - On-the-fly Bitrate / Compatibility Transcoding (MPEG-TS live stream)
+
+    private func handleTranscodeRequest(
+        method: String,
+        itemId: UUID,
+        target: StreamTarget,
+        maxHeight: Int,
+        bitrateKbps: Int,
+        startSeconds: Double,
+        softwareEncoder: Bool,
+        connection: NWConnection,
+        queue: DispatchQueue
+    ) {
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n"
+        if method == "HEAD" {
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+
+        let inputArg: String
+        switch target.source {
+        case .local(let path):
+            inputArg = path
+        case .smb:
+            let ext = URL(fileURLWithPath: target.fileName).pathExtension
+            let suffix = ext.isEmpty ? "" : ".\(ext)"
+            inputArg = "http://127.0.0.1:\(port)/stream/\(sessionToken)/\(itemId.uuidString)\(suffix)"
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: Self.ffmpegPath)
+
+        var args: [String] = ["-nostdin", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt"]
+        if !softwareEncoder {
+            // Hardware-accelerate decoding on Apple Silicon so 4K 120fps transcode runs >2-4x real-time!
+            args += ["-hwaccel", "videotoolbox"]
+        }
+        if startSeconds > 0.5 {
+            args += ["-ss", String(format: "%.2f", startSeconds)]
+        }
+        if case .smb = target.source {
+            args += ["-multiple_requests", "0"]
+        }
+        args += ["-i", inputArg]
+        args += ["-map", "0:v:0", "-map", "0:a:0?"]
+
+        // Scale down to target height while preserving aspect ratio (divisible by 2) and cap at 60fps for smooth playback
+        let vf = "scale=-2:'min(ih,\(maxHeight))':flags=fast_bilinear,fps=fps=min(source_fps\\,60)"
+        args += ["-vf", vf]
+
+        if softwareEncoder {
+            args += [
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-tune", "zerolatency",
+                "-pix_fmt", "yuv420p",
+                "-b:v", "\(bitrateKbps)k",
+                "-maxrate", "\(Int(Double(bitrateKbps) * 1.25))k",
+                "-bufsize", "\(bitrateKbps * 2)k"
+            ]
+        } else {
+            // Apple Silicon VideoToolbox hardware H.264 encoder (ultra-low CPU!)
+            args += [
+                "-c:v", "h264_videotoolbox",
+                "-realtime", "1",
+                "-pix_fmt", "yuv420p",
+                "-b:v", "\(bitrateKbps)k",
+                "-maxrate", "\(Int(Double(bitrateKbps) * 1.3))k",
+                "-bufsize", "\(bitrateKbps * 2)k"
+            ]
+        }
+
+        args += [
+            "-c:a", "aac",
+            "-ac", "2",
+            "-b:a", "192k",
+            "-progress", "pipe:2",
+            "-nostats",
+            "-f", "mpegts",
+            "pipe:1"
+        ]
+
+        process.arguments = args
+        let pipe = Pipe()
+        let progressPipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = progressPipe
+
+        updateTranscodeTelemetry(itemId: itemId) { t in
+            t.startOffset = startSeconds
+            t.transcodedUntil = startSeconds
+            t.speed = ""
+            t.bitrate = ""
+            t.isActive = true
+        }
+
+        do {
+            try process.run()
+        } catch {
+            print("[SMBBridge] Failed to launch transcoder: \(error)")
+            updateTranscodeTelemetry(itemId: itemId) { $0.isActive = false }
+            sendError(connection, status: "500 Internal Server Error")
+            return
+        }
+
+        // Parse real-time ffmpeg `-progress pipe:2` telemetry (out_time_us, speed, bitrate)
+        let progressQueue = DispatchQueue(label: "com.lumina.transcode.progress", qos: .utility)
+        progressQueue.async { [weak self] in
+            let fh = progressPipe.fileHandleForReading
+            var pendingText = ""
+            while true {
+                let data = fh.availableData
+                if data.isEmpty { break }
+                if let str = String(data: data, encoding: .utf8) {
+                    pendingText += str
+                    let lines = pendingText.components(separatedBy: "\n")
+                    pendingText = lines.last ?? ""
+                    for line in lines.dropLast() {
+                        let kv = line.split(separator: "=", maxSplits: 1).map(String.init)
+                        guard kv.count == 2 else { continue }
+                        let key = kv[0].trimmingCharacters(in: .whitespaces)
+                        let val = kv[1].trimmingCharacters(in: .whitespaces)
+                        if key == "out_time_us", let us = Double(val), us >= 0 {
+                            let absSec = startSeconds + (us / 1_000_000.0)
+                            self?.updateTranscodeTelemetry(itemId: itemId) { $0.transcodedUntil = absSec }
+                        } else if key == "speed", val != "N/A" {
+                            self?.updateTranscodeTelemetry(itemId: itemId) { $0.speed = val }
+                        } else if key == "bitrate", val != "N/A" {
+                            self?.updateTranscodeTelemetry(itemId: itemId) { $0.bitrate = val }
+                        }
+                    }
+                }
+            }
+            self?.updateTranscodeTelemetry(itemId: itemId) { $0.isActive = false }
+        }
+
+        let cancelled = ManagedFlag()
+        let cleanup: () -> Void = { [weak self] in
+            if !cancelled.isSet {
+                cancelled.set()
+            }
+            if process.isRunning {
+                process.terminate()
+            }
+            try? pipe.fileHandleForReading.close()
+            try? progressPipe.fileHandleForReading.close()
+            self?.updateTranscodeTelemetry(itemId: itemId) { $0.isActive = false }
+        }
+
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .cancelled, .failed:
+                cleanup()
+            default:
+                break
+            }
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+            if isComplete || error != nil {
+                cleanup()
+                connection.cancel()
+            }
+        }
+
+        connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
+            if error != nil || cancelled.isSet {
+                cleanup()
+                connection.cancel()
+                return
+            }
+            self?.streamTranscodeLoop(
+                connection: connection,
+                readHandle: pipe.fileHandleForReading,
+                process: process,
+                cancelled: cancelled,
+                cleanup: cleanup,
+                queue: queue
+            )
+        })
+    }
+
+    private func streamTranscodeLoop(
+        connection: NWConnection,
+        readHandle: FileHandle,
+        process: Process,
+        cancelled: ManagedFlag,
+        cleanup: @escaping () -> Void,
+        queue: DispatchQueue
+    ) {
+        if cancelled.isSet {
+            cleanup()
+            connection.cancel()
+            return
+        }
+        let chunk = (try? readHandle.read(upToCount: 131_072)) ?? Data()
+        if chunk.isEmpty || cancelled.isSet {
+            cleanup()
+            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+            return
+        }
+        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            if error != nil || cancelled.isSet {
+                cleanup()
+                connection.cancel()
+                return
+            }
+            queue.async {
+                self?.streamTranscodeLoop(
+                    connection: connection,
+                    readHandle: readHandle,
+                    process: process,
+                    cancelled: cancelled,
+                    cleanup: cleanup,
+                    queue: queue
+                )
+            }
+        })
+    }
+
+    // MARK: - Helpers
+
+    private func parseRange(_ header: String?, totalSize: Int64) -> (Int64, Int64, Bool)? {
+        guard let header, header.lowercased().hasPrefix("bytes=") else {
+            return (0, totalSize - 1, false)
+        }
+        let spec = header.dropFirst(6).components(separatedBy: ",").first?.trimmingCharacters(in: .whitespaces) ?? ""
+        let parts = spec.components(separatedBy: "-")
+        guard parts.count == 2 else { return nil }
+
+        if parts[0].isEmpty, let suffix = Int64(parts[1]), suffix > 0 {
+            let start = max(0, totalSize - suffix)
+            return (start, totalSize - 1, true)
+        }
+        guard let start = Int64(parts[0]), start >= 0, start < totalSize else {
+            return nil
+        }
+        if parts[1].isEmpty {
+            return (start, totalSize - 1, true)
+        }
+        guard let end = Int64(parts[1]), end >= start else {
+            return nil
+        }
+        return (start, min(end, totalSize - 1), true)
+    }
+
+    private func sendError(_ connection: NWConnection, status: String) {
+        let resp = "HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+
+    private func mimeType(for fileName: String) -> String {
+        switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {
+        case "mp4", "m4v": return "video/mp4"
+        case "mkv": return "video/x-matroska"
+        case "mov": return "video/quicktime"
+        case "webm": return "video/webm"
+        case "ts", "m2ts": return "video/mp2t"
+        case "avi": return "video/x-msvideo"
+        default: return "application/octet-stream"
+        }
+    }
+}
+
+private final class ManagedFlag {
+    private let lock = NSLock()
+    private var flag = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
+    }
+
+    func set() {
+        lock.lock()
+        flag = true
+        lock.unlock()
+    }
+}

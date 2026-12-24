@@ -1,0 +1,190 @@
+import SwiftUI
+import AppKit
+
+/// Full-bleed Apple Photos style lightbox for Home Photos (local or user-space SMB).
+struct PhotoLightboxView: View {
+    @EnvironmentObject private var library: LibraryManager
+
+    let photos: [MediaItem]
+    @State var currentIndex: Int
+    let onClose: () -> Void
+
+    @State private var fullImage: NSImage?
+    @State private var isLoading = true
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var keyMonitor: Any?
+
+    private var currentItem: MediaItem? {
+        guard photos.indices.contains(currentIndex) else { return nil }
+        return photos[currentIndex]
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if let fullImage {
+                ScrollView([.horizontal, .vertical], showsIndicators: false) {
+                    Image(nsImage: fullImage)
+                        .resizable()
+                        .scaledToFit()
+                        .scaleEffect(zoomScale)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .onTapGesture(count: 2) {
+                            withAnimation(.spring(response: 0.25)) {
+                                zoomScale = zoomScale > 1.1 ? 1.0 : 2.2
+                            }
+                        }
+                }
+                .padding(.vertical, 64)
+            } else if isLoading {
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(.white)
+            } else {
+                VStack(spacing: 10) {
+                    Image(systemName: "photo")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                    Text("无法加载原图")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            // Left / Right nav arrows
+            HStack {
+                if currentIndex > 0 {
+                    Button { step(-1) } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.title2.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 24)
+                }
+                Spacer()
+                if currentIndex + 1 < photos.count {
+                    Button { step(1) } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.title2.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 24)
+                }
+            }
+
+            // Top bar with EXIF metadata & zoom controls
+            VStack {
+                HStack(spacing: 12) {
+                    Button(action: onClose) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "chevron.left")
+                            Text("返回")
+                        }
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    if let item = currentItem {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title)
+                                .font(.callout.weight(.semibold))
+                                .lineLimit(1)
+                            HStack(spacing: 8) {
+                                Text("\(currentIndex + 1) / \(photos.count)")
+                                if let cap = item.capturedAt {
+                                    Text("· \(cap.formatted(date: .abbreviated, time: .shortened))")
+                                }
+                                if item.width > 0 && item.height > 0 {
+                                    Text("· \(item.width)×\(item.height)")
+                                }
+                                if let cam = item.cameraModel {
+                                    Text("· \(cam)")
+                                }
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.7))
+                        }
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 8) {
+                        Button {
+                            withAnimation { zoomScale = max(1.0, zoomScale - 0.5) }
+                        } label: {
+                            Image(systemName: "minus.magnifyingglass")
+                                .frame(width: 32, height: 32)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            withAnimation { zoomScale = min(4.0, zoomScale + 0.5) }
+                        } label: {
+                            Image(systemName: "plus.magnifyingglass")
+                                .frame(width: 32, height: 32)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 20)
+                Spacer()
+            }
+        }
+        .task(id: currentIndex) {
+            await loadCurrentPhoto()
+        }
+        .onAppear { installKeyMonitor() }
+        .onDisappear {
+            if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+            keyMonitor = nil
+        }
+    }
+
+    private func step(_ delta: Int) {
+        let next = currentIndex + delta
+        guard photos.indices.contains(next) else { return }
+        zoomScale = 1.0
+        currentIndex = next
+    }
+
+    private func loadCurrentPhoto() async {
+        guard let item = currentItem, let src = library.source(for: item) else { return }
+        isLoading = true
+        fullImage = item.thumbnailPath.flatMap { NSImage(contentsOfFile: $0) }
+        let smbCfg = library.smbConfig(for: src)
+
+        let loaded = await Task.detached(priority: .userInitiated) {
+            guard let data = PhotoProbeService.loadFullPhotoData(item: item, source: src, smbConfig: smbCfg) else {
+                return nil as NSImage?
+            }
+            return NSImage(data: data)
+        }.value
+
+        if let loaded {
+            fullImage = loaded
+        }
+        isLoading = false
+    }
+
+    private func installKeyMonitor() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            switch event.keyCode {
+            case 53: onClose(); return nil
+            case 123: step(-1); return nil
+            case 124: step(1); return nil
+            default: return event
+            }
+        }
+    }
+}

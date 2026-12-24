@@ -1,0 +1,1126 @@
+import Foundation
+import AppKit
+import SwiftUI
+import OpenGL.GL3
+import IOKit.pwr_mgt
+import CLibMPV
+
+enum DecodeMode: String, CaseIterable, Identifiable, Hashable {
+    case auto = "auto"
+    case hardware = "hardware"
+    case software = "software"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "自动（硬解优先 · 异常自动软解）"
+        case .hardware: return "强制硬件解码 (VideoToolbox)"
+        case .software: return "软件解码 (CPU 多线程)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .auto: return "自动"
+        case .hardware: return "硬解"
+        case .software: return "软解"
+        }
+    }
+
+    var mpvHwdecValue: String {
+        switch self {
+        case .auto: return "auto-safe"
+        case .hardware: return "videotoolbox"
+        case .software: return "no"
+        }
+    }
+}
+
+enum BufferPreset: String, CaseIterable, Identifiable, Hashable {
+    case standard = "120MiB"
+    case large = "250MiB"
+    case huge = "500MiB"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .standard: return "标准缓冲 (120 MB)"
+        case .large: return "大缓冲 (250 MB)"
+        case .huge: return "超大缓冲 (500 MB)"
+        }
+    }
+
+    var readaheadSecs: String {
+        switch self {
+        case .standard: return "30"
+        case .large: return "60"
+        case .huge: return "120"
+        }
+    }
+}
+
+struct PlayerTrack: Identifiable, Hashable {
+    let id: Int
+    let type: String // "audio" or "sub"
+    let title: String
+    let lang: String?
+    let codec: String?
+    let isExternal: Bool
+
+    var displayName: String {
+        var parts: [String] = []
+        if !title.isEmpty { parts.append(title) }
+        if let lang, !lang.isEmpty, !title.localizedCaseInsensitiveContains(lang) {
+            parts.append(lang.uppercased())
+        }
+        if let codec, !codec.isEmpty {
+            parts.append("(\(codec.uppercased()))")
+        }
+        if isExternal {
+            parts.append("外挂")
+        }
+        return parts.isEmpty ? "轨道 #\(id)" : parts.joined(separator: " ")
+    }
+}
+
+struct PlayerStats {
+    var containerFormat: String = "-"
+    var videoCodec: String = "-"
+    var hwdecCurrent: String = "-"
+    var resolution: String = "-"
+    var fps: String = "-"
+    var pixelFormat: String = "-"
+    var colorGamma: String = "-"
+    var videoBitrate: String = "-"
+    var droppedFrames: Int = 0
+    var audioCodec: String = "-"
+    var audioChannels: String = "-"
+    var audioSampleRate: String = "-"
+    var cacheSeconds: Double = 0
+}
+
+/// Core Animation OpenGL layer driven by libmpv's OpenGL render context.
+/// Composites natively underneath SwiftUI HUD controls with zero z-order glitches.
+final class MPVOpenGLLayer: CAOpenGLLayer {
+    weak var controller: MPVPlayerController?
+    private var cglContextRef: CGLContextObj?
+
+    override init() {
+        super.init()
+        isAsynchronous = false
+        isOpaque = true
+        needsDisplayOnBoundsChange = true
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func copyCGLPixelFormat(forDisplayMask mask: UInt32) -> CGLPixelFormatObj {
+        let attrs: [CGLPixelFormatAttribute] = [
+            kCGLPFAOpenGLProfile, CGLPixelFormatAttribute(kCGLOGLPVersion_3_2_Core.rawValue),
+            kCGLPFAAccelerated,
+            kCGLPFADoubleBuffer,
+            kCGLPFAColorSize, CGLPixelFormatAttribute(24),
+            kCGLPFAAlphaSize, CGLPixelFormatAttribute(8),
+            CGLPixelFormatAttribute(0)
+        ]
+        var pix: CGLPixelFormatObj?
+        var npix: GLint = 0
+        CGLChoosePixelFormat(attrs, &pix, &npix)
+        if let pix {
+            return pix
+        }
+        return super.copyCGLPixelFormat(forDisplayMask: mask)
+    }
+
+    override func copyCGLContext(forPixelFormat pf: CGLPixelFormatObj) -> CGLContextObj {
+        let ctx = super.copyCGLContext(forPixelFormat: pf)
+        cglContextRef = ctx
+        CGLSetCurrentContext(ctx)
+        controller?.attachRenderContext(cglContext: ctx)
+        return ctx
+    }
+
+    override func canDraw(
+        inCGLContext ctx: CGLContextObj,
+        pixelFormat pf: CGLPixelFormatObj,
+        forLayerTime t: CFTimeInterval,
+        displayTime ts: UnsafePointer<CVTimeStamp>?
+    ) -> Bool {
+        return controller?.hasRenderContext ?? false
+    }
+
+    override func draw(
+        inCGLContext ctx: CGLContextObj,
+        pixelFormat pf: CGLPixelFormatObj,
+        forLayerTime t: CFTimeInterval,
+        displayTime ts: UnsafePointer<CVTimeStamp>?
+    ) {
+        guard let controller else { return }
+        CGLSetCurrentContext(ctx)
+        var fbo: GLint = 0
+        glGetIntegerv(GLenum(GL_DRAW_FRAMEBUFFER_BINDING), &fbo)
+
+        let scale = contentsScale
+        let width = max(1, Int32((bounds.size.width * scale).rounded()))
+        let height = max(1, Int32((bounds.size.height * scale).rounded()))
+
+        controller.renderFrame(fbo: fbo, width: width, height: height)
+        glFlush()
+    }
+
+    func triggerDraw() {
+        DispatchQueue.main.async { [weak self] in
+            self?.setNeedsDisplay()
+        }
+    }
+}
+
+final class MPVContainerNSView: NSView {
+    let mpvLayer = MPVOpenGLLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .duringViewResize
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func makeBackingLayer() -> CALayer {
+        mpvLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        return mpvLayer
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let scale = window?.backingScaleFactor {
+            mpvLayer.contentsScale = scale
+        }
+        mpvLayer.setNeedsDisplay()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if let scale = window?.backingScaleFactor {
+            mpvLayer.contentsScale = scale
+            mpvLayer.setNeedsDisplay()
+        }
+    }
+}
+
+private let openGLBundle: CFBundle? = CFBundleGetBundleWithIdentifier("com.apple.opengl" as CFString)
+
+private func mpvGetGLProcAddress(_ ctx: UnsafeMutableRawPointer?, _ name: UnsafePointer<CChar>?) -> UnsafeMutableRawPointer? {
+    guard let name, let openGLBundle else { return nil }
+    let symbol = String(cString: name) as CFString
+    return CFBundleGetFunctionPointerForName(openGLBundle, symbol)
+}
+
+private func mpvRenderUpdateCallback(_ ctx: UnsafeMutableRawPointer?) {
+    guard let ctx else { return }
+    let controller = Unmanaged<MPVPlayerController>.fromOpaque(ctx).takeUnretainedValue()
+    controller.handleRenderUpdate()
+}
+
+private func mpvEventWakeupCallback(_ ctx: UnsafeMutableRawPointer?) {
+    guard let ctx else { return }
+    let controller = Unmanaged<MPVPlayerController>.fromOpaque(ctx).takeUnretainedValue()
+    controller.handleEventWakeup()
+}
+
+/// Manages a libmpv playback instance with VideoToolbox hardware decoding,
+/// CPU software decoding fallback, bitrate-transcoded stream offset tracking, and smooth resume.
+final class MPVPlayerController: ObservableObject {
+    @Published var isPlaying = false
+    @Published var isBuffering = true
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var bufferedFrom: Double = 0
+    @Published var bufferedUntil: Double = 0
+    @Published var bufferAheadSeconds: Double = 0
+    @Published var bufferingPercent: Int = 0
+    @Published var cacheSpeedBytesPerSec: Double = 0
+    @Published var transcodeUntil: Double = 0
+    @Published var transcodeSpeed: String = ""
+    @Published var speedHistoryMBps: [Double] = []
+    @Published var volume: Double = 100
+    @Published var isMuted = false
+    @Published var playbackSpeed: Double = 1.0
+    @Published var decodeMode: DecodeMode = .auto
+    @Published var bufferPreset: BufferPreset = .large
+    @Published var audioTracks: [PlayerTrack] = []
+    @Published var subtitleTracks: [PlayerTrack] = []
+    @Published var selectedAudioId: Int = 0
+    @Published var selectedSubId: Int = 0
+    @Published var subDelay: Double = 0
+    @Published var subFontSize: Int = 46
+    @Published var stats = PlayerStats()
+    @Published var errorMessage: String?
+    @Published var reachedEOF = false
+
+    private var mpv: OpaquePointer?
+    private var renderContext: OpaquePointer?
+    private var glContext: CGLContextObj?
+    private let mpvQueue = DispatchQueue(label: "com.lumina.mpv.events", qos: .userInitiated)
+    private let renderLock = NSRecursiveLock()
+    private weak var glLayer: MPVOpenGLLayer?
+
+    private var pendingURL: String?
+    private var pendingStartPosition: Double = 0
+    private var pendingSubtitles: [URL] = []
+    private var pendingResumeAfterLoad: Double = 0
+    private var activeURL: String?
+    private var activeSubtitles: [URL] = []
+    private var hasAutoRetriedSoftware = false
+
+    // For live transcoded streams (/transcode/...?ss=offset), mpv reports time relative to `ss`
+    private var timelineBaseOffset: Double = 0
+    private var knownTotalDuration: Double = 0
+    private var isTranscodedStream = false
+    private var activeItemId: UUID?
+
+    private var isShuttingDown = false
+    private var statsTimer: Timer?
+    private var progressSaveCallback: ((Double, Double) -> Void)?
+    private var transcodeFallbackCallback: ((Double) -> Void)?
+    private var hasAutoRetriedTranscode = false
+    private var lastSavedTime: Double = 0
+    private var sleepAssertionID: IOPMAssertionID = 0
+    private var isHoldingSleepAssertion = false
+
+    var hasRenderContext: Bool {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        return renderContext != nil
+    }
+
+    init() {
+        setlocale(LC_NUMERIC, "C")
+        setupMPV()
+    }
+
+    deinit {
+        shutdown()
+    }
+
+    private func setupMPV() {
+        guard let handle = mpv_create() else {
+            errorMessage = "无法创建 libmpv 播放引擎"
+            return
+        }
+        self.mpv = handle
+
+        // Video & decoding defaults: auto-safe (VideoToolbox first, seamless CPU SW fallback!)
+        setOption("vo", "libmpv")
+        setOption("hwdec", decodeMode.mpvHwdecValue)
+        setOption("hwdec-codecs", "all")
+        setOption("vd-lavc-threads", "0")
+        setOption("video-sync", "audio")
+        setOption("keep-open", "yes")
+        setOption("idle", "yes")
+
+        // Smooth LAN/SMB HTTP Range streaming buffer; disable keep-alive & proxy for 127.0.0.1 bridge
+        setOption("cache", "yes")
+        setOption("force-seekable", "yes")
+        setOption("demuxer-max-bytes", bufferPreset.rawValue)
+        setOption("demuxer-max-back-bytes", "100MiB")
+        setOption("demuxer-readahead-secs", bufferPreset.readaheadSecs)
+        setOption("network-timeout", "20")
+        setOption("http-proxy", "")
+        setOption("stream-lavf-o", "multiple_requests=0,reconnect=1,reconnect_delay_max=3")
+
+        // Subtitle & Audio defaults
+        setOption("slang", "zh,chi,zho,chs,cht,sc,tc,en,eng")
+        setOption("alang", "zh,chi,zho,en,eng,ja,jpn")
+        setOption("sub-auto", "fuzzy")
+        setOption("sub-font", "PingFang SC")
+        setOption("sub-font-size", "46")
+        setOption("sub-border-size", "2.5")
+        setOption("sub-shadow-offset", "1.5")
+        setOption("sub-margin-y", "36")
+        setOption("audio-channels", "stereo")
+
+        mpv_request_log_messages(handle, "warn")
+
+        let initStatus = mpv_initialize(handle)
+        if initStatus < 0 {
+            errorMessage = "初始化 libmpv 失败 (code \(initStatus))"
+            mpv_destroy(handle)
+            self.mpv = nil
+            return
+        }
+
+        // Observe key properties
+        mpv_observe_property(handle, 1, "time-pos", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, 2, "duration", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, 3, "pause", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 4, "paused-for-cache", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 5, "eof-reached", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 6, "track-list/count", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 7, "aid", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 8, "sid", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 9, "volume", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, 10, "mute", MPV_FORMAT_FLAG)
+
+        let opaqueSelf = Unmanaged.passUnretained(self).toOpaque()
+        mpv_set_wakeup_callback(handle, mpvEventWakeupCallback, opaqueSelf)
+
+        DispatchQueue.main.async { [weak self] in
+            self?.statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                self?.refreshStatsAndSaveProgress()
+            }
+        }
+    }
+
+    func attach(layer: MPVOpenGLLayer) {
+        self.glLayer = layer
+        layer.controller = self
+    }
+
+    func attachRenderContext(cglContext: CGLContextObj) {
+        renderLock.lock()
+        guard let mpv, renderContext == nil, !isShuttingDown else {
+            renderLock.unlock()
+            return
+        }
+
+        CGLSetCurrentContext(cglContext)
+
+        var initParams = mpv_opengl_init_params(
+            get_proc_address: mpvGetGLProcAddress,
+            get_proc_address_ctx: nil
+        )
+        var advancedControl: Int32 = 1
+
+        let apiType = strdup(MPV_RENDER_API_TYPE_OPENGL)
+        defer { free(apiType) }
+
+        var newCtx: OpaquePointer?
+        var status: Int32 = -1
+        withUnsafeMutablePointer(to: &initParams) { initPtr in
+            withUnsafeMutablePointer(to: &advancedControl) { advPtr in
+                var params: [mpv_render_param] = [
+                    mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: UnsafeMutableRawPointer(apiType)),
+                    mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: UnsafeMutableRawPointer(initPtr)),
+                    mpv_render_param(type: MPV_RENDER_PARAM_ADVANCED_CONTROL, data: UnsafeMutableRawPointer(advPtr)),
+                    mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil)
+                ]
+                status = mpv_render_context_create(&newCtx, mpv, &params)
+            }
+        }
+
+        var urlToLoad: String?
+        var startPos: Double = 0
+        var subsToLoad: [URL] = []
+
+        if status >= 0, let newCtx {
+            self.renderContext = newCtx
+            self.glContext = cglContext
+            urlToLoad = pendingURL
+            startPos = pendingStartPosition
+            subsToLoad = pendingSubtitles
+            pendingURL = nil
+            pendingSubtitles = []
+        }
+        renderLock.unlock()
+
+        if status >= 0, let newCtx {
+            let opaqueSelf = Unmanaged.passUnretained(self).toOpaque()
+            mpv_render_context_set_update_callback(newCtx, mpvRenderUpdateCallback, opaqueSelf)
+
+            if let url = urlToLoad {
+                mpvQueue.async { [weak self] in
+                    self?.loadMediaInternal(url: url, startPosition: startPos, externalSubtitles: subsToLoad)
+                }
+            }
+        } else {
+            DispatchQueue.main.async {
+                self.errorMessage = "无法创建视频 OpenGL 渲染上下文 (code \(status))"
+            }
+        }
+    }
+
+    func renderFrame(fbo: GLint, width: Int32, height: Int32) {
+        renderLock.lock()
+        guard let renderContext, !isShuttingDown else {
+            renderLock.unlock()
+            return
+        }
+        _ = mpv_render_context_update(renderContext)
+
+        var fboStruct = mpv_opengl_fbo(fbo: fbo, w: width, h: height, internal_format: 0)
+        var flipY: Int32 = 1
+
+        withUnsafeMutablePointer(to: &fboStruct) { fboPtr in
+            withUnsafeMutablePointer(to: &flipY) { flipPtr in
+                var params: [mpv_render_param] = [
+                    mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_FBO, data: UnsafeMutableRawPointer(fboPtr)),
+                    mpv_render_param(type: MPV_RENDER_PARAM_FLIP_Y, data: UnsafeMutableRawPointer(flipPtr)),
+                    mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil)
+                ]
+                mpv_render_context_render(renderContext, &params)
+            }
+        }
+        renderLock.unlock()
+    }
+
+    func handleRenderUpdate() {
+        glLayer?.triggerDraw()
+    }
+
+    // MARK: - Playback Controls
+
+    func load(
+        itemId: UUID? = nil,
+        url: String,
+        startPosition: Double = 0,
+        isTranscoded: Bool = false,
+        knownDuration: Double = 0,
+        externalSubtitles: [URL] = [],
+        onFallbackToCompatibleStream: ((Double) -> Void)? = nil,
+        onSaveProgress: @escaping (Double, Double) -> Void
+    ) {
+        self.activeItemId = itemId
+        self.progressSaveCallback = onSaveProgress
+        self.transcodeFallbackCallback = onFallbackToCompatibleStream
+        self.lastSavedTime = startPosition
+        self.activeURL = url
+        self.activeSubtitles = externalSubtitles
+        if !isTranscoded {
+            self.hasAutoRetriedSoftware = false
+            self.hasAutoRetriedTranscode = false
+        }
+        self.isTranscodedStream = isTranscoded
+        self.timelineBaseOffset = isTranscoded ? max(0, startPosition) : 0
+        self.knownTotalDuration = knownDuration
+
+        // For direct streams, seek cleanly AFTER MPV_EVENT_FILE_LOADED (much more reliable than pre-load `start`)
+        let seekAfterLoad = isTranscoded ? 0 : (startPosition > 3 ? startPosition : 0)
+
+        DispatchQueue.main.async {
+            self.errorMessage = nil
+            self.isBuffering = true
+            self.bufferingPercent = 0
+            self.bufferedFrom = max(0, startPosition)
+            self.bufferedUntil = max(0, startPosition)
+            self.bufferAheadSeconds = 0
+            self.transcodeUntil = isTranscoded ? max(0, startPosition) : 0
+            self.transcodeSpeed = ""
+            self.reachedEOF = false
+            self.currentTime = max(0, startPosition)
+            if knownDuration > 1 {
+                self.duration = knownDuration
+            }
+        }
+
+        if hasRenderContext {
+            mpvQueue.async { [weak self] in
+                self?.loadMediaInternal(url: url, startPosition: seekAfterLoad, externalSubtitles: externalSubtitles)
+            }
+        } else {
+            renderLock.lock()
+            pendingURL = url
+            pendingStartPosition = seekAfterLoad
+            pendingSubtitles = externalSubtitles
+            renderLock.unlock()
+        }
+    }
+
+    private func loadMediaInternal(url: String, startPosition: Double, externalSubtitles: [URL]) {
+        guard mpv != nil, !isShuttingDown else { return }
+        pendingResumeAfterLoad = startPosition
+        setProperty("start", "0")
+        runCommand(["loadfile", url, "replace"])
+        setFlagProperty("pause", false)
+
+        for subURL in externalSubtitles {
+            runCommand(["sub-add", subURL.path, "auto"])
+        }
+    }
+
+    func setDecodeMode(_ mode: DecodeMode) {
+        DispatchQueue.main.async {
+            self.decodeMode = mode
+        }
+        mpvQueue.async { [weak self] in
+            guard let self, !self.isShuttingDown else { return }
+            self.setProperty("hwdec", mode.mpvHwdecValue)
+            self.setProperty("vd-lavc-threads", "0")
+            if !self.isTranscodedStream && self.activeURL != nil {
+                // Snap cleanly to nearest keyframe so HEVC/H264 doesn't drop P/B frames mid-GOP
+                self.runCommand(["seek", "0", "relative+keyframes"])
+            }
+            print("[Player] Switched decode mode to \(mode.rawValue) (hwdec=\(mode.mpvHwdecValue))")
+            fflush(stdout)
+        }
+    }
+
+    func setBufferPreset(_ preset: BufferPreset) {
+        DispatchQueue.main.async {
+            self.bufferPreset = preset
+        }
+        mpvQueue.async { [weak self] in
+            guard let self, !self.isShuttingDown else { return }
+            self.setProperty("demuxer-max-bytes", preset.rawValue)
+            self.setProperty("demuxer-readahead-secs", preset.readaheadSecs)
+        }
+    }
+
+    func addSubtitleFile(url: URL) {
+        mpvQueue.async { [weak self] in
+            self?.runCommand(["sub-add", url.path, "select"])
+        }
+    }
+
+    func captureVideoFrame(to path: String) {
+        mpvQueue.async { [weak self] in
+            self?.runCommand(["screenshot-to-file", path, "video"])
+        }
+    }
+
+    func togglePlayPause() {
+        mpvQueue.async { [weak self] in
+            guard let self, let mpv = self.mpv, !self.isShuttingDown else { return }
+            var eof: Int32 = 0
+            mpv_get_property(mpv, "eof-reached", MPV_FORMAT_FLAG, &eof)
+            if eof != 0 {
+                self.runCommand(["seek", "0", "absolute"])
+                self.setFlagProperty("pause", false)
+            } else {
+                self.runCommand(["cycle", "pause"])
+            }
+        }
+    }
+
+    /// Returns true if `absoluteSeconds` lies inside libmpv's in-memory demuxer cache window,
+    /// allowing 0ms RAM-only seeking without restarting ffmpeg or writing to disk.
+    func canSeekInRAMCache(to absoluteSeconds: Double) -> Bool {
+        guard isTranscodedStream, bufferedUntil > bufferedFrom + 1.5 else { return false }
+        return absoluteSeconds >= bufferedFrom && absoluteSeconds <= (bufferedUntil - 0.5)
+    }
+
+    func seek(to seconds: Double) {
+        let clamped = max(0, duration > 0 ? min(seconds, duration) : seconds)
+        DispatchQueue.main.async {
+            self.currentTime = clamped
+        }
+        if isTranscodedStream {
+            guard canSeekInRAMCache(to: clamped) else { return }
+            let streamRelative = max(0, clamped - timelineBaseOffset)
+            mpvQueue.async { [weak self] in
+                self?.runCommand(["seek", String(format: "%.2f", streamRelative), "absolute"])
+            }
+            return
+        }
+        mpvQueue.async { [weak self] in
+            self?.runCommand(["seek", String(format: "%.2f", clamped), "absolute"])
+        }
+    }
+
+    func seekRelative(_ delta: Double) {
+        if isTranscodedStream {
+            let target = currentTime + delta
+            if canSeekInRAMCache(to: target) {
+                seek(to: target)
+            }
+            return
+        }
+        mpvQueue.async { [weak self] in
+            self?.runCommand(["seek", String(format: "%.2f", delta), "relative"])
+        }
+    }
+
+    func setVolume(_ value: Double) {
+        let clamped = min(max(value, 0), 150)
+        DispatchQueue.main.async { self.volume = clamped }
+        mpvQueue.async { [weak self] in
+            guard let mpv = self?.mpv, self?.isShuttingDown == false else { return }
+            var v = clamped
+            mpv_set_property(mpv, "volume", MPV_FORMAT_DOUBLE, &v)
+        }
+    }
+
+    func toggleMute() {
+        mpvQueue.async { [weak self] in
+            self?.runCommand(["cycle", "mute"])
+        }
+    }
+
+    func setSpeed(_ speed: Double) {
+        DispatchQueue.main.async { self.playbackSpeed = speed }
+        mpvQueue.async { [weak self] in
+            guard let mpv = self?.mpv, self?.isShuttingDown == false else { return }
+            var s = speed
+            mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &s)
+        }
+    }
+
+    func selectAudioTrack(_ id: Int) {
+        DispatchQueue.main.async { self.selectedAudioId = id }
+        mpvQueue.async { [weak self] in
+            self?.setProperty("aid", id == 0 ? "no" : "\(id)")
+        }
+    }
+
+    func selectSubtitleTrack(_ id: Int) {
+        DispatchQueue.main.async { self.selectedSubId = id }
+        mpvQueue.async { [weak self] in
+            self?.setProperty("sid", id == 0 ? "no" : "\(id)")
+        }
+    }
+
+    func adjustSubDelay(_ delta: Double) {
+        let next = ((subDelay + delta) * 10).rounded() / 10
+        setSubDelay(next)
+    }
+
+    func setSubDelay(_ seconds: Double) {
+        DispatchQueue.main.async { self.subDelay = seconds }
+        mpvQueue.async { [weak self] in
+            guard let mpv = self?.mpv, self?.isShuttingDown == false else { return }
+            var val = seconds
+            mpv_set_property(mpv, "sub-delay", MPV_FORMAT_DOUBLE, &val)
+        }
+    }
+
+    func setSubFontSize(_ size: Int) {
+        let clamped = min(max(size, 24), 76)
+        DispatchQueue.main.async { self.subFontSize = clamped }
+        mpvQueue.async { [weak self] in
+            self?.setProperty("sub-font-size", "\(clamped)")
+        }
+    }
+
+    func shutdown() {
+        renderLock.lock()
+        if isShuttingDown {
+            renderLock.unlock()
+            return
+        }
+        isShuttingDown = true
+        let rctx = renderContext
+        renderContext = nil
+        renderLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            self?.statsTimer?.invalidate()
+            self?.statsTimer = nil
+        }
+
+        if currentTime > 2 && duration > 5 {
+            progressSaveCallback?(currentTime, duration)
+        }
+        releaseSleepAssertion()
+
+        if let mpv {
+            mpv_set_wakeup_callback(mpv, nil, nil)
+        }
+        if let rctx {
+            mpv_render_context_set_update_callback(rctx, nil, nil)
+            if let glContext {
+                CGLSetCurrentContext(glContext)
+            }
+            mpv_render_context_free(rctx)
+        }
+        if let mpv {
+            mpv_terminate_destroy(mpv)
+            self.mpv = nil
+        }
+    }
+
+    // MARK: - Event Handling & Track Discovery
+
+    func handleEventWakeup() {
+        mpvQueue.async { [weak self] in
+            self?.drainEvents()
+        }
+    }
+
+    private func drainEvents() {
+        guard let mpv, !isShuttingDown else { return }
+        while true {
+            guard let eventPtr = mpv_wait_event(mpv, 0) else { break }
+            let event = eventPtr.pointee
+            if event.event_id == MPV_EVENT_NONE { break }
+
+            switch event.event_id {
+            case MPV_EVENT_LOG_MESSAGE:
+                if let log = event.data?.assumingMemoryBound(to: mpv_event_log_message.self).pointee {
+                    let prefix = String(cString: log.prefix)
+                    let text = String(cString: log.text).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty {
+                        print("[mpv/\(prefix)] \(text)")
+                        fflush(stdout)
+                    }
+                }
+
+            case MPV_EVENT_PROPERTY_CHANGE:
+                guard let prop = event.data?.assumingMemoryBound(to: mpv_event_property.self).pointee else { continue }
+                let name = String(cString: prop.name)
+                handlePropertyChange(name: name, prop: prop)
+
+            case MPV_EVENT_FILE_LOADED:
+                refreshTrackList()
+                // Perform reliable post-load resume seek instead of pre-load `start` option
+                if pendingResumeAfterLoad > 3 {
+                    let resumeTarget = pendingResumeAfterLoad
+                    pendingResumeAfterLoad = 0
+                    runCommand(["seek", String(format: "%.2f", resumeTarget), "absolute"])
+                }
+                DispatchQueue.main.async {
+                    self.isBuffering = false
+                }
+
+            case MPV_EVENT_END_FILE:
+                if let endInfo = event.data?.assumingMemoryBound(to: mpv_event_end_file.self).pointee,
+                   endInfo.reason == MPV_END_FILE_REASON_ERROR {
+                    let errText = String(cString: mpv_error_string(endInfo.error))
+
+                    // Silent Stage 2 fallback: retry once in CPU software decode without bothering the user
+                    if !hasAutoRetriedSoftware, !isTranscodedStream, decodeMode != .software, let retryURL = activeURL {
+                        hasAutoRetriedSoftware = true
+                        print("[Player] Silent fallback stage 2 (CPU SW decode) after: \(errText)")
+                        fflush(stdout)
+                        setProperty("hwdec", "no")
+                        setProperty("vd-lavc-threads", "0")
+                        DispatchQueue.main.async {
+                            self.decodeMode = .software
+                            self.isBuffering = true
+                        }
+                        loadMediaInternal(url: retryURL, startPosition: pendingResumeAfterLoad, externalSubtitles: activeSubtitles)
+                        continue
+                    }
+
+                    // Silent Stage 3 fallback: automatically switch to compatible 1080p H.264/AAC local stream
+                    if !hasAutoRetriedTranscode, !isTranscodedStream, let fallback = transcodeFallbackCallback {
+                        hasAutoRetriedTranscode = true
+                        let resumePos = pendingResumeAfterLoad > 0 ? pendingResumeAfterLoad : currentTime
+                        print("[Player] Silent fallback stage 3 (compatible local stream) after: \(errText)")
+                        fflush(stdout)
+                        DispatchQueue.main.async {
+                            self.isBuffering = true
+                            fallback(resumePos)
+                        }
+                        continue
+                    }
+
+                    releaseSleepAssertion()
+                    DispatchQueue.main.async {
+                        self.isBuffering = false
+                        self.errorMessage = "无法播放该视频，请检查网络连接或 NAS 是否在线"
+                    }
+                }
+
+            default:
+                break
+            }
+        }
+    }
+
+    private func handlePropertyChange(name: String, prop: mpv_event_property) {
+        switch name {
+        case "time-pos":
+            if prop.format == MPV_FORMAT_DOUBLE, let val = prop.data?.assumingMemoryBound(to: Double.self).pointee {
+                let effective = timelineBaseOffset + val
+                DispatchQueue.main.async { self.currentTime = effective }
+            }
+        case "duration":
+            if prop.format == MPV_FORMAT_DOUBLE, let val = prop.data?.assumingMemoryBound(to: Double.self).pointee {
+                if !isTranscodedStream && val > 1 {
+                    DispatchQueue.main.async { self.duration = val }
+                } else if knownTotalDuration > 1 {
+                    DispatchQueue.main.async { self.duration = self.knownTotalDuration }
+                }
+            }
+        case "pause":
+            if prop.format == MPV_FORMAT_FLAG, let val = prop.data?.assumingMemoryBound(to: Int32.self).pointee {
+                let playing = (val == 0)
+                if playing {
+                    acquireSleepAssertion()
+                } else {
+                    releaseSleepAssertion()
+                }
+                DispatchQueue.main.async { self.isPlaying = playing }
+            }
+        case "paused-for-cache":
+            if prop.format == MPV_FORMAT_FLAG, let val = prop.data?.assumingMemoryBound(to: Int32.self).pointee {
+                DispatchQueue.main.async { self.isBuffering = (val != 0) }
+            }
+        case "eof-reached":
+            if prop.format == MPV_FORMAT_FLAG, let val = prop.data?.assumingMemoryBound(to: Int32.self).pointee {
+                DispatchQueue.main.async { self.reachedEOF = (val != 0) }
+            }
+        case "track-list/count":
+            refreshTrackList()
+        case "aid":
+            if prop.format == MPV_FORMAT_INT64, let val = prop.data?.assumingMemoryBound(to: Int64.self).pointee {
+                DispatchQueue.main.async { self.selectedAudioId = Int(val) }
+            }
+        case "sid":
+            if prop.format == MPV_FORMAT_INT64, let val = prop.data?.assumingMemoryBound(to: Int64.self).pointee {
+                DispatchQueue.main.async { self.selectedSubId = Int(val) }
+            } else if prop.format == MPV_FORMAT_NONE {
+                DispatchQueue.main.async { self.selectedSubId = 0 }
+            }
+        case "volume":
+            if prop.format == MPV_FORMAT_DOUBLE, let val = prop.data?.assumingMemoryBound(to: Double.self).pointee {
+                DispatchQueue.main.async { self.volume = val }
+            }
+        case "mute":
+            if prop.format == MPV_FORMAT_FLAG, let val = prop.data?.assumingMemoryBound(to: Int32.self).pointee {
+                DispatchQueue.main.async { self.isMuted = (val != 0) }
+            }
+        default:
+            break
+        }
+    }
+
+    private func refreshTrackList() {
+        guard let mpv, !isShuttingDown else { return }
+        var count: Int64 = 0
+        guard mpv_get_property(mpv, "track-list/count", MPV_FORMAT_INT64, &count) >= 0 else { return }
+
+        var audio: [PlayerTrack] = []
+        var subs: [PlayerTrack] = []
+
+        for i in 0..<Int(count) {
+            guard let type = getStringProperty("track-list/\(i)/type") else { continue }
+            guard type == "audio" || type == "sub" else { continue }
+            var idVal: Int64 = 0
+            mpv_get_property(mpv, "track-list/\(i)/id", MPV_FORMAT_INT64, &idVal)
+            let title = getStringProperty("track-list/\(i)/title") ?? ""
+            let lang = getStringProperty("track-list/\(i)/lang")
+            let codec = getStringProperty("track-list/\(i)/codec")
+            var extFlag: Int32 = 0
+            mpv_get_property(mpv, "track-list/\(i)/external", MPV_FORMAT_FLAG, &extFlag)
+
+            let track = PlayerTrack(
+                id: Int(idVal),
+                type: type,
+                title: title,
+                lang: lang,
+                codec: codec,
+                isExternal: extFlag != 0
+            )
+            if type == "audio" {
+                audio.append(track)
+            } else {
+                subs.append(track)
+            }
+        }
+
+        var aid: Int64 = 0
+        var sid: Int64 = 0
+        let hasAid = mpv_get_property(mpv, "aid", MPV_FORMAT_INT64, &aid) >= 0
+        let hasSid = mpv_get_property(mpv, "sid", MPV_FORMAT_INT64, &sid) >= 0
+
+        DispatchQueue.main.async {
+            self.audioTracks = audio
+            self.subtitleTracks = subs
+            if hasAid { self.selectedAudioId = Int(aid) }
+            self.selectedSubId = hasSid ? Int(sid) : 0
+        }
+    }
+
+    private func refreshStatsAndSaveProgress() {
+        mpvQueue.async { [weak self] in
+            guard let self, let mpv = self.mpv, !self.isShuttingDown else { return }
+
+            let container = (self.getStringProperty("file-format") ?? "-").uppercased()
+            let vCodec = self.getStringProperty("video-codec") ?? "-"
+            let rawHwdec = self.getStringProperty("hwdec-current") ?? ""
+            let hwdecLabel = (rawHwdec.isEmpty || rawHwdec == "no") ? "CPU 软解" : rawHwdec
+            var w: Int64 = 0
+            var h: Int64 = 0
+            mpv_get_property(mpv, "width", MPV_FORMAT_INT64, &w)
+            mpv_get_property(mpv, "height", MPV_FORMAT_INT64, &h)
+            var fpsVal: Double = 0
+            mpv_get_property(mpv, "estimated-vf-fps", MPV_FORMAT_DOUBLE, &fpsVal)
+            let pixFmt = self.getStringProperty("video-params/pixelformat") ?? "-"
+            let gamma = self.getStringProperty("video-params/gamma") ?? "SDR"
+            var droppedVO: Int64 = 0
+            var droppedDec: Int64 = 0
+            mpv_get_property(mpv, "frame-drop-count", MPV_FORMAT_INT64, &droppedVO)
+            mpv_get_property(mpv, "decoder-frame-drop-count", MPV_FORMAT_INT64, &droppedDec)
+            var vBitrate: Double = 0
+            mpv_get_property(mpv, "video-bitrate", MPV_FORMAT_DOUBLE, &vBitrate)
+            let aCodec = self.getStringProperty("audio-codec-name") ?? "-"
+            var aCh: Int64 = 0
+            mpv_get_property(mpv, "audio-params/channel-count", MPV_FORMAT_INT64, &aCh)
+            var aRate: Int64 = 0
+            mpv_get_property(mpv, "audio-params/samplerate", MPV_FORMAT_INT64, &aRate)
+            var cacheSec: Double = 0
+            mpv_get_property(mpv, "demuxer-cache-duration", MPV_FORMAT_DOUBLE, &cacheSec)
+            var cacheEndTime: Double = 0
+            let hasCacheEnd = mpv_get_property(mpv, "demuxer-cache-time", MPV_FORMAT_DOUBLE, &cacheEndTime) >= 0
+            var mpvCacheSpeed: Int64 = 0
+            mpv_get_property(mpv, "cache-speed", MPV_FORMAT_INT64, &mpvCacheSpeed)
+            var bufPct: Int64 = 0
+            mpv_get_property(mpv, "cache-buffering-state", MPV_FORMAT_INT64, &bufPct)
+
+            let bridgeSpeed = SMBStreamingServer.shared.currentTransferBytesPerSec()
+            let effectiveSpeed = max(Double(mpvCacheSpeed), bridgeSpeed)
+
+            let tcTelemetry = self.isTranscodedStream
+                ? self.activeItemId.flatMap { SMBStreamingServer.shared.latestTranscodeTelemetry(for: $0) }
+                : nil
+
+            let effectiveBufferedUntil: Double
+            var rangeStart: Double = 0
+            var rangeEnd: Double = 0
+            let hasRangeStart = mpv_get_property(mpv, "demuxer-cache-state/seekable-ranges/0/start", MPV_FORMAT_DOUBLE, &rangeStart) >= 0
+            let hasRangeEnd = mpv_get_property(mpv, "demuxer-cache-state/seekable-ranges/0/end", MPV_FORMAT_DOUBLE, &rangeEnd) >= 0
+
+            let effectiveBufferedFrom: Double
+            if hasRangeStart && hasRangeEnd && rangeEnd > rangeStart {
+                effectiveBufferedFrom = self.timelineBaseOffset + max(0, rangeStart)
+                effectiveBufferedUntil = self.timelineBaseOffset + rangeEnd
+            } else if hasCacheEnd && cacheEndTime > 0 {
+                effectiveBufferedFrom = self.isTranscodedStream ? self.timelineBaseOffset : max(0, self.currentTime - 10)
+                effectiveBufferedUntil = self.timelineBaseOffset + cacheEndTime
+            } else {
+                effectiveBufferedFrom = self.isTranscodedStream ? self.timelineBaseOffset : self.currentTime
+                effectiveBufferedUntil = self.currentTime + max(0, cacheSec)
+            }
+
+            let effectiveTranscodeUntil = max(effectiveBufferedUntil, tcTelemetry?.transcodedUntil ?? 0)
+            let effectiveTranscodeSpeed = tcTelemetry?.speed ?? ""
+
+            let bitrateStr: String
+            if vBitrate >= 1_000_000 {
+                bitrateStr = String(format: "%.1f Mbps", vBitrate / 1_000_000)
+            } else if vBitrate > 1_000 {
+                bitrateStr = String(format: "%.0f kbps", vBitrate / 1_000)
+            } else if let tcBr = tcTelemetry?.bitrate, !tcBr.isEmpty {
+                bitrateStr = tcBr
+            } else {
+                bitrateStr = "-"
+            }
+
+            let newStats = PlayerStats(
+                containerFormat: container,
+                videoCodec: vCodec,
+                hwdecCurrent: hwdecLabel,
+                resolution: (w > 0 && h > 0) ? "\(w)×\(h)" : "-",
+                fps: fpsVal > 0 ? String(format: "%.1f fps", fpsVal) : "-",
+                pixelFormat: pixFmt,
+                colorGamma: gamma.uppercased(),
+                videoBitrate: bitrateStr,
+                droppedFrames: Int(max(0, droppedVO) + max(0, droppedDec)),
+                audioCodec: aCodec.uppercased(),
+                audioChannels: aCh > 0 ? "\(aCh) 声道" : "-",
+                audioSampleRate: aRate > 0 ? String(format: "%.1f kHz", Double(aRate) / 1000.0) : "-",
+                cacheSeconds: cacheSec
+            )
+
+            let mbpsSample = effectiveSpeed / (1024.0 * 1024.0)
+
+            DispatchQueue.main.async {
+                self.stats = newStats
+                self.bufferedFrom = effectiveBufferedFrom
+                self.bufferedUntil = effectiveBufferedUntil
+                self.bufferAheadSeconds = max(0, cacheSec)
+                self.bufferingPercent = Int(min(max(bufPct, 0), 100))
+                self.cacheSpeedBytesPerSec = effectiveSpeed
+                self.transcodeUntil = self.isTranscodedStream ? effectiveTranscodeUntil : 0
+                self.transcodeSpeed = self.isTranscodedStream ? effectiveTranscodeSpeed : ""
+                self.speedHistoryMBps.append(mbpsSample)
+                if self.speedHistoryMBps.count > 28 {
+                    self.speedHistoryMBps.removeFirst(self.speedHistoryMBps.count - 28)
+                }
+                if self.duration > 5 && abs(self.currentTime - self.lastSavedTime) >= 5 {
+                    self.lastSavedTime = self.currentTime
+                    self.progressSaveCallback?(self.currentTime, self.duration)
+                }
+            }
+        }
+    }
+
+    // MARK: - Power Management (Prevent Display Sleep While Playing)
+
+    private func acquireSleepAssertion() {
+        guard !isHoldingSleepAssertion else { return }
+        let reason = "Lumina video playback in progress" as CFString
+        let status = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypeNoDisplaySleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            reason,
+            &sleepAssertionID
+        )
+        if status == kIOReturnSuccess {
+            isHoldingSleepAssertion = true
+        }
+    }
+
+    private func releaseSleepAssertion() {
+        guard isHoldingSleepAssertion else { return }
+        IOPMAssertionRelease(sleepAssertionID)
+        sleepAssertionID = 0
+        isHoldingSleepAssertion = false
+    }
+
+    // MARK: - Low-level libmpv helpers
+
+    private func setOption(_ name: String, _ value: String) {
+        guard let mpv else { return }
+        mpv_set_option_string(mpv, name, value)
+    }
+
+    private func setProperty(_ name: String, _ value: String) {
+        guard let mpv else { return }
+        mpv_set_property_string(mpv, name, value)
+    }
+
+    private func setFlagProperty(_ name: String, _ value: Bool) {
+        guard let mpv else { return }
+        var flag: Int32 = value ? 1 : 0
+        mpv_set_property(mpv, name, MPV_FORMAT_FLAG, &flag)
+    }
+
+    private func getStringProperty(_ name: String) -> String? {
+        guard let mpv else { return nil }
+        guard let ptr = mpv_get_property_string(mpv, name) else { return nil }
+        defer { mpv_free(ptr) }
+        return String(cString: ptr)
+    }
+
+    private func runCommand(_ args: [String]) {
+        guard let mpv else { return }
+        var cArgs: [UnsafePointer<CChar>?] = args.map { UnsafePointer(strdup($0)) }
+        cArgs.append(nil)
+        defer {
+            for ptr in cArgs where ptr != nil {
+                free(UnsafeMutablePointer(mutating: ptr))
+            }
+        }
+        cArgs.withUnsafeMutableBufferPointer { buf in
+            _ = mpv_command(mpv, buf.baseAddress)
+        }
+    }
+}
+
+struct MPVVideoView: NSViewRepresentable {
+    let controller: MPVPlayerController
+
+    func makeNSView(context: Context) -> MPVContainerNSView {
+        let view = MPVContainerNSView()
+        controller.attach(layer: view.mpvLayer)
+        return view
+    }
+
+    func updateNSView(_ nsView: MPVContainerNSView, context: Context) {
+        if let scale = nsView.window?.backingScaleFactor {
+            nsView.mpvLayer.contentsScale = scale
+        }
+    }
+}

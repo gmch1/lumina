@@ -1,0 +1,309 @@
+import SwiftUI
+import AppKit
+
+/// Async disk image view with smooth fade-in for cached smart-extracted thumbnails.
+struct LocalThumbnailImage: View {
+    let path: String?
+    @State private var nsImage: NSImage?
+
+    var body: some View {
+        Group {
+            if let nsImage {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .scaledToFill()
+                    .transition(.opacity.animation(.easeOut(duration: 0.25)))
+            } else {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.14, green: 0.16, blue: 0.22),
+                        Color(red: 0.08, green: 0.09, blue: 0.13)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .overlay {
+                    Image(systemName: "film")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(.white.opacity(0.22))
+                }
+            }
+        }
+        .task(id: path) {
+            guard let path, !path.isEmpty else {
+                nsImage = nil
+                return
+            }
+            let loaded = await Task.detached(priority: .userInitiated) {
+                NSImage(contentsOfFile: path)
+            }.value
+            nsImage = loaded
+        }
+    }
+}
+
+/// Apple TV style 16:9 widescreen card for movies/videos/episodes.
+/// Single click plays immediately with zero double-tap lag; hover info button opens details.
+struct MediaCardView: View {
+    let item: MediaItem
+    let onPlay: () -> Void
+    let onInspect: () -> Void
+    var onPlayFromStart: (() -> Void)? = nil
+    var onToggleWatched: (() -> Void)? = nil
+
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .bottomLeading) {
+                LocalThumbnailImage(path: item.thumbnailPath)
+                    .frame(height: 158)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+
+                // Subtle bottom vignette for legibility
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.68)],
+                    startPoint: .center,
+                    endPoint: .bottom
+                )
+
+                // Top row: resolution / HDR pills + subtle hover info icon
+                VStack {
+                    HStack(spacing: 5) {
+                        if let res = item.resolutionBadge {
+                            TechPill(text: res, accent: res == "4K")
+                        }
+                        if let hdr = item.hdrType {
+                            TechPill(text: hdr, accent: true)
+                        }
+                        Spacer()
+                        if isHovered {
+                            Button {
+                                onInspect()
+                            } label: {
+                                Image(systemName: "info.circle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .shadow(radius: 4)
+                            }
+                            .buttonStyle(.plain)
+                            .help("查看影片详情")
+                            .transition(.opacity)
+                        } else if item.isWatched {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .shadow(radius: 4)
+                        }
+                    }
+                    .padding(10)
+                    Spacer()
+                }
+
+                // Hover play indicator (purely visual cue; clicking anywhere on card plays immediately)
+                if isHovered {
+                    ZStack {
+                        Circle()
+                            .fill(.ultraThinMaterial)
+                            .frame(width: 48, height: 48)
+                            .overlay(Circle().stroke(.white.opacity(0.38), lineWidth: 1))
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .offset(x: 1.5)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                }
+
+                // Bottom-right duration pill
+                VStack {
+                    Spacer()
+                    HStack {
+                        if let epCode = item.displayEpisodeCode {
+                            Text(epCode)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(.black.opacity(0.62), in: Capsule())
+                        }
+                        Spacer()
+                        if !item.formattedDuration.isEmpty {
+                            Text(item.formattedDuration)
+                                .font(.caption2.monospacedDigit().weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(.black.opacity(0.65), in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, item.isInProgress ? 10 : 8)
+                }
+
+                // Apple TV style bottom playback progress bar
+                if item.isInProgress {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.white.opacity(0.28))
+                            Capsule()
+                                .fill(.white)
+                                .frame(width: max(8, geo.size.width * item.progress))
+                        }
+                    }
+                    .frame(height: 3.5)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 4)
+                }
+            }
+            .frame(height: 158)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .stroke(isHovered ? Color.white.opacity(0.45) : Color.white.opacity(0.11), lineWidth: isHovered ? 1.5 : 0.8)
+            )
+            .shadow(color: .black.opacity(isHovered ? 0.55 : 0.28), radius: isHovered ? 18 : 8, y: isHovered ? 10 : 4)
+            .scaleEffect(isHovered ? 1.03 : 1.0)
+            .animation(.spring(response: 0.26, dampingFraction: 0.84), value: isHovered)
+
+            // Title & metadata row
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(1)
+
+                HStack(spacing: 5) {
+                    if let year = item.year {
+                        Text(String(year))
+                    }
+                    if let secondary = item.secondaryTitle {
+                        Text("· \(secondary)")
+                    } else if let codec = item.videoCodec {
+                        Text("· \(codec)")
+                    } else if !item.qualityTags.isEmpty {
+                        Text("· \(item.qualityTags.prefix(2).joined(separator: " "))")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.55))
+                .lineLimit(1)
+            }
+            .padding(.horizontal, 2)
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .onTapGesture {
+            onPlay()
+        }
+        .contextMenu {
+            Button(item.isInProgress ? "继续播放" : "立即播放", systemImage: "play.fill", action: onPlay)
+            if item.isInProgress, let onPlayFromStart {
+                Button("从头播放", systemImage: "arrow.counterclockwise", action: onPlayFromStart)
+            }
+            Button("查看详情", systemImage: "info.circle", action: onInspect)
+            if let onToggleWatched {
+                Divider()
+                Button(item.isWatched ? "标为未看" : "标为已看", systemImage: item.isWatched ? "eye.slash" : "checkmark.circle", action: onToggleWatched)
+            }
+        }
+    }
+}
+
+/// Apple TV style 16:9 card for an aggregated TV Series.
+struct SeriesCardView: View {
+    let series: SeriesGroup
+    let onOpen: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .bottomLeading) {
+                LocalThumbnailImage(path: series.representativeThumbnailPath)
+                    .frame(height: 158)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.7)],
+                    startPoint: .center,
+                    endPoint: .bottom
+                )
+
+                VStack {
+                    HStack {
+                        if let res = series.resolutionBadge {
+                            TechPill(text: res, accent: res == "4K")
+                        }
+                        Spacer()
+                        Text(series.episodeCountText)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .padding(10)
+                    Spacer()
+                }
+            }
+            .frame(height: 158)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .stroke(isHovered ? Color.white.opacity(0.45) : Color.white.opacity(0.11), lineWidth: isHovered ? 1.5 : 0.8)
+            )
+            .shadow(color: .black.opacity(isHovered ? 0.55 : 0.28), radius: isHovered ? 18 : 8, y: isHovered ? 10 : 4)
+            .scaleEffect(isHovered ? 1.035 : 1.0)
+            .animation(.spring(response: 0.28, dampingFraction: 0.82), value: isHovered)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(series.title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(1)
+
+                HStack(spacing: 5) {
+                    if let year = series.year {
+                        Text(String(year))
+                    }
+                    if let secondary = series.secondaryTitle {
+                        Text("· \(secondary)")
+                    } else {
+                        Text("· 剧集")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.55))
+                .lineLimit(1)
+            }
+            .padding(.horizontal, 2)
+        }
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onTapGesture { onOpen() }
+    }
+}
+
+struct TechPill: View {
+    let text: String
+    var accent: Bool = false
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10, weight: .bold, design: .rounded))
+            .foregroundStyle(accent ? .black : .white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(
+                accent ? Color.white.opacity(0.92) : Color.black.opacity(0.58),
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .stroke(.white.opacity(accent ? 0 : 0.2), lineWidth: 0.6)
+            )
+    }
+}
