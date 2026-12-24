@@ -266,6 +266,7 @@ final class RemoteWebServer: ObservableObject {
     func revokeAllPrivateSessions() {
         privateSessionTokens.removeAll()
         privateTranscoderRegistry.terminateAll()
+        SeekThumbnailService.shared.purgePrivateCache()
         webPrivateDatabase?.close()
         webPrivateDatabase = nil
         if !(library?.isPrivateMode ?? false) {
@@ -891,6 +892,9 @@ final class RemoteWebServer: ObservableObject {
             let knownSize = item.fileSize
             let relPath = item.relativePath
             let fileName = item.fileName
+            if method == "GET", let previewInput = bridgeInputString(for: item, source: src, isPrivate: false) {
+                SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: previewInput, duration: item.duration, isPrivate: false)
+            }
             queue.async { [weak self] in
                 self?.serveDirectRange(
                     method: method,
@@ -936,6 +940,9 @@ final class RemoteWebServer: ObservableObject {
                 }
             }()
             let isHTTPInput = inputSource.hasPrefix("http://")
+            if method == "GET" {
+                SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: inputSource, duration: item.duration, isPrivate: false)
+            }
             queue.async { [weak self] in
                 self?.serveBrowserTranscodeFMP4(
                     method: method,
@@ -1043,6 +1050,7 @@ final class RemoteWebServer: ObservableObject {
             }
             if privateSessionTokens.isEmpty {
                 privateTranscoderRegistry.terminateAll()
+                SeekThumbnailService.shared.purgePrivateCache()
                 webPrivateDatabase?.close()
                 webPrivateDatabase = nil
                 if !(library?.isPrivateMode ?? false) {
@@ -1252,6 +1260,9 @@ final class RemoteWebServer: ObservableObject {
             let knownSize = item.fileSize
             let relPath = item.relativePath
             let fileName = item.fileName
+            if method == "GET", let previewInput = bridgeInputString(for: item, source: src, isPrivate: true) {
+                SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: previewInput, duration: item.duration, isPrivate: true)
+            }
             queue.async { [weak self] in
                 self?.serveDirectRange(
                     method: method,
@@ -1293,6 +1304,9 @@ final class RemoteWebServer: ObservableObject {
                 }
             }()
             let isHTTPInput = inputSource.hasPrefix("http://")
+            if method == "GET" {
+                SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: inputSource, duration: item.duration, isPrivate: true)
+            }
             queue.async { [weak self] in
                 self?.serveBrowserTranscodeFMP4(
                     method: method,

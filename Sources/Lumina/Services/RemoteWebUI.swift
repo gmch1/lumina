@@ -713,21 +713,67 @@ enum RemoteWebUI {
     height: 100%;
     object-fit: cover;
     display: none;
+    transition: opacity 0.14s ease, filter 0.14s ease;
   }
   .seekbar-preview img.loaded { display: block; }
+  .seekbar-preview.loading img.loaded {
+    opacity: 0.42;
+    filter: blur(1.5px);
+  }
   .seekbar-preview-time {
     position: absolute;
     bottom: 6px;
     left: 50%;
     transform: translateX(-50%);
-    padding: 2px 7px;
+    padding: 2px 8px;
     border-radius: 99px;
-    background: rgba(0,0,0,0.78);
+    background: rgba(0,0,0,0.8);
     color: #fff;
     font-size: 11px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
   }
+  .preview-spin {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    border: 1.5px solid rgba(255,255,255,0.28);
+    border-top-color: #fff;
+    animation: spin 0.7s linear infinite;
+    display: none;
+  }
+  .seekbar-preview.loading .preview-spin { display: inline-block; }
+  .autoplay-gate {
+    position: absolute;
+    inset: 0;
+    z-index: 11;
+    display: none;
+    place-items: center;
+    background: rgba(0,0,0,0.45);
+    backdrop-filter: blur(4px);
+    cursor: pointer;
+  }
+  .autoplay-gate.show { display: grid; }
+  .autoplay-play-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 13px 26px;
+    border-radius: 99px;
+    border: 1px solid rgba(255,255,255,0.28);
+    background: rgba(255,255,255,0.95);
+    color: #0b0d14;
+    font-size: 15px;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 0 12px 34px rgba(0,0,0,0.55);
+    transition: transform 0.14s ease;
+  }
+  .autoplay-play-btn:hover { transform: scale(1.04); }
   .seek-blur-backdrop {
     position: absolute;
     inset: 0;
@@ -970,6 +1016,13 @@ enum RemoteWebUI {
       <span id="playerLoadingText">正在由 Mac 硬件实时转码加载...</span>
     </div>
 
+    <div class="autoplay-gate" id="autoplayGate">
+      <button class="autoplay-play-btn" id="autoplayPlayBtn" type="button">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8A1 1 0 0 0 7 5.2z"/></svg>
+        <span>点击开始播放</span>
+      </button>
+    </div>
+
     <div class="player-hud-top">
       <button class="back-btn" id="closePlayerBtn">← 返回</button>
       <div class="player-title-wrap">
@@ -1004,7 +1057,10 @@ enum RemoteWebUI {
         </div>
         <div class="seekbar-preview" id="seekbarPreview" style="left:88px">
           <img id="seekbarPreviewImg" alt="" />
-          <div class="seekbar-preview-time" id="seekbarPreviewTime">0:00</div>
+          <div class="seekbar-preview-time" id="seekbarPreviewTime">
+            <span class="preview-spin"></span>
+            <span id="seekbarPreviewTimeText">0:00</span>
+          </div>
         </div>
       </div>
       <div class="controls-row">
@@ -1104,11 +1160,147 @@ enum RemoteWebUI {
     streamOffset: 0,
     isTranscoded: true,
     progressTimer: null,
-    currentSubtitles: []
+    currentSubtitles: [],
+    hasInternalBack: false,
+    pendingPrivatePath: null
   };
 
   const $ = (id) => document.getElementById(id);
   const videoEl = $('videoEl');
+
+  // --- History API SPA Router (/watch/:id, /series/:id, /movies, /shows, /home-media, /library/:id, /private/...) ---
+  function routePrefix() {
+    return state.isPrivate ? '/private' : '';
+  }
+
+  function buildCurrentBrowsePath() {
+    const p = routePrefix();
+    if (state.selectedSeries) {
+      const sQuery = state.selectedSeason > 1 ? `?s=${state.selectedSeason}` : '';
+      return `${p}/series/${encodeURIComponent(state.selectedSeries)}${sQuery}`;
+    }
+    if (state.nav === 'movies') return `${p}/movies`;
+    if (state.nav === 'shows') return `${p}/shows`;
+    if (state.nav === 'homeMedia') return `${p}/home-media`;
+    if (state.nav === 'source' && state.sourceId) return `${p}/library/${encodeURIComponent(state.sourceId)}`;
+    return p || '/';
+  }
+
+  function buildWatchPath(itemId) {
+    return `${routePrefix()}/watch/${encodeURIComponent(itemId)}`;
+  }
+
+  function syncDocumentTitle() {
+    if (state.playingItem) {
+      const it = state.playingItem;
+      const needEp = it.episodeCode && !(it.title || '').includes(it.episodeCode);
+      const t = needEp ? `${it.title} · ${it.episodeCode}` : it.title;
+      document.title = `${t} · Lumina`;
+    } else if (state.selectedSeries && state.lib) {
+      const s = (state.lib.series || []).find(g => g.id === state.selectedSeries);
+      document.title = s ? `${s.title} · Lumina` : 'Lumina · 局域网影音中心';
+    } else {
+      document.title = state.isPrivate ? '隐私空间 · Lumina' : 'Lumina · 局域网影音中心';
+    }
+  }
+
+  function pushRoute(path, replace = false) {
+    const cur = window.location.pathname + window.location.search;
+    if (cur === path) {
+      syncDocumentTitle();
+      return;
+    }
+    if (replace) {
+      history.replaceState({ lumina: true }, '', path);
+    } else {
+      state.hasInternalBack = true;
+      history.pushState({ lumina: true }, '', path);
+    }
+    syncDocumentTitle();
+  }
+
+  function parseRouteLocation(pathname, search) {
+    let rawPath = pathname || '/';
+    let wantsPrivate = false;
+    if (rawPath === '/private' || rawPath.startsWith('/private/')) {
+      wantsPrivate = true;
+      rawPath = rawPath.slice('/private'.length) || '/';
+    }
+    const segs = rawPath.split('/').filter(Boolean).map(s => {
+      try { return decodeURIComponent(s); } catch { return s; }
+    });
+    const params = new URLSearchParams(search || '');
+    return { wantsPrivate, segs, params };
+  }
+
+  function applyRouteFromLocation(fromPopState = false) {
+    if (!state.lib) return;
+    const { wantsPrivate, segs, params } = parseRouteLocation(window.location.pathname, window.location.search);
+
+    // If URL targets /private/... while not unlocked, prompt 4-digit PIN first (zero private data leakage)
+    if (wantsPrivate && !state.isPrivate) {
+      if (state.info?.webPrivateEnabled !== false) {
+        state.pendingPrivatePath = window.location.pathname + window.location.search;
+        openPinModal();
+      } else {
+        pushRoute('/', true);
+      }
+      renderMain();
+      return;
+    }
+
+    // Watch route: /watch/<itemId> or /private/watch/<itemId>
+    if (segs[0] === 'watch' && segs[1]) {
+      const targetId = segs[1];
+      const item = (state.lib.allItems || []).find(i => i.id.toLowerCase() === targetId.toLowerCase());
+      if (item && item.mediaKind !== 'photo') {
+        const tParam = params.has('t') ? Number(params.get('t')) : null;
+        if (state.playingItem && state.playingItem.id === item.id && $('playerOverlay').classList.contains('open')) {
+          syncDocumentTitle();
+          return;
+        }
+        renderMain();
+        openPlayer(item, false, { updateUrl: false, explicitStartSec: (tParam !== null && !Number.isNaN(tParam)) ? tParam : null });
+        syncDocumentTitle();
+        return;
+      }
+      // Item not found -> gracefully fall back to home
+      pushRoute(routePrefix() || '/', true);
+    }
+
+    // Non-watch route: close player if currently open
+    if ($('playerOverlay').classList.contains('open')) {
+      closePlayer({ updateUrl: false, reloadLibrary: fromPopState });
+    }
+
+    state.selectedSeries = null;
+    state.sourceId = null;
+    if (segs[0] === 'movies') {
+      state.nav = 'movies';
+    } else if (segs[0] === 'shows') {
+      state.nav = 'shows';
+    } else if (segs[0] === 'home-media') {
+      state.nav = 'homeMedia';
+    } else if (segs[0] === 'library' && segs[1]) {
+      state.nav = 'source';
+      state.sourceId = segs[1];
+    } else if (segs[0] === 'series' && segs[1]) {
+      const series = (state.lib.series || []).find(g => g.id === segs[1]);
+      if (series) {
+        state.nav = 'shows';
+        state.selectedSeries = series.id;
+        const sParam = Number(params.get('s'));
+        state.selectedSeason = (sParam && series.seasons.includes(sParam)) ? sParam : (series.seasons?.[0] || 1);
+      } else {
+        state.nav = 'shows';
+      }
+    } else {
+      state.nav = 'home';
+    }
+    updateNavHighlight();
+    renderMain();
+    syncDocumentTitle();
+  }
 
   function esc(str) {
     return String(str ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1140,7 +1332,7 @@ enum RemoteWebUI {
     }
   }
 
-  async function loadAll() {
+  async function loadAll(applyRoute = false) {
     const infoRes = await fetch('/api/info');
     state.info = await infoRes.json();
 
@@ -1168,7 +1360,12 @@ enum RemoteWebUI {
     $('countShows').textContent = (state.lib.series || []).length;
     $('countHomeMedia').textContent = (state.lib.homeMedia || []).length;
     renderSourceSidebar();
-    renderMain();
+    if (applyRoute) {
+      applyRouteFromLocation(false);
+    } else {
+      renderMain();
+      syncDocumentTitle();
+    }
   }
 
   function renderSourceSidebar() {
@@ -1187,6 +1384,7 @@ enum RemoteWebUI {
         state.selectedSeries = null;
         state.search = '';
         $('searchInput').value = '';
+        pushRoute(buildCurrentBrowsePath());
         updateNavHighlight();
         renderMain();
       };
@@ -1263,7 +1461,11 @@ enum RemoteWebUI {
       const s = (lib.series || []).find(g => g.id === state.selectedSeries);
       if (s) {
         $('pageTitle').innerHTML = `<button class="back-btn" id="backSeriesBtn">← 返回</button><span>${esc(s.title)}</span>`;
-        $('backSeriesBtn').onclick = () => { state.selectedSeries = null; renderMain(); };
+        $('backSeriesBtn').onclick = () => {
+          state.selectedSeries = null;
+          pushRoute(buildCurrentBrowsePath());
+          renderMain();
+        };
         const eps = s.episodes.filter(e => (e.seasonNumber || 1) === state.selectedSeason);
         const nextEp = s.episodes.find(e => e.id === s.nextUpId) || s.episodes[0];
         container.innerHTML = `
@@ -1288,7 +1490,11 @@ enum RemoteWebUI {
           </div>
         `;
         container.querySelectorAll('[data-season]').forEach(btn => {
-          btn.onclick = () => { state.selectedSeason = Number(btn.dataset.season); renderMain(); };
+          btn.onclick = () => {
+            state.selectedSeason = Number(btn.dataset.season);
+            pushRoute(buildCurrentBrowsePath(), true);
+            renderMain();
+          };
         });
         bindCards(container);
         return;
@@ -1379,6 +1585,7 @@ enum RemoteWebUI {
         const s = (state.lib.series || []).find(g => g.id === sid);
         state.selectedSeries = sid;
         state.selectedSeason = s?.seasons?.[0] || 1;
+        pushRoute(buildCurrentBrowsePath());
         renderMain();
       };
     });
@@ -1406,8 +1613,24 @@ enum RemoteWebUI {
     return (idx >= 0 && idx + 1 < s.episodes.length) ? s.episodes[idx + 1] : null;
   }
 
-  async function openPlayer(item, fromZero = false) {
+  async function openPlayer(item, fromZero = false, opts = {}) {
+    const updateUrl = opts.updateUrl !== false;
+    const replaceUrl = opts.replaceUrl === true;
     state.playingItem = item;
+    if (updateUrl) {
+      pushRoute(buildWatchPath(item.id), replaceUrl);
+    } else {
+      syncDocumentTitle();
+    }
+
+    // Reset hover preview state for the newly opened item
+    activeHoverBucket = -1;
+    displayedPreviewBucket = -1;
+    $('seekbarPreview').classList.remove('loading');
+    $('seekbarPreviewImg').classList.remove('loaded');
+    $('seekbarPreviewImg').removeAttribute('src');
+    $('autoplayGate').classList.remove('show');
+
     $('playerOverlay').classList.add('open');
     const needEpSuffix = item.episodeCode && !(item.title || '').includes(item.episodeCode);
     $('playerTitle').textContent = needEpSuffix ? `${item.title} · ${item.episodeCode}` : item.title;
@@ -1415,10 +1638,12 @@ enum RemoteWebUI {
 
     const nextEp = findNextEpisode(item);
     $('nextEpBtn').style.display = nextEp ? 'grid' : 'none';
-    $('nextEpBtn').onclick = () => nextEp && openPlayer(nextEp, false);
+    $('nextEpBtn').onclick = () => nextEp && openPlayer(nextEp, false, { updateUrl: true, replaceUrl: false });
 
     $('qualitySelect').value = 'original';
-    const startAt = (!fromZero && item.isInProgress) ? Math.floor(item.playbackPosition) : 0;
+    const startAt = (opts.explicitStartSec !== null && opts.explicitStartSec !== undefined)
+      ? Math.max(0, Math.floor(opts.explicitStartSec))
+      : ((!fromZero && item.isInProgress) ? Math.floor(item.playbackPosition) : 0);
 
     // Fetch available subtitles asynchronously
     $('subtitleSelect').innerHTML = '<option value="-1">字幕：关闭</option>';
@@ -1478,7 +1703,17 @@ enum RemoteWebUI {
       videoEl.src = `${apiPrefix}/transcode/${item.id}.mp4?ss=${state.streamOffset.toFixed(1)}&q=${encodeURIComponent(q)}${ptQuery}`;
     }
     videoEl.playbackRate = Number($('speedSelect').value) || 1;
-    videoEl.play().catch(() => {});
+    $('autoplayGate').classList.remove('show');
+    const playPromise = videoEl.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch((err) => {
+        if (err && err.name === 'NotAllowedError') {
+          $('playerLoading').classList.remove('show');
+          $('autoplayGate').classList.add('show');
+          $('playPauseBtn').innerHTML = ICON_PLAY;
+        }
+      });
+    }
   }
 
   function effectiveCurrentTime() {
@@ -1498,15 +1733,32 @@ enum RemoteWebUI {
     }).catch(() => {});
   }
 
-  function closePlayer() {
+  function clearPreviewObjectURLs() {
+    for (const objUrl of previewCache.values()) {
+      if (typeof objUrl === 'string' && objUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(objUrl);
+      }
+    }
+    previewCache.clear();
+    previewInFlight.clear();
+    activeHoverBucket = -1;
+    displayedPreviewBucket = -1;
+  }
+
+  function closePlayer(opts = {}) {
+    const updateUrl = opts.updateUrl !== false;
+    const reloadLibrary = opts.reloadLibrary !== false;
+    const closedItem = state.playingItem;
     reportProgress();
     clearInterval(state.progressTimer);
     clearTimeout(seekDebounceTimer);
     clearTimeout(previewDebounceTimer);
     pendingSeekTarget = null;
-    lastPreviewBucket = -1;
+    clearPreviewObjectURLs();
+    $('autoplayGate').classList.remove('show');
     $('seekBlurBackdrop').classList.remove('show');
     $('seekBlurBackdrop').removeAttribute('src');
+    $('seekbarPreview').classList.remove('loading');
     $('seekbarPreviewImg').classList.remove('loaded');
     $('seekbarPreviewImg').removeAttribute('src');
     videoEl.pause();
@@ -1514,7 +1766,24 @@ enum RemoteWebUI {
     videoEl.load();
     $('playerOverlay').classList.remove('open');
     state.playingItem = null;
-    loadAll();
+
+    if (updateUrl) {
+      if (state.hasInternalBack && window.location.pathname.includes('/watch/')) {
+        history.back();
+        if (reloadLibrary) setTimeout(() => loadAll(false), 120);
+        return;
+      }
+      // Direct entry to /watch/:id -> return cleanly to parent series or home route
+      if (closedItem?.mediaKind === 'episode' && closedItem.seriesKey) {
+        state.nav = 'shows';
+        state.selectedSeries = closedItem.seriesKey;
+        state.selectedSeason = closedItem.seasonNumber || 1;
+      }
+      pushRoute(buildCurrentBrowsePath(), false);
+    } else {
+      syncDocumentTitle();
+    }
+    if (reloadLibrary) loadAll(false);
   }
 
   const ICON_PLAY = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8A1 1 0 0 0 7 5.2z"/></svg>';
@@ -1527,8 +1796,11 @@ enum RemoteWebUI {
   let seekDebounceTimer = null;
   let pendingSeekTarget = null;
   let previewDebounceTimer = null;
-  let lastPreviewBucket = -1;
+  let lastPreviewFetchAt = 0;
+  let activeHoverBucket = -1;
+  let displayedPreviewBucket = -1;
   const previewCache = new Map();
+  const previewInFlight = new Set();
 
   function showWebOSD(text) {
     const el = $('webOsd');
@@ -1624,11 +1896,17 @@ enum RemoteWebUI {
   videoEl.addEventListener('dblclick', () => $('fsBtn').click());
 
   videoEl.addEventListener('playing', () => {
+    $('autoplayGate').classList.remove('show');
     $('playerLoading').classList.remove('show');
     $('seekBlurBackdrop').classList.remove('show');
     $('playPauseBtn').innerHTML = ICON_PAUSE;
     revealHUD();
   });
+  $('autoplayGate').onclick = () => {
+    $('autoplayGate').classList.remove('show');
+    videoEl.play().catch(() => {});
+    revealHUD();
+  };
   videoEl.addEventListener('waiting', () => {
     if (!$('seekBlurBackdrop').classList.contains('show')) {
       $('playerLoading').classList.add('show');
@@ -1655,6 +1933,49 @@ enum RemoteWebUI {
     }
   });
 
+  async function fetchHoverPreviewBucket(item, bucket) {
+    const cacheKey = `${item.id}:${bucket}`;
+    const previewEl = $('seekbarPreview');
+    const imgEl = $('seekbarPreviewImg');
+    if (previewCache.has(cacheKey)) {
+      if (activeHoverBucket === bucket) {
+        displayedPreviewBucket = bucket;
+        imgEl.src = previewCache.get(cacheKey);
+        imgEl.classList.add('loaded');
+        previewEl.classList.remove('loading');
+      }
+      return;
+    }
+    if (previewInFlight.has(cacheKey)) return;
+    previewInFlight.add(cacheKey);
+    lastPreviewFetchAt = Date.now();
+
+    try {
+      const res = await fetch(previewURLFor(item, bucket), { headers: apiHeaders() });
+      if (!res.ok) {
+        if (activeHoverBucket === bucket) previewEl.classList.remove('loading');
+        return;
+      }
+      const blob = await res.blob();
+      if (!state.playingItem || state.playingItem.id !== item.id) return;
+      const objUrl = URL.createObjectURL(blob);
+      previewCache.set(cacheKey, objUrl);
+      // Display immediately if this matches current hover OR we are actively sweeping and haven't landed on the final bucket yet
+      if (activeHoverBucket === bucket || displayedPreviewBucket !== activeHoverBucket) {
+        displayedPreviewBucket = bucket;
+        imgEl.src = objUrl;
+        imgEl.classList.add('loaded');
+        if (activeHoverBucket === bucket) {
+          previewEl.classList.remove('loading');
+        }
+      }
+    } catch {
+      if (activeHoverBucket === bucket) previewEl.classList.remove('loading');
+    } finally {
+      previewInFlight.delete(cacheKey);
+    }
+  }
+
   $('seekbarWrap').addEventListener('mousemove', (e) => {
     const item = state.playingItem;
     if (!item) return;
@@ -1665,32 +1986,43 @@ enum RemoteWebUI {
     const ratio = x / rect.width;
     const hoverSec = ratio * dur;
     const clampedLeft = Math.max(88, Math.min(rect.width - 88, x));
-    $('seekbarPreview').style.left = `${clampedLeft.toFixed(1)}px`;
-    $('seekbarPreviewTime').textContent = fmtTime(hoverSec);
+    const previewEl = $('seekbarPreview');
+    previewEl.style.left = `${clampedLeft.toFixed(1)}px`;
+    $('seekbarPreviewTimeText').textContent = fmtTime(hoverSec);
 
     const bucket = quantizedBucket(hoverSec, dur);
-    if (bucket === lastPreviewBucket) return;
+    activeHoverBucket = bucket;
     const cacheKey = `${item.id}:${bucket}`;
     const imgEl = $('seekbarPreviewImg');
     if (previewCache.has(cacheKey)) {
-      lastPreviewBucket = bucket;
+      displayedPreviewBucket = bucket;
       imgEl.src = previewCache.get(cacheKey);
       imgEl.classList.add('loaded');
+      previewEl.classList.remove('loading');
+      clearTimeout(previewDebounceTimer);
       return;
     }
 
+    // Mark loading immediately so stale thumbnails visibly dim + spin instead of masquerading as the new timestamp
+    previewEl.classList.add('loading');
+
+    // Leading + trailing throttle (240ms): frames update live WHILE dragging instead of resetting forever!
     clearTimeout(previewDebounceTimer);
-    previewDebounceTimer = setTimeout(() => {
-      const url = previewURLFor(item, bucket);
-      const loader = new Image();
-      loader.onload = () => {
-        previewCache.set(cacheKey, url);
-        lastPreviewBucket = bucket;
-        imgEl.src = url;
-        imgEl.classList.add('loaded');
-      };
-      loader.src = url;
-    }, 100);
+    const elapsed = Date.now() - lastPreviewFetchAt;
+    if (elapsed >= 240) {
+      fetchHoverPreviewBucket(item, bucket);
+    } else {
+      previewDebounceTimer = setTimeout(() => {
+        if (state.playingItem && state.playingItem.id === item.id && activeHoverBucket === bucket) {
+          fetchHoverPreviewBucket(item, bucket);
+        }
+      }, Math.max(80, 240 - elapsed));
+    }
+  });
+
+  $('seekbarWrap').addEventListener('mouseleave', () => {
+    clearTimeout(previewDebounceTimer);
+    $('seekbarPreview').classList.remove('loading');
   });
 
   $('seekbarWrap').onclick = (e) => {
@@ -1703,7 +2035,7 @@ enum RemoteWebUI {
     seekSmart(ratio * dur);
   };
 
-  $('closePlayerBtn').onclick = closePlayer;
+  $('closePlayerBtn').onclick = () => closePlayer({ updateUrl: true });
   $('playPauseBtn').onclick = () => { videoEl.paused ? videoEl.play() : videoEl.pause(); revealHUD(); };
   $('back10Btn').onclick = () => {
     const base = pendingSeekTarget !== null ? pendingSeekTarget : effectiveCurrentTime();
@@ -1753,6 +2085,7 @@ enum RemoteWebUI {
       state.selectedSeries = null;
       state.search = '';
       $('searchInput').value = '';
+      pushRoute(buildCurrentBrowsePath());
       updateNavHighlight();
       renderMain();
     };
@@ -1907,7 +2240,10 @@ enum RemoteWebUI {
         state.search = '';
         $('searchInput').value = '';
         closePinModal();
-        await loadAll();
+        const targetPrivPath = state.pendingPrivatePath || '/private';
+        state.pendingPrivatePath = null;
+        pushRoute(targetPrivPath, false);
+        await loadAll(true);
         updateNavHighlight();
       } else if (data.cooldownSeconds > 0) {
         shakePinCard();
@@ -1942,21 +2278,21 @@ enum RemoteWebUI {
     const tok = state.privateToken;
     state.privateToken = '';
     state.isPrivate = false;
-    previewCache.clear();
-    lastPreviewBucket = -1;
+    clearPreviewObjectURLs();
     sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
     state.nav = 'home';
     state.sourceId = null;
     state.selectedSeries = null;
     state.search = '';
     $('searchInput').value = '';
+    pushRoute('/', true);
 
     fetch('/api/private/lock', {
       method: 'POST',
       headers: tok ? { 'X-Lumina-Private-Token': tok } : {}
     }).catch(() => {});
 
-    await loadAll();
+    await loadAll(false);
     updateNavHighlight();
   }
 
@@ -1996,12 +2332,16 @@ enum RemoteWebUI {
     if (e.code === 'Space') { e.preventDefault(); $('playPauseBtn').click(); }
     else if (e.code === 'ArrowLeft') $('back10Btn').click();
     else if (e.code === 'ArrowRight') $('fwd10Btn').click();
-    else if (e.code === 'Escape') closePlayer();
+    else if (e.code === 'Escape') closePlayer({ updateUrl: true });
     else if (e.key === 'f' || e.key === 'F') $('fsBtn').click();
     else if (e.key === 'm' || e.key === 'M') $('muteBtn').click();
   });
 
-  loadAll();
+  window.addEventListener('popstate', () => {
+    applyRouteFromLocation(true);
+  });
+
+  loadAll(true);
 })();
 </script>
 </body>

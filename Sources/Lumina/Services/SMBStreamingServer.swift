@@ -126,6 +126,20 @@ final class SMBStreamingServer {
     private let throughputLock = NSLock()
     private var recentBytesWindow: [(Date, Int)] = []
 
+    /// Short-lived idle pool of authenticated SMB2 file handles so repeated HTTP Range probes
+    /// (MKV header -> Cues tail -> keyframe seek) reuse an already-open SMB2 session (~0ms)
+    /// instead of doing 3 full TCP + NTLM + TreeConnect handshakes per thumbnail frame.
+    private struct PooledSMBEntry {
+        let handle: SMBReadHandle
+        let returnedAt: Date
+        let isPrivate: Bool
+    }
+    private let smbPoolLock = NSLock()
+    private var smbHandlePool: [String: [PooledSMBEntry]] = [:]
+    private let smbPoolMaxPerKey = 3
+    private let smbPoolMaxTotal = 8
+    private let smbPoolIdleTTL: TimeInterval = 20
+
     private var listener: NWListener?
     private let sessionToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     private(set) var port: UInt16 = 0
@@ -233,6 +247,111 @@ final class SMBStreamingServer {
         for proc in procs where proc.isRunning {
             proc.terminate()
         }
+        purgePrivateSMBHandles()
+    }
+
+    private func smbPoolKey(config: SMBConfig, relativePath: String, isPrivate: Bool) -> String {
+        "\(isPrivate ? "p" : "n")|\(config.host):\(config.port)/\(config.share)/\(config.subpath)/\(relativePath)"
+    }
+
+    private func checkoutSMBHandle(config: SMBConfig, relativePath: String, isPrivate: Bool) throws -> (handle: SMBReadHandle, reused: Bool, key: String) {
+        let key = smbPoolKey(config: config, relativePath: relativePath, isPrivate: isPrivate)
+        let now = Date()
+        var staleToClose: [SMBReadHandle] = []
+        var picked: SMBReadHandle?
+
+        smbPoolLock.lock()
+        if var list = smbHandlePool[key] {
+            while let last = list.popLast() {
+                if now.timeIntervalSince(last.returnedAt) <= smbPoolIdleTTL {
+                    picked = last.handle
+                    break
+                } else {
+                    staleToClose.append(last.handle)
+                }
+            }
+            if list.isEmpty {
+                smbHandlePool.removeValue(forKey: key)
+            } else {
+                smbHandlePool[key] = list
+            }
+        }
+        smbPoolLock.unlock()
+
+        for old in staleToClose { old.close() }
+        if let picked {
+            return (picked, true, key)
+        }
+        let fresh = try SMBReadHandle(config: config, relativePath: relativePath)
+        return (fresh, false, key)
+    }
+
+    private func releaseSMBHandle(_ handle: SMBReadHandle, key: String, isPrivate: Bool, healthy: Bool) {
+        guard healthy else {
+            handle.close()
+            return
+        }
+        let now = Date()
+        var evicted: [SMBReadHandle] = []
+
+        smbPoolLock.lock()
+        // Evict expired entries across all keys
+        for (k, entries) in smbHandlePool {
+            let kept = entries.filter { entry in
+                if now.timeIntervalSince(entry.returnedAt) > smbPoolIdleTTL {
+                    evicted.append(entry.handle)
+                    return false
+                }
+                return true
+            }
+            if kept.isEmpty {
+                smbHandlePool.removeValue(forKey: k)
+            } else {
+                smbHandlePool[k] = kept
+            }
+        }
+
+        var bucket = smbHandlePool[key] ?? []
+        bucket.append(PooledSMBEntry(handle: handle, returnedAt: now, isPrivate: isPrivate))
+        while bucket.count > smbPoolMaxPerKey {
+            evicted.append(bucket.removeFirst().handle)
+        }
+        smbHandlePool[key] = bucket
+
+        // Enforce global cap by evicting oldest handle
+        var totalCount = smbHandlePool.values.reduce(0) { $0 + $1.count }
+        while totalCount > smbPoolMaxTotal {
+            var oldestKey: String?
+            var oldestDate = Date.distantFuture
+            for (k, list) in smbHandlePool {
+                if let first = list.first, first.returnedAt < oldestDate {
+                    oldestDate = first.returnedAt
+                    oldestKey = k
+                }
+            }
+            guard let dropKey = oldestKey, var list = smbHandlePool[dropKey], !list.isEmpty else { break }
+            evicted.append(list.removeFirst().handle)
+            if list.isEmpty {
+                smbHandlePool.removeValue(forKey: dropKey)
+            } else {
+                smbHandlePool[dropKey] = list
+            }
+            totalCount -= 1
+        }
+        smbPoolLock.unlock()
+
+        for old in evicted { old.close() }
+    }
+
+    private func purgePrivateSMBHandles() {
+        var toClose: [SMBReadHandle] = []
+        smbPoolLock.lock()
+        for (k, list) in smbHandlePool where k.hasPrefix("p|") {
+            toClose.append(contentsOf: list.map(\.handle))
+            smbHandlePool.removeValue(forKey: k)
+        }
+        smbPoolLock.unlock()
+        for h in toClose { h.close() }
     }
 
     private func lookup(itemId: UUID) -> StreamTarget? {
@@ -385,6 +504,7 @@ final class SMBStreamingServer {
                 config: config,
                 relativePath: relativePath,
                 fileName: target.fileName,
+                isPrivate: target.isPrivate,
                 rangeHeader: rangeHeader,
                 connection: connection,
                 queue: queue
@@ -440,22 +560,25 @@ final class SMBStreamingServer {
         config: SMBConfig,
         relativePath: String,
         fileName: String,
+        isPrivate: Bool,
         rangeHeader: String?,
         connection: NWConnection,
         queue: DispatchQueue
     ) {
         do {
-            let handle = try SMBReadHandle(config: config, relativePath: relativePath)
+            let lease = try checkoutSMBHandle(config: config, relativePath: relativePath, isPrivate: isPrivate)
+            let handle = lease.handle
+            let poolKey = lease.key
             let totalSize = handle.fileSize
             guard totalSize > 0 else {
-                handle.close()
+                releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: false)
                 sendError(connection, status: "404 Not Found")
                 return
             }
 
             let range = parseRange(rangeHeader, totalSize: totalSize)
             guard let (start, end, isPartial) = range else {
-                handle.close()
+                releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: true)
                 let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
                 connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
                 return
@@ -473,7 +596,7 @@ final class SMBStreamingServer {
             header += "Connection: close\r\n\r\n"
 
             if method == "HEAD" {
-                handle.close()
+                releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: true)
                 connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in
                     connection.cancel()
                 })
@@ -497,14 +620,25 @@ final class SMBStreamingServer {
             }
 
             connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
-                if error != nil || cancelled.isSet {
+                guard let self else {
                     handle.close()
                     connection.cancel()
                     return
                 }
-                self?.streamSMBLoop(
+                if error != nil || cancelled.isSet {
+                    self.releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: true)
+                    connection.cancel()
+                    return
+                }
+                self.streamSMBLoop(
                     connection: connection,
                     handle: handle,
+                    config: config,
+                    relativePath: relativePath,
+                    poolKey: poolKey,
+                    isPrivate: isPrivate,
+                    canRetryStaleHandle: lease.reused,
+                    isFirstChunk: true,
                     offset: UInt64(start),
                     endInclusive: UInt64(end),
                     cancelled: cancelled,
@@ -521,53 +655,84 @@ final class SMBStreamingServer {
     private func streamSMBLoop(
         connection: NWConnection,
         handle: SMBReadHandle,
+        config: SMBConfig,
+        relativePath: String,
+        poolKey: String,
+        isPrivate: Bool,
+        canRetryStaleHandle: Bool,
+        isFirstChunk: Bool,
         offset: UInt64,
         endInclusive: UInt64,
         cancelled: ManagedFlag,
         queue: DispatchQueue
     ) {
         if cancelled.isSet || offset > endInclusive {
-            handle.close()
+            releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: true)
             connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
                 connection.cancel()
             })
             return
         }
 
-        let chunkSize: UInt64 = 512 * 1024
+        // First chunk uses 128 KB for crisp MKV header/Cues probes; ramps to 512 KB for steady streaming.
+        let chunkSize: UInt64 = isFirstChunk ? (128 * 1024) : (512 * 1024)
         let remaining = endInclusive - offset + 1
         let toRead = Int(min(chunkSize, remaining))
 
+        var activeHandle = handle
+        let chunk: Data
         do {
-            let chunk = try handle.pread(offset: offset, length: toRead)
-            if chunk.isEmpty || cancelled.isSet {
-                handle.close()
+            chunk = try activeHandle.pread(offset: offset, length: toRead)
+        } catch {
+            activeHandle.close()
+            if canRetryStaleHandle && !cancelled.isSet,
+               let fresh = try? SMBReadHandle(config: config, relativePath: relativePath),
+               let retried = try? fresh.pread(offset: offset, length: toRead) {
+                activeHandle = fresh
+                chunk = retried
+            } else {
                 connection.cancel()
                 return
             }
-            recordTransferredBytes(chunk.count)
-            let nextOffset = offset + UInt64(chunk.count)
-            connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
-                if error != nil || cancelled.isSet {
-                    handle.close()
-                    connection.cancel()
-                    return
-                }
-                queue.async {
-                    self?.streamSMBLoop(
-                        connection: connection,
-                        handle: handle,
-                        offset: nextOffset,
-                        endInclusive: endInclusive,
-                        cancelled: cancelled,
-                        queue: queue
-                    )
-                }
-            })
-        } catch {
-            handle.close()
-            connection.cancel()
         }
+
+        if chunk.isEmpty || cancelled.isSet {
+            releaseSMBHandle(activeHandle, key: poolKey, isPrivate: isPrivate, healthy: !chunk.isEmpty)
+            connection.cancel()
+            return
+        }
+        recordTransferredBytes(chunk.count)
+        let nextOffset = offset + UInt64(chunk.count)
+        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            guard let self else {
+                activeHandle.close()
+                connection.cancel()
+                return
+            }
+            if error != nil || cancelled.isSet {
+                // Client (e.g. ffmpeg after reading MKV header/Cues/keyframe) closed HTTP early;
+                // the SMB handle itself is completely healthy — return it to the pool!
+                self.releaseSMBHandle(activeHandle, key: poolKey, isPrivate: isPrivate, healthy: true)
+                connection.cancel()
+                return
+            }
+            queue.async {
+                self.streamSMBLoop(
+                    connection: connection,
+                    handle: activeHandle,
+                    config: config,
+                    relativePath: relativePath,
+                    poolKey: poolKey,
+                    isPrivate: isPrivate,
+                    canRetryStaleHandle: false,
+                    isFirstChunk: false,
+                    offset: nextOffset,
+                    endInclusive: endInclusive,
+                    cancelled: cancelled,
+                    queue: queue
+                )
+            }
+        })
     }
 
     // MARK: - Direct WebDAV Range Streaming

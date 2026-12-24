@@ -33,6 +33,8 @@ struct PlayerOverlayView: View {
     @State private var hoverScrubRatio: Double? = nil
     @State private var hoverPreviewImage: NSImage? = nil
     @State private var hoverPreviewBucket: Int = -1
+    @State private var hoverRequestedBucket: Int = -1
+    @State private var lastHoverDispatchAt: Date = .distantPast
     @State private var hoverPreviewWorkItem: DispatchWorkItem?
     @State private var seekBlurPreviewImage: NSImage? = nil
     @State private var hideHUDWorkItem: DispatchWorkItem?
@@ -637,6 +639,7 @@ struct PlayerOverlayView: View {
                             let cardH: CGFloat = 99
                             let clampedX = max(cardW / 2, min(geo.size.width - cardW / 2, geo.size.width * activeRatio))
 
+                            let isFetchingNewBucket = (hoverRequestedBucket >= 0 && hoverRequestedBucket != hoverPreviewBucket)
                             VStack(spacing: 4) {
                                 ZStack(alignment: .bottom) {
                                     if let img = hoverPreviewImage {
@@ -645,6 +648,8 @@ struct PlayerOverlayView: View {
                                             .scaledToFill()
                                             .frame(width: cardW, height: cardH)
                                             .clipped()
+                                            .opacity(isFetchingNewBucket ? 0.45 : 1.0)
+                                            .blur(radius: isFetchingNewBucket ? 1.5 : 0)
                                     } else {
                                         Color(red: 0.1, green: 0.11, blue: 0.15)
                                             .frame(width: cardW, height: cardH)
@@ -653,13 +658,19 @@ struct PlayerOverlayView: View {
                                             }
                                     }
 
-                                    Text(formatTime(previewTime))
-                                        .font(.caption2.monospacedDigit().weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(.black.opacity(0.76), in: Capsule())
-                                        .padding(.bottom, 6)
+                                    HStack(spacing: 4) {
+                                        if isFetchingNewBucket {
+                                            ProgressView().controlSize(.mini).tint(.white)
+                                                .scaleEffect(0.75)
+                                        }
+                                        Text(formatTime(previewTime))
+                                            .font(.caption2.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(.white)
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(.black.opacity(0.78), in: Capsule())
+                                    .padding(.bottom, 6)
                                 }
                                 .frame(width: cardW, height: cardH)
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1024,6 +1035,14 @@ struct PlayerOverlayView: View {
             let subs = await library.findExternalSubtitles(for: currentItem)
             cachedExternalSubtitles = subs
             reloadStream(at: startPos, quality: selectedQuality)
+            if let origInput = library.mediaInputString(for: currentItem, quality: .original) {
+                SeekThumbnailService.shared.prewarmTimeline(
+                    itemId: currentItem.id,
+                    input: origInput,
+                    duration: currentItem.duration,
+                    isPrivate: library.isPrivateMode
+                )
+            }
         }
     }
 
@@ -1070,6 +1089,7 @@ struct PlayerOverlayView: View {
         let dur = player.duration > 1 ? player.duration : item.duration
         guard dur > 1 else { return }
         let bucket = SeekThumbnailService.quantizedBucket(seconds: seconds, duration: dur)
+        hoverRequestedBucket = bucket
         if bucket == hoverPreviewBucket && hoverPreviewImage != nil { return }
 
         let isPriv = library.isPrivateMode
@@ -1081,10 +1101,10 @@ struct PlayerOverlayView: View {
             return
         }
 
-        hoverPreviewWorkItem?.cancel()
         guard let inputStr = library.mediaInputString(for: item, quality: .original) else { return }
         let itemId = item.id
-        let work = DispatchWorkItem { [self] in
+        let dispatchFetch = {
+            lastHoverDispatchAt = Date()
             Task {
                 if let data = await SeekThumbnailService.shared.fetchPreviewJPEG(
                     itemId: itemId,
@@ -1094,14 +1114,26 @@ struct PlayerOverlayView: View {
                     isPrivate: isPriv
                 ), let img = NSImage(data: data) {
                     await MainActor.run {
-                        hoverPreviewBucket = bucket
-                        hoverPreviewImage = img
+                        // Accept frames during scrubbing (don't drop live updates while sweeping),
+                        // only ignore if an exact newer bucket already arrived.
+                        if hoverPreviewBucket != hoverRequestedBucket || bucket == hoverRequestedBucket {
+                            hoverPreviewBucket = bucket
+                            hoverPreviewImage = img
+                        }
                     }
                 }
             }
         }
-        hoverPreviewWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
+
+        // Leading + trailing throttle (220ms): smoothly updates thumbnails WHILE sweeping instead of resetting forever!
+        hoverPreviewWorkItem?.cancel()
+        if Date().timeIntervalSince(lastHoverDispatchAt) >= 0.22 {
+            dispatchFetch()
+        } else {
+            let work = DispatchWorkItem { dispatchFetch() }
+            hoverPreviewWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+        }
     }
 
     private func seekPlayback(to targetSeconds: Double) {
@@ -1241,6 +1273,7 @@ struct PlayerOverlayView: View {
     }
 
     private func closePlayer() {
+        SeekThumbnailService.shared.stopPrewarm(itemId: item.id, isPrivate: library.isPrivateMode)
         if player.currentTime > 2 && player.duration > 5 {
             library.savePlaybackProgress(itemId: item.id, position: player.currentTime, duration: player.duration)
         }
