@@ -145,51 +145,149 @@ final class LibraryManager: ObservableObject {
         username: String,
         password: String
     ) async throws {
+        try await addRemoteSource(
+            kind: .smb,
+            name: name,
+            contentType: contentType,
+            host: host,
+            port: port,
+            shareOrExport: share,
+            subpath: subpath,
+            username: username,
+            password: password,
+            useTLS: false,
+            allowInsecureTLS: true
+        )
+    }
+
+    func addRemoteSource(
+        kind: SourceKind,
+        name: String,
+        contentType: LibraryContentType = .mixed,
+        host: String,
+        port: Int,
+        shareOrExport: String = "",
+        subpath: String = "",
+        username: String = "",
+        password: String = "",
+        useTLS: Bool = true,
+        allowInsecureTLS: Bool = true
+    ) async throws {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanShare = share.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
+        let cleanShareOrExport: String
+        if kind == .nfs {
+            let trimmed = shareOrExport.trimmingCharacters(in: .whitespacesAndNewlines)
+            cleanShareOrExport = trimmed.isEmpty ? "/" : (trimmed.hasPrefix("/") ? trimmed : "/\(trimmed)")
+        } else {
+            cleanShareOrExport = shareOrExport.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
+        }
         let cleanSubpath = subpath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTLS = (kind == .ftps) ? true : ((kind == .webdav) ? useTLS : false)
 
-        let config = SMBConfig(
-            host: cleanHost,
-            port: port,
-            share: cleanShare,
-            subpath: cleanSubpath,
-            username: cleanUser.isEmpty ? nil : cleanUser,
-            password: password.isEmpty ? nil : password
+        let sourceId = UUID()
+        let keychainAccount = "\(kind.rawValue)-\(sourceId.uuidString)"
+        let displayName: String = {
+            let custom = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !custom.isEmpty { return custom }
+            if !cleanSubpath.isEmpty { return cleanSubpath.split(separator: "/").last.map(String.init) ?? cleanHost }
+            if !cleanShareOrExport.isEmpty { return cleanShareOrExport.split(separator: "/").last.map(String.init) ?? cleanHost }
+            return "\(kind.shortBadge) (\(cleanHost))"
+        }()
+
+        let candidate = MediaSource(
+            id: sourceId,
+            name: displayName,
+            kind: kind,
+            contentType: contentType,
+            smbHost: cleanHost,
+            smbPort: port > 0 ? port : kind.defaultPort,
+            smbShare: cleanShareOrExport.isEmpty ? nil : cleanShareOrExport,
+            smbSubpath: cleanSubpath,
+            smbUsername: cleanUser.isEmpty ? nil : cleanUser,
+            keychainAccount: password.isEmpty ? nil : keychainAccount,
+            useTLS: effectiveTLS,
+            allowInsecureTLS: allowInsecureTLS
         )
+
+        guard let access = buildRemoteAccess(for: candidate, passwordOverride: password.isEmpty ? nil : password) else {
+            throw NSError(domain: "Lumina", code: -1, userInfo: [NSLocalizedDescriptionKey: "连接配置不完整"])
+        }
 
         // Verify connectivity in background before saving
         _ = try await Task.detached(priority: .userInitiated) {
-            try SMBClient.testConnection(config)
+            try access.testConnection()
         }.value
 
-        let sourceId = UUID()
-        let keychainAccount = "smb-\(sourceId.uuidString)"
         if !password.isEmpty {
             try KeychainService.savePassword(password, account: keychainAccount)
         }
 
-        let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "\(cleanHost)/\(cleanShare)"
-            : name.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let source = MediaSource(
-            id: sourceId,
-            name: displayName,
-            kind: .smb,
-            contentType: contentType,
-            smbHost: cleanHost,
-            smbPort: port,
-            smbShare: cleanShare,
-            smbSubpath: cleanSubpath,
-            smbUsername: cleanUser.isEmpty ? nil : cleanUser,
-            keychainAccount: password.isEmpty ? nil : keychainAccount
-        )
-
-        DatabaseManager.shared.saveSource(source)
+        DatabaseManager.shared.saveSource(candidate)
         reloadFromDatabase()
-        await scanSource(source)
+        await scanSource(candidate)
+    }
+
+    func updateRemoteSource(
+        existing: MediaSource,
+        name: String,
+        contentType: LibraryContentType? = nil,
+        host: String,
+        port: Int,
+        shareOrExport: String = "",
+        subpath: String = "",
+        username: String = "",
+        password: String = "",
+        useTLS: Bool = true,
+        allowInsecureTLS: Bool = true
+    ) async throws {
+        let kind = existing.kind
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanShareOrExport: String
+        if kind == .nfs {
+            let trimmed = shareOrExport.trimmingCharacters(in: .whitespacesAndNewlines)
+            cleanShareOrExport = trimmed.isEmpty ? "/" : (trimmed.hasPrefix("/") ? trimmed : "/\(trimmed)")
+        } else {
+            cleanShareOrExport = shareOrExport.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
+        }
+        let cleanSubpath = subpath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTLS = (kind == .ftps) ? true : ((kind == .webdav) ? useTLS : false)
+
+        let existingPassword = existing.keychainAccount.flatMap { KeychainService.loadPassword(account: $0) } ?? ""
+        let effectivePassword = password.isEmpty ? existingPassword : password
+        let account = existing.keychainAccount ?? "\(kind.rawValue)-\(existing.id.uuidString)"
+
+        var updated = existing
+        if let contentType { updated.contentType = contentType }
+        let customName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !customName.isEmpty {
+            updated.name = customName
+        }
+        updated.smbHost = cleanHost
+        updated.smbPort = port > 0 ? port : kind.defaultPort
+        updated.smbShare = cleanShareOrExport.isEmpty ? nil : cleanShareOrExport
+        updated.smbSubpath = cleanSubpath
+        updated.smbUsername = cleanUser.isEmpty ? nil : cleanUser
+        updated.keychainAccount = effectivePassword.isEmpty ? nil : account
+        updated.useTLS = effectiveTLS
+        updated.allowInsecureTLS = allowInsecureTLS
+
+        guard let access = buildRemoteAccess(for: updated, passwordOverride: effectivePassword.isEmpty ? nil : effectivePassword) else {
+            throw NSError(domain: "Lumina", code: -1, userInfo: [NSLocalizedDescriptionKey: "连接配置不完整"])
+        }
+
+        _ = try await Task.detached(priority: .userInitiated) {
+            try access.testConnection()
+        }.value
+
+        if !effectivePassword.isEmpty {
+            try KeychainService.savePassword(effectivePassword, account: account)
+        }
+
+        DatabaseManager.shared.saveSource(updated)
+        reloadFromDatabase()
+        await scanSource(updated)
     }
 
     func updateSMBSource(
@@ -203,47 +301,19 @@ final class LibraryManager: ObservableObject {
         username: String,
         password: String
     ) async throws {
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanShare = share.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
-        let cleanSubpath = subpath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
-        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let existingPassword = existing.keychainAccount.flatMap { KeychainService.loadPassword(account: $0) } ?? ""
-        let effectivePassword = password.isEmpty ? existingPassword : password
-
-        let config = SMBConfig(
-            host: cleanHost,
+        try await updateRemoteSource(
+            existing: existing,
+            name: name,
+            contentType: contentType,
+            host: host,
             port: port,
-            share: cleanShare,
-            subpath: cleanSubpath,
-            username: cleanUser.isEmpty ? nil : cleanUser,
-            password: effectivePassword.isEmpty ? nil : effectivePassword
+            shareOrExport: share,
+            subpath: subpath,
+            username: username,
+            password: password,
+            useTLS: false,
+            allowInsecureTLS: true
         )
-
-        _ = try await Task.detached(priority: .userInitiated) {
-            try SMBClient.testConnection(config)
-        }.value
-
-        let account = existing.keychainAccount ?? "smb-\(existing.id.uuidString)"
-        if !effectivePassword.isEmpty {
-            try KeychainService.savePassword(effectivePassword, account: account)
-        }
-
-        var updated = existing
-        if let contentType { updated.contentType = contentType }
-        updated.name = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "\(cleanHost)/\(cleanShare)"
-            : name.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.smbHost = cleanHost
-        updated.smbPort = port
-        updated.smbShare = cleanShare
-        updated.smbSubpath = cleanSubpath
-        updated.smbUsername = cleanUser.isEmpty ? nil : cleanUser
-        updated.keychainAccount = effectivePassword.isEmpty ? nil : account
-
-        DatabaseManager.shared.saveSource(updated)
-        reloadFromDatabase()
-        await scanSource(updated)
     }
 
     func removeSource(_ source: MediaSource) {
@@ -283,8 +353,8 @@ final class LibraryManager: ObservableObject {
             switch source.kind {
             case .local:
                 scannedItems = try await scanLocalSource(source)
-            case .smb:
-                scannedItems = try await scanSMBSource(source)
+            case .smb, .webdav, .ftps, .ftp, .nfs:
+                scannedItems = try await scanRemoteSource(source)
             }
 
             var updatedSource = source
@@ -293,7 +363,8 @@ final class LibraryManager: ObservableObject {
             DatabaseManager.shared.upsertScannedItems(sourceId: source.id, items: scannedItems)
 
             reloadFromDatabase()
-            statusBanner = "「\(source.name)」已索引 \(scannedItems.count) 个视频"
+            let unit = source.contentType == .homeMedia ? "个文件" : "个视频"
+            statusBanner = "「\(source.name)」已索引 \(scannedItems.count) \(unit)"
             isScanning = false
             startBackgroundProbing()
         } catch {
@@ -369,10 +440,10 @@ final class LibraryManager: ObservableObject {
         }.value
     }
 
-    private func scanSMBSource(_ source: MediaSource) async throws -> [MediaItem] {
-        guard let config = smbConfig(for: source) else { return [] }
+    private func scanRemoteSource(_ source: MediaSource) async throws -> [MediaItem] {
+        guard let access = remoteAccess(for: source) else { return [] }
         return try await Task.detached(priority: .userInitiated) {
-            let entries = try SMBClient.listFilesRecursive(config)
+            let entries = try access.listFilesRecursive()
             let includePhotos = (source.contentType == .homeMedia)
             var results: [MediaItem] = []
             for entry in entries where !entry.isDirectory {
@@ -428,16 +499,11 @@ final class LibraryManager: ObservableObject {
         }
         guard !pending.isEmpty else { return }
 
-        // Pre-resolve inputs & optional SMB config for MP4 box-level timeline check
-        let workItems: [(MediaItem, String, (SMBConfig, String)?)] = pending.compactMap { item in
+        // Pre-resolve inputs & remote access for MP4 box-level timeline check & photo EXIF
+        let workItems: [(MediaItem, String, RemoteSourceAccess?)] = pending.compactMap { item in
             guard let input = mediaInputString(for: item) else { return nil }
-            let smbInfo: (SMBConfig, String)?
-            if let src = source(for: item), src.kind == .smb, let cfg = smbConfig(for: src) {
-                smbInfo = (cfg, item.relativePath)
-            } else {
-                smbInfo = nil
-            }
-            return (item, input, smbInfo)
+            let access = source(for: item).flatMap { remoteAccess(for: $0) }
+            return (item, input, access)
         }
         guard !workItems.isEmpty else { return }
 
@@ -452,13 +518,13 @@ final class LibraryManager: ObservableObject {
 
                 func enqueueNext() {
                     guard nextIdx < workItems.count, !Task.isCancelled else { return }
-                    let (item, inputTarget, smbInfo) = workItems[nextIdx]
+                    let (item, inputTarget, access) = workItems[nextIdx]
                     nextIdx += 1
                     group.addTask(priority: .utility) {
                         if item.mediaKind == .photo {
                             let photoRes: PhotoProbeResult?
-                            if let (cfg, rel) = smbInfo {
-                                photoRes = PhotoProbeService.probeSMB(config: cfg, relativePath: rel, itemId: item.id)
+                            if let access {
+                                photoRes = PhotoProbeService.probe(access: access, relativePath: item.relativePath, itemId: item.id)
                             } else {
                                 photoRes = PhotoProbeService.probeLocal(path: inputTarget, itemId: item.id)
                             }
@@ -481,11 +547,12 @@ final class LibraryManager: ObservableObject {
                             }
                             return (item, nil)
                         }
+                        let remoteInfo: (RemoteSourceAccess, String, Int64)? = access.map { ($0, item.relativePath, item.fileSize) }
                         let result = MediaProbeService.probeAndThumbnail(
                             input: inputTarget,
                             itemId: item.id,
                             fileName: item.fileName,
-                            smbCheck: smbInfo
+                            remoteAccess: remoteInfo
                         )
                         return (item, result)
                     }
@@ -559,17 +626,91 @@ final class LibraryManager: ObservableObject {
         )
     }
 
-    func streamTarget(for item: MediaItem) -> SMBStreamingServer.StreamTarget? {
-        guard let src = source(for: item) else { return nil }
-        switch src.kind {
+    func remoteAccess(for source: MediaSource) -> RemoteSourceAccess? {
+        let password = source.keychainAccount.flatMap { KeychainService.loadPassword(account: $0) }
+        return buildRemoteAccess(for: source, passwordOverride: password)
+    }
+
+    private func buildRemoteAccess(for source: MediaSource, passwordOverride: String?) -> RemoteSourceAccess? {
+        switch source.kind {
         case .local:
-            guard let base = src.localPath else { return nil }
+            guard let path = source.localPath else { return nil }
+            return .local(rootPath: path)
+        case .smb:
+            guard let host = source.smbHost, let share = source.smbShare else { return nil }
+            return .smb(SMBConfig(
+                host: host,
+                port: source.smbPort > 0 ? source.smbPort : 445,
+                share: share,
+                subpath: source.smbSubpath,
+                username: source.smbUsername,
+                password: passwordOverride
+            ))
+        case .webdav:
+            guard let host = source.smbHost else { return nil }
+            return .webdav(WebDAVConfig(
+                host: host,
+                port: source.smbPort > 0 ? source.smbPort : (source.useTLS ? 443 : 80),
+                subpath: source.smbSubpath,
+                username: source.smbUsername,
+                password: passwordOverride,
+                useTLS: source.useTLS,
+                allowInsecureTLS: source.allowInsecureTLS
+            ))
+        case .ftps, .ftp:
+            guard let host = source.smbHost else { return nil }
+            return .ftp(FTPConfig(
+                host: host,
+                port: source.smbPort > 0 ? source.smbPort : 21,
+                subpath: source.smbSubpath,
+                username: source.smbUsername,
+                password: passwordOverride,
+                useTLS: source.kind == .ftps || source.useTLS,
+                allowInsecureTLS: source.allowInsecureTLS
+            ))
+        case .nfs:
+            guard let host = source.smbHost else { return nil }
+            let exportPath = source.smbShare ?? "/"
+            return .nfs(NFSConfig(
+                host: host,
+                port: source.smbPort > 0 ? source.smbPort : 2049,
+                exportPath: exportPath,
+                subpath: source.smbSubpath
+            ))
+        }
+    }
+
+    func streamTarget(for item: MediaItem) -> SMBStreamingServer.StreamTarget? {
+        guard let src = source(for: item),
+              let access = remoteAccess(for: src) else { return nil }
+        switch access {
+        case .local(let base):
             let full = URL(fileURLWithPath: base).appendingPathComponent(item.relativePath).path
             return SMBStreamingServer.StreamTarget(localPath: full, fileName: item.fileName)
-        case .smb:
-            guard let config = smbConfig(for: src) else { return nil }
+        case .smb(let config):
             return SMBStreamingServer.StreamTarget(
                 config: config,
+                relativePath: item.relativePath,
+                fileName: item.fileName,
+                fileSize: item.fileSize
+            )
+        case .webdav(let config):
+            return SMBStreamingServer.StreamTarget(
+                webdavConfig: config,
+                relativePath: item.relativePath,
+                fileName: item.fileName,
+                fileSize: item.fileSize
+            )
+        case .ftp(let config):
+            return SMBStreamingServer.StreamTarget(
+                ftpConfig: config,
+                relativePath: item.relativePath,
+                fileName: item.fileName,
+                fileSize: item.fileSize
+            )
+        case .nfs(let config):
+            return SMBStreamingServer.StreamTarget(
+                nfsConfig: config,
                 relativePath: item.relativePath,
                 fileName: item.fileName,
                 fileSize: item.fileSize
@@ -598,7 +739,7 @@ final class LibraryManager: ObservableObject {
         case .local:
             guard let base = src.localPath else { return nil }
             return URL(fileURLWithPath: base).appendingPathComponent(item.relativePath).path
-        case .smb:
+        case .smb, .webdav, .ftps, .ftp, .nfs:
             guard let target = streamTarget(for: item) else { return nil }
             return SMBStreamingServer.shared.register(itemId: item.id, target: target)?.absoluteString
         }
@@ -606,9 +747,10 @@ final class LibraryManager: ObservableObject {
 
     func findExternalSubtitles(for item: MediaItem) async -> [URL] {
         guard let src = source(for: item) else { return [] }
-        let cfg = smbConfig(for: src)
+        let access = remoteAccess(for: src)
+        let prefix = src.kind.rawValue
         return await Task.detached(priority: .utility) {
-            SubtitleService.discoverSidecarSubtitles(item: item, source: src, smbConfig: cfg)
+            SubtitleService.discoverSidecarSubtitles(item: item, access: access, prefix: prefix)
         }.value
     }
 

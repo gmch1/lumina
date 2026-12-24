@@ -42,7 +42,7 @@ enum MediaProbeService {
         input: String,
         itemId: UUID,
         fileName: String = "",
-        smbCheck: (SMBConfig, String)? = nil
+        remoteAccess: (RemoteSourceAccess, String, Int64)? = nil
     ) -> MediaProbeResult? {
         guard let probeData = runProcess(
             executable: ffprobePath,
@@ -87,8 +87,9 @@ enum MediaProbeService {
         let effectiveName = fileName.isEmpty ? input : fileName
         if hasBFrames && MP4TimelineInspector.isCandidateExtension(effectiveName) {
             let boxResult: MP4TimelineInspectResult
-            if let (config, relPath) = smbCheck {
-                boxResult = MP4TimelineInspector.inspectSMB(config: config, relativePath: relPath)
+            if let (access, relPath, knownSize) = remoteAccess,
+               let reader = access.makeByteReader(relativePath: relPath, knownFileSize: knownSize > 0 ? knownSize : nil) {
+                boxResult = MP4TimelineInspector.inspect(reader: reader)
             } else if !input.hasPrefix("http://") && !input.hasPrefix("https://") {
                 boxResult = MP4TimelineInspector.inspectLocal(path: input)
             } else {

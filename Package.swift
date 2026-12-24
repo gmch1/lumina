@@ -23,9 +23,17 @@ let package = Package(
             name: "CLibMPV",
             path: "Sources/CLibMPV"
         ),
+        .systemLibrary(
+            name: "CLibNFS",
+            path: "Sources/CLibNFS"
+        ),
+        .systemLibrary(
+            name: "CLibCURL",
+            path: "Sources/CLibCURL"
+        ),
         .executableTarget(
             name: "Lumina",
-            dependencies: ["CLibSMB2", "CLibMPV"],
+            dependencies: ["CLibSMB2", "CLibMPV", "CLibNFS", "CLibCURL"],
             path: "Sources/Lumina",
             cSettings: [
                 .unsafeFlags(["-I\(smb2Include)", "-I/opt/homebrew/include"])
@@ -38,6 +46,7 @@ let package = Package(
             ],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
+                .linkedLibrary("curl"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Network"),
@@ -53,6 +62,7 @@ let package = Package(
                     "-lsmb2",
                     "-L/opt/homebrew/lib",
                     "-lmpv",
+                    "-lnfs",
                     "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/lib"
                 ])
             ]

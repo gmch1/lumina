@@ -111,86 +111,47 @@ enum SubtitleService {
 
     private static let subtitleSubdirs = ["Subs", "Subtitles", "subs", "subtitles", "字幕"]
 
-    static func discoverSidecarSubtitles(item: MediaItem, source: MediaSource, smbConfig: SMBConfig?) -> [URL] {
+    static func discoverSidecarSubtitles(item: MediaItem, access: RemoteSourceAccess?, prefix: String = "remote") -> [URL] {
         // 1. Saved local subtitles previously downloaded or imported for this item
         var results: [URL] = DatabaseManager.shared.fetchSavedSubtitles(itemId: item.id).map {
             URL(fileURLWithPath: $0.localPath)
         }
+        guard let access else { return results }
 
         let itemSubDir = DatabaseManager.shared.subtitlesCacheDirectory
             .appendingPathComponent(item.id.uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: itemSubDir, withIntermediateDirectories: true)
 
-        switch source.kind {
-        case .local:
-            guard let base = source.localPath else { return results }
-            let videoURL = URL(fileURLWithPath: base).appendingPathComponent(item.relativePath)
-            let parentDir = videoURL.deletingLastPathComponent()
+        let parentRelDir = (item.relativePath as NSString).deletingLastPathComponent
+        guard let sameDirEntries = try? access.listDirectory(relativeDir: parentRelDir) else {
+            return results
+        }
+        let videoCountInDir = sameDirEntries.filter { !$0.isDirectory && FilenameParser.isVideoFile($0.name) }.count
 
-            var candidates: [(url: URL, score: Int)] = []
-            let sameDirFiles = (try? FileManager.default.contentsOfDirectory(at: parentDir, includingPropertiesForKeys: nil)) ?? []
-            let videoCountInDir = sameDirFiles.filter { FilenameParser.isVideoFile($0.lastPathComponent) }.count
+        var candidates: [(entry: SMBFileEntry, score: Int)] = []
+        for entry in sameDirEntries where !entry.isDirectory && FilenameParser.isSubtitleFile(entry.name) {
+            let s = scoreSubtitleMatch(subName: entry.name, item: item, singleVideoInDir: videoCountInDir == 1)
+            if s > 0 { candidates.append((entry, s)) }
+        }
 
-            for url in sameDirFiles where FilenameParser.isSubtitleFile(url.lastPathComponent) {
-                let s = scoreSubtitleMatch(subName: url.lastPathComponent, item: item, singleVideoInDir: videoCountInDir == 1)
-                if s > 0 { candidates.append((url, s)) }
-            }
-
-            // Also scan Subs/ Subtitles/ 字幕/ subdirectories
-            for subFolder in subtitleSubdirs {
-                let subDirURL = parentDir.appendingPathComponent(subFolder)
-                if let subFiles = try? FileManager.default.contentsOfDirectory(at: subDirURL, includingPropertiesForKeys: nil) {
-                    for url in subFiles where FilenameParser.isSubtitleFile(url.lastPathComponent) {
-                        let s = scoreSubtitleMatch(subName: url.lastPathComponent, item: item, singleVideoInDir: videoCountInDir == 1)
-                        if s > 0 { candidates.append((url, s - 2)) }
-                    }
+        // Also check Subs/ Subtitles/ 字幕/ folders
+        let subDirNames = Set(sameDirEntries.filter(\.isDirectory).map(\.name))
+        for folder in subtitleSubdirs where subDirNames.contains(folder) {
+            let subRelDir = parentRelDir.isEmpty ? folder : "\(parentRelDir)/\(folder)"
+            if let nested = try? access.listDirectory(relativeDir: subRelDir) {
+                for entry in nested where !entry.isDirectory && FilenameParser.isSubtitleFile(entry.name) {
+                    let s = scoreSubtitleMatch(subName: entry.name, item: item, singleVideoInDir: videoCountInDir == 1)
+                    if s > 0 { candidates.append((entry, s - 2)) }
                 }
             }
+        }
 
-            let sorted = candidates.sorted { $0.score > $1.score }.prefix(6)
-            for (url, _) in sorted {
-                if let raw = try? Data(contentsOf: url) {
-                    let normalized = normalizeToUTF8(raw)
-                    let cached = itemSubDir.appendingPathComponent("local-\(url.lastPathComponent)")
-                    if (try? normalized.write(to: cached, options: .atomic)) != nil, !results.contains(cached) {
-                        results.append(cached)
-                    }
-                }
-            }
-
-        case .smb:
-            guard let config = smbConfig else { return results }
-            let parentRelDir = (item.relativePath as NSString).deletingLastPathComponent
-            guard let sameDirEntries = try? SMBClient.listDirectory(config, relativeDir: parentRelDir) else {
-                return results
-            }
-            let videoCountInDir = sameDirEntries.filter { !$0.isDirectory && FilenameParser.isVideoFile($0.name) }.count
-
-            var candidates: [(entry: SMBFileEntry, score: Int)] = []
-            for entry in sameDirEntries where !entry.isDirectory && FilenameParser.isSubtitleFile(entry.name) {
-                let s = scoreSubtitleMatch(subName: entry.name, item: item, singleVideoInDir: videoCountInDir == 1)
-                if s > 0 { candidates.append((entry, s)) }
-            }
-
-            // Also check Subs/ Subtitles/ 字幕/ folders on NAS
-            let subDirNames = Set(sameDirEntries.filter(\.isDirectory).map(\.name))
-            for folder in subtitleSubdirs where subDirNames.contains(folder) {
-                let subRelDir = parentRelDir.isEmpty ? folder : "\(parentRelDir)/\(folder)"
-                if let nested = try? SMBClient.listDirectory(config, relativeDir: subRelDir) {
-                    for entry in nested where !entry.isDirectory && FilenameParser.isSubtitleFile(entry.name) {
-                        let s = scoreSubtitleMatch(subName: entry.name, item: item, singleVideoInDir: videoCountInDir == 1)
-                        if s > 0 { candidates.append((entry, s - 2)) }
-                    }
-                }
-            }
-
-            for (entry, _) in candidates.sorted(by: { $0.score > $1.score }).prefix(6) {
-                if let raw = try? SMBClient.readSmallFile(config, relativePath: entry.relativePath) {
-                    let normalized = normalizeToUTF8(raw)
-                    let cached = itemSubDir.appendingPathComponent("smb-\(entry.name)")
-                    if (try? normalized.write(to: cached, options: .atomic)) != nil, !results.contains(cached) {
-                        results.append(cached)
-                    }
+        for (entry, _) in candidates.sorted(by: { $0.score > $1.score }).prefix(6) {
+            if let raw = try? access.readSmallFile(relativePath: entry.relativePath) {
+                let normalized = normalizeToUTF8(raw)
+                let cached = itemSubDir.appendingPathComponent("\(prefix)-\(entry.name)")
+                if (try? normalized.write(to: cached, options: .atomic)) != nil, !results.contains(cached) {
+                    results.append(cached)
                 }
             }
         }
@@ -265,20 +226,12 @@ enum SubtitleService {
         return String(format: "%016llx", hash)
     }
 
-    static func computeMovieHash(item: MediaItem, source: MediaSource, smbConfig: SMBConfig?) -> String? {
-        switch source.kind {
-        case .local:
-            guard let base = source.localPath else { return nil }
-            let path = URL(fileURLWithPath: base).appendingPathComponent(item.relativePath).path
-            guard let reader = LocalFileByteReader(path: path) else { return nil }
-            return computeOpenSubtitlesHash(reader: reader)
-        case .smb:
-            guard let cfg = smbConfig,
-                  let reader = SMBFileByteReader(config: cfg, relativePath: item.relativePath) else {
-                return nil
-            }
-            return computeOpenSubtitlesHash(reader: reader)
+    static func computeMovieHash(item: MediaItem, access: RemoteSourceAccess?) -> String? {
+        guard let access,
+              let reader = access.makeByteReader(relativePath: item.relativePath, knownFileSize: item.fileSize > 0 ? item.fileSize : nil) else {
+            return nil
         }
+        return computeOpenSubtitlesHash(reader: reader)
     }
 
     // MARK: - Online Search (OpenSubtitles REST API v1 + Assrt 伪射手)

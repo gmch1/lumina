@@ -26,24 +26,23 @@ enum PhotoProbeService {
         return extract(from: source, itemId: itemId)
     }
 
-    static func probeSMB(config: SMBConfig, relativePath: String, itemId: UUID) -> PhotoProbeResult? {
-        guard let data = try? SMBClient.readSmallFile(config, relativePath: relativePath, maxBytes: 40 * 1024 * 1024),
-              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-            return nil
+    static func probe(access: RemoteSourceAccess, relativePath: String, itemId: UUID) -> PhotoProbeResult? {
+        switch access {
+        case .local(let rootPath):
+            let full = URL(fileURLWithPath: rootPath).appendingPathComponent(relativePath).path
+            return probeLocal(path: full, itemId: itemId)
+        default:
+            guard let data = try? access.readSmallFile(relativePath: relativePath, maxBytes: 40 * 1024 * 1024),
+                  let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+                return nil
+            }
+            return extract(from: source, itemId: itemId)
         }
-        return extract(from: source, itemId: itemId)
     }
 
-    static func loadFullPhotoData(item: MediaItem, source: MediaSource, smbConfig: SMBConfig?) -> Data? {
-        switch source.kind {
-        case .local:
-            guard let base = source.localPath else { return nil }
-            let url = URL(fileURLWithPath: base).appendingPathComponent(item.relativePath)
-            return try? Data(contentsOf: url)
-        case .smb:
-            guard let cfg = smbConfig else { return nil }
-            return try? SMBClient.readSmallFile(cfg, relativePath: item.relativePath, maxBytes: 50 * 1024 * 1024)
-        }
+    static func loadFullPhotoData(item: MediaItem, access: RemoteSourceAccess?) -> Data? {
+        guard let access else { return nil }
+        return try? access.readSmallFile(relativePath: item.relativePath, maxBytes: 50 * 1024 * 1024)
     }
 
     private static func extract(from source: CGImageSource, itemId: UUID) -> PhotoProbeResult? {

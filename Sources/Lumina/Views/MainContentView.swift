@@ -165,14 +165,14 @@ struct MainContentView: View {
             Section {
                 ForEach(library.sources) { src in
                     HStack(spacing: 9) {
-                        Image(systemName: src.kind == .smb ? "server.rack" : "folder")
+                        Image(systemName: src.kind.iconName)
                             .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(src.kind == .smb ? Color.cyan : Color.blue)
+                            .foregroundStyle(sourceAccentColor(src.kind))
                             .frame(width: 20)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(src.name)
                                 .lineLimit(1)
-                            Text("\(src.contentType.label) · \(src.kind == .smb ? "SMB" : "本地")")
+                            Text("\(src.contentType.label) · \(src.kind.shortBadge)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -182,7 +182,7 @@ struct MainContentView: View {
                         Button("增量刷新（仅扫新增/变更）", systemImage: "arrow.clockwise") {
                             Task { await library.scanSource(src) }
                         }
-                        if src.kind == .smb {
+                        if src.kind.isRemote {
                             Button("编辑连接信息...", systemImage: "pencil") {
                                 editingSource = src
                             }
@@ -508,6 +508,17 @@ struct MainContentView: View {
                 .font(.system(size: 14, weight: .medium))
                 .frame(width: 20)
             Text(title)
+        }
+    }
+
+    private func sourceAccentColor(_ kind: SourceKind) -> Color {
+        switch kind {
+        case .local: return .blue
+        case .smb: return .cyan
+        case .webdav: return .indigo
+        case .ftps: return .green
+        case .ftp: return .orange
+        case .nfs: return .purple
         }
     }
 

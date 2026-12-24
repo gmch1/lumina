@@ -102,6 +102,14 @@ final class DatabaseManager {
             setUserVersionUnsafe(4)
             execute("COMMIT;")
         }
+
+        if current < 5 {
+            execute("BEGIN TRANSACTION;")
+            migrateToV5Unsafe()
+            recordMigrationUnsafe(version: 5, description: "Add WebDAV, FTPS, FTP, and NFS protocol TLS flags on media_sources")
+            setUserVersionUnsafe(5)
+            execute("COMMIT;")
+        }
     }
 
     private func migrateToV1Unsafe() {
@@ -231,6 +239,16 @@ final class DatabaseManager {
         execute("CREATE INDEX IF NOT EXISTS idx_subs_item ON saved_subtitles(item_id);")
     }
 
+    private func migrateToV5Unsafe() {
+        let srcCols = tableColumnsUnsafe("media_sources")
+        if !srcCols.contains("use_tls") {
+            execute("ALTER TABLE media_sources ADD COLUMN use_tls INTEGER NOT NULL DEFAULT 1;")
+        }
+        if !srcCols.contains("allow_insecure_tls") {
+            execute("ALTER TABLE media_sources ADD COLUMN allow_insecure_tls INTEGER NOT NULL DEFAULT 1;")
+        }
+    }
+
     private func tableColumnsUnsafe(_ table: String) -> Set<String> {
         var cols: Set<String> = []
         var stmt: OpaquePointer?
@@ -286,7 +304,8 @@ final class DatabaseManager {
         var results: [MediaSource] = []
         let sql = """
         SELECT id, name, kind, local_path, bookmark_data, smb_host, smb_port,
-               smb_share, smb_subpath, smb_username, keychain_account, created_at, last_scanned_at, content_type
+               smb_share, smb_subpath, smb_username, keychain_account, created_at, last_scanned_at, content_type,
+               use_tls, allow_insecure_tls
         FROM media_sources ORDER BY created_at ASC;
         """
         var stmt: OpaquePointer?
@@ -302,6 +321,8 @@ final class DatabaseManager {
 
             let ctStr = columnText(stmt, 13) ?? "mixed"
             let contentType = LibraryContentType(rawValue: ctStr) ?? .mixed
+            let useTLS = sqlite3_column_type(stmt, 14) == SQLITE_NULL ? (kind == .webdav || kind == .ftps) : (sqlite3_column_int(stmt, 14) != 0)
+            let allowInsecureTLS = sqlite3_column_type(stmt, 15) == SQLITE_NULL ? true : (sqlite3_column_int(stmt, 15) != 0)
 
             let source = MediaSource(
                 id: id,
@@ -316,6 +337,8 @@ final class DatabaseManager {
                 smbSubpath: KeychainService.decryptField(columnText(stmt, 8) ?? ""),
                 smbUsername: KeychainService.decryptOptionalField(columnText(stmt, 9)),
                 keychainAccount: columnText(stmt, 10),
+                useTLS: useTLS,
+                allowInsecureTLS: allowInsecureTLS,
                 createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 11)),
                 lastScannedAt: sqlite3_column_type(stmt, 12) == SQLITE_NULL
                     ? nil
@@ -334,8 +357,9 @@ final class DatabaseManager {
         let sql = """
         INSERT INTO media_sources (
             id, name, kind, local_path, bookmark_data, smb_host, smb_port,
-            smb_share, smb_subpath, smb_username, keychain_account, created_at, last_scanned_at, content_type
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            smb_share, smb_subpath, smb_username, keychain_account, created_at, last_scanned_at, content_type,
+            use_tls, allow_insecure_tls
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             kind = excluded.kind,
@@ -348,7 +372,9 @@ final class DatabaseManager {
             smb_username = excluded.smb_username,
             keychain_account = excluded.keychain_account,
             last_scanned_at = excluded.last_scanned_at,
-            content_type = excluded.content_type;
+            content_type = excluded.content_type,
+            use_tls = excluded.use_tls,
+            allow_insecure_tls = excluded.allow_insecure_tls;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
@@ -372,6 +398,8 @@ final class DatabaseManager {
             sqlite3_bind_null(stmt, 13)
         }
         bindText(stmt, 14, source.contentType.rawValue)
+        sqlite3_bind_int(stmt, 15, source.useTLS ? 1 : 0)
+        sqlite3_bind_int(stmt, 16, source.allowInsecureTLS ? 1 : 0)
         sqlite3_step(stmt)
     }
 

@@ -73,6 +73,9 @@ final class SMBStreamingServer {
 
     enum TargetSource {
         case smb(config: SMBConfig, relativePath: String, fileSize: Int64)
+        case webdav(config: WebDAVConfig, relativePath: String, fileSize: Int64)
+        case ftp(config: FTPConfig, relativePath: String, fileSize: Int64)
+        case nfs(config: NFSConfig, relativePath: String, fileSize: Int64)
         case local(path: String)
     }
 
@@ -82,6 +85,21 @@ final class SMBStreamingServer {
 
         init(config: SMBConfig, relativePath: String, fileName: String, fileSize: Int64) {
             self.source = .smb(config: config, relativePath: relativePath, fileSize: fileSize)
+            self.fileName = fileName
+        }
+
+        init(webdavConfig: WebDAVConfig, relativePath: String, fileName: String, fileSize: Int64) {
+            self.source = .webdav(config: webdavConfig, relativePath: relativePath, fileSize: fileSize)
+            self.fileName = fileName
+        }
+
+        init(ftpConfig: FTPConfig, relativePath: String, fileName: String, fileSize: Int64) {
+            self.source = .ftp(config: ftpConfig, relativePath: relativePath, fileSize: fileSize)
+            self.fileName = fileName
+        }
+
+        init(nfsConfig: NFSConfig, relativePath: String, fileName: String, fileSize: Int64) {
+            self.source = .nfs(config: nfsConfig, relativePath: relativePath, fileSize: fileSize)
             self.fileName = fileName
         }
 
@@ -335,6 +353,38 @@ final class SMBStreamingServer {
                 connection: connection,
                 queue: queue
             )
+        case .webdav(let config, let relativePath, let fileSize):
+            serveWebDAVDirectStream(
+                method: method,
+                config: config,
+                relativePath: relativePath,
+                knownFileSize: fileSize,
+                fileName: target.fileName,
+                rangeHeader: rangeHeader,
+                connection: connection,
+                queue: queue
+            )
+        case .ftp(let config, let relativePath, let fileSize):
+            serveFTPDirectStream(
+                method: method,
+                config: config,
+                relativePath: relativePath,
+                knownFileSize: fileSize,
+                fileName: target.fileName,
+                rangeHeader: rangeHeader,
+                connection: connection,
+                queue: queue
+            )
+        case .nfs(let config, let relativePath, _):
+            serveNFSDirectStream(
+                method: method,
+                config: config,
+                relativePath: relativePath,
+                fileName: target.fileName,
+                rangeHeader: rangeHeader,
+                connection: connection,
+                queue: queue
+            )
         case .local(let path):
             serveLocalDirectStream(
                 method: method,
@@ -484,6 +534,362 @@ final class SMBStreamingServer {
         }
     }
 
+    // MARK: - Direct WebDAV Range Streaming
+
+    private func serveWebDAVDirectStream(
+        method: String,
+        config: WebDAVConfig,
+        relativePath: String,
+        knownFileSize: Int64,
+        fileName: String,
+        rangeHeader: String?,
+        connection: NWConnection,
+        queue: DispatchQueue
+    ) {
+        do {
+            let handle = try WebDAVReadHandle(
+                config: config,
+                relativePath: relativePath,
+                knownFileSize: knownFileSize > 0 ? knownFileSize : nil
+            )
+            let totalSize = handle.fileSize
+            guard totalSize > 0 else {
+                handle.close()
+                sendError(connection, status: "404 Not Found")
+                return
+            }
+            guard let (start, end, isPartial) = parseRange(rangeHeader, totalSize: totalSize) else {
+                handle.close()
+                let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
+
+            let contentLength = end - start + 1
+            var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+            header += "Content-Type: \(mimeType(for: fileName))\r\n"
+            header += "Accept-Ranges: bytes\r\n"
+            header += "Content-Length: \(contentLength)\r\n"
+            if isPartial {
+                header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
+            }
+            header += "Connection: close\r\n\r\n"
+
+            if method == "HEAD" {
+                handle.close()
+                connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
+
+            let cancelled = ManagedFlag()
+            connection.stateUpdateHandler = { state in
+                if case .cancelled = state { cancelled.set() }
+                if case .failed = state { cancelled.set() }
+            }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+                if isComplete || error != nil {
+                    cancelled.set()
+                    connection.cancel()
+                }
+            }
+
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
+                if error != nil || cancelled.isSet {
+                    handle.close()
+                    connection.cancel()
+                    return
+                }
+                self?.streamWebDAVLoop(
+                    connection: connection,
+                    handle: handle,
+                    offset: UInt64(start),
+                    endInclusive: UInt64(end),
+                    cancelled: cancelled,
+                    queue: queue
+                )
+            })
+        } catch {
+            print("[MediaBridge] WebDAV open failed for \(relativePath): \(error)")
+            fflush(stdout)
+            sendError(connection, status: "502 Bad Gateway")
+        }
+    }
+
+    private func streamWebDAVLoop(
+        connection: NWConnection,
+        handle: WebDAVReadHandle,
+        offset: UInt64,
+        endInclusive: UInt64,
+        cancelled: ManagedFlag,
+        queue: DispatchQueue
+    ) {
+        if cancelled.isSet || offset > endInclusive {
+            handle.close()
+            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+
+        let chunkSize: UInt64 = 1024 * 1024 // 1MB chunks maximize HTTP/2 LAN throughput
+        let remaining = endInclusive - offset + 1
+        let toRead = Int(min(chunkSize, remaining))
+
+        do {
+            let chunk = try handle.pread(offset: offset, length: toRead)
+            if chunk.isEmpty || cancelled.isSet {
+                handle.close()
+                connection.cancel()
+                return
+            }
+            recordTransferredBytes(chunk.count)
+            let nextOffset = offset + UInt64(chunk.count)
+            connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+                if error != nil || cancelled.isSet {
+                    handle.close()
+                    connection.cancel()
+                    return
+                }
+                queue.async {
+                    self?.streamWebDAVLoop(
+                        connection: connection,
+                        handle: handle,
+                        offset: nextOffset,
+                        endInclusive: endInclusive,
+                        cancelled: cancelled,
+                        queue: queue
+                    )
+                }
+            })
+        } catch {
+            handle.close()
+            connection.cancel()
+        }
+    }
+
+    // MARK: - Direct FTP / FTPS Continuous Range Streaming
+
+    private func serveFTPDirectStream(
+        method: String,
+        config: FTPConfig,
+        relativePath: String,
+        knownFileSize: Int64,
+        fileName: String,
+        rangeHeader: String?,
+        connection: NWConnection,
+        queue: DispatchQueue
+    ) {
+        do {
+            let handle = try FTPReadHandle(
+                config: config,
+                relativePath: relativePath,
+                knownFileSize: knownFileSize > 0 ? knownFileSize : nil
+            )
+            let totalSize = handle.fileSize
+            guard totalSize > 0 else {
+                sendError(connection, status: "404 Not Found")
+                return
+            }
+            guard let (start, end, isPartial) = parseRange(rangeHeader, totalSize: totalSize) else {
+                let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
+
+            let contentLength = end - start + 1
+            var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+            header += "Content-Type: \(mimeType(for: fileName))\r\n"
+            header += "Accept-Ranges: bytes\r\n"
+            header += "Content-Length: \(contentLength)\r\n"
+            if isPartial {
+                header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
+            }
+            header += "Connection: close\r\n\r\n"
+
+            if method == "HEAD" {
+                connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
+
+            let cancelled = ManagedFlag()
+            connection.stateUpdateHandler = { state in
+                if case .cancelled = state { cancelled.set() }
+                if case .failed = state { cancelled.set() }
+            }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+                if isComplete || error != nil {
+                    cancelled.set()
+                    connection.cancel()
+                }
+            }
+
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
+                if error != nil || cancelled.isSet {
+                    connection.cancel()
+                    return
+                }
+                // Stream entire requested Range over a single continuous FTP/FTPS data socket with backpressure
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        try handle.streamRange(start: start, endInclusive: end) { chunk in
+                            guard !cancelled.isSet else { return false }
+                            self?.recordTransferredBytes(chunk.count)
+                            let sem = DispatchSemaphore(value: 0)
+                            var sendFailed = false
+                            connection.send(content: chunk, completion: .contentProcessed { err in
+                                if err != nil { sendFailed = true }
+                                sem.signal()
+                            })
+                            sem.wait()
+                            if sendFailed || cancelled.isSet {
+                                cancelled.set()
+                                return false
+                            }
+                            return true
+                        }
+                        if !cancelled.isSet {
+                            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
+                                connection.cancel()
+                            })
+                        } else {
+                            connection.cancel()
+                        }
+                    } catch {
+                        connection.cancel()
+                    }
+                }
+            })
+        } catch {
+            print("[MediaBridge] FTP/FTPS open failed for \(relativePath): \(error)")
+            fflush(stdout)
+            sendError(connection, status: "502 Bad Gateway")
+        }
+    }
+
+    // MARK: - Direct NFS Range Streaming
+
+    private func serveNFSDirectStream(
+        method: String,
+        config: NFSConfig,
+        relativePath: String,
+        fileName: String,
+        rangeHeader: String?,
+        connection: NWConnection,
+        queue: DispatchQueue
+    ) {
+        do {
+            let handle = try NFSReadHandle(config: config, relativePath: relativePath)
+            let totalSize = handle.fileSize
+            guard totalSize > 0 else {
+                handle.close()
+                sendError(connection, status: "404 Not Found")
+                return
+            }
+            guard let (start, end, isPartial) = parseRange(rangeHeader, totalSize: totalSize) else {
+                handle.close()
+                let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
+
+            let contentLength = end - start + 1
+            var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+            header += "Content-Type: \(mimeType(for: fileName))\r\n"
+            header += "Accept-Ranges: bytes\r\n"
+            header += "Content-Length: \(contentLength)\r\n"
+            if isPartial {
+                header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
+            }
+            header += "Connection: close\r\n\r\n"
+
+            if method == "HEAD" {
+                handle.close()
+                connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
+
+            let cancelled = ManagedFlag()
+            connection.stateUpdateHandler = { state in
+                if case .cancelled = state { cancelled.set() }
+                if case .failed = state { cancelled.set() }
+            }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+                if isComplete || error != nil {
+                    cancelled.set()
+                    connection.cancel()
+                }
+            }
+
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
+                if error != nil || cancelled.isSet {
+                    handle.close()
+                    connection.cancel()
+                    return
+                }
+                self?.streamNFSLoop(
+                    connection: connection,
+                    handle: handle,
+                    offset: UInt64(start),
+                    endInclusive: UInt64(end),
+                    cancelled: cancelled,
+                    queue: queue
+                )
+            })
+        } catch {
+            print("[MediaBridge] NFS open failed for \(relativePath): \(error)")
+            fflush(stdout)
+            sendError(connection, status: "502 Bad Gateway")
+        }
+    }
+
+    private func streamNFSLoop(
+        connection: NWConnection,
+        handle: NFSReadHandle,
+        offset: UInt64,
+        endInclusive: UInt64,
+        cancelled: ManagedFlag,
+        queue: DispatchQueue
+    ) {
+        if cancelled.isSet || offset > endInclusive {
+            handle.close()
+            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+
+        let chunkSize: UInt64 = 512 * 1024
+        let remaining = endInclusive - offset + 1
+        let toRead = Int(min(chunkSize, remaining))
+
+        do {
+            let chunk = try handle.pread(offset: offset, length: toRead)
+            if chunk.isEmpty || cancelled.isSet {
+                handle.close()
+                connection.cancel()
+                return
+            }
+            recordTransferredBytes(chunk.count)
+            let nextOffset = offset + UInt64(chunk.count)
+            connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+                if error != nil || cancelled.isSet {
+                    handle.close()
+                    connection.cancel()
+                    return
+                }
+                queue.async {
+                    self?.streamNFSLoop(
+                        connection: connection,
+                        handle: handle,
+                        offset: nextOffset,
+                        endInclusive: endInclusive,
+                        cancelled: cancelled,
+                        queue: queue
+                    )
+                }
+            })
+        } catch {
+            handle.close()
+            connection.cancel()
+        }
+    }
+
     // MARK: - Direct Local File Range Streaming
 
     private func serveLocalDirectStream(
@@ -594,13 +1000,16 @@ final class SMBStreamingServer {
         }
 
         let inputArg: String
+        let isRemoteHTTPBridge: Bool
         switch target.source {
         case .local(let path):
             inputArg = path
-        case .smb:
+            isRemoteHTTPBridge = false
+        case .smb, .webdav, .ftp, .nfs:
             let ext = URL(fileURLWithPath: target.fileName).pathExtension
             let suffix = ext.isEmpty ? "" : ".\(ext)"
             inputArg = "http://127.0.0.1:\(port)/stream/\(sessionToken)/\(itemId.uuidString)\(suffix)"
+            isRemoteHTTPBridge = true
         }
 
         let process = Process()
@@ -614,7 +1023,7 @@ final class SMBStreamingServer {
         if startSeconds > 0.5 {
             args += ["-ss", String(format: "%.2f", startSeconds)]
         }
-        if case .smb = target.source {
+        if isRemoteHTTPBridge {
             args += ["-multiple_requests", "0"]
         }
         args += ["-i", inputArg]

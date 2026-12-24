@@ -201,10 +201,10 @@ struct SubtitleSearchSheet: View {
             var computedHash = movieHash
             if useHash && computedHash == nil, let src = library.source(for: item) {
                 isComputingHash = true
-                let cfg = library.smbConfig(for: src)
+                let access = library.remoteAccess(for: src)
                 let targetItem = item
                 computedHash = await Task.detached(priority: .userInitiated) {
-                    SubtitleService.computeMovieHash(item: targetItem, source: src, smbConfig: cfg)
+                    SubtitleService.computeMovieHash(item: targetItem, access: access)
                 }.value
                 movieHash = computedHash
                 isComputingHash = false

@@ -1,0 +1,4 @@
+module CLibCURL [system] {
+    header "shim.h"
+    export *
+}

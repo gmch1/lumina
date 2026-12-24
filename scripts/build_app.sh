@@ -54,15 +54,15 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.0</string>
+    <string>0.5.0</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Lumina 需要访问局域网以连接您的 SMB NAS 媒体库。</string>
+    <string>Lumina 需要访问局域网以连接您的 SMB / WebDAV / FTP(S) / NFS 媒体库。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_smb._tcp</string>

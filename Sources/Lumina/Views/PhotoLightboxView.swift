@@ -162,10 +162,10 @@ struct PhotoLightboxView: View {
         guard let item = currentItem, let src = library.source(for: item) else { return }
         isLoading = true
         fullImage = item.thumbnailPath.flatMap { NSImage(contentsOfFile: $0) }
-        let smbCfg = library.smbConfig(for: src)
+        let access = library.remoteAccess(for: src)
 
         let loaded = await Task.detached(priority: .userInitiated) {
-            guard let data = PhotoProbeService.loadFullPhotoData(item: item, source: src, smbConfig: smbCfg) else {
+            guard let data = PhotoProbeService.loadFullPhotoData(item: item, access: access) else {
                 return nil as NSImage?
             }
             return NSImage(data: data)

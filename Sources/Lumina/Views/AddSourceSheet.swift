@@ -12,23 +12,22 @@ struct AddSourceSheet: View {
         self.editingSource = editingSource
     }
 
-    enum Tab: String, CaseIterable {
-        case smb = "SMB 共享（免挂载）"
-        case local = "本地文件夹"
-    }
+    private let protocolTabs: [SourceKind] = [.smb, .webdav, .ftps, .ftp, .nfs, .local]
 
-    @State private var selectedTab: Tab = .smb
+    @State private var selectedKind: SourceKind = .smb
     @State private var contentType: LibraryContentType = .mixed
 
-    // SMB form fields
+    // Unified remote form fields
     @State private var quickURL = ""
     @State private var displayName = ""
     @State private var host = ""
     @State private var portText = "445"
-    @State private var share = ""
+    @State private var shareOrExport = ""
     @State private var subpath = ""
     @State private var username = ""
     @State private var password = ""
+    @State private var useTLS = true
+    @State private var allowInsecureTLS = true
 
     @State private var isTesting = false
     @State private var errorMessage: String?
@@ -38,11 +37,9 @@ struct AddSourceSheet: View {
             // Header
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(editingSource == nil ? "添加媒体库" : "编辑 SMB 连接")
+                    Text(editingSource == nil ? "添加媒体库" : "编辑 \(selectedKind.shortBadge) 连接")
                         .font(.title2.weight(.semibold))
-                    Text(editingSource == nil
-                         ? "直接通过内置 SMB2/3 协议连接 NAS，不会在访达中挂载磁盘"
-                         : "修改连接信息不会丢失已刮削封面与观看进度")
+                    Text(headerSubtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -61,41 +58,84 @@ struct AddSourceSheet: View {
             .padding(.bottom, 16)
 
             if editingSource == nil {
-                Picker("", selection: $selectedTab) {
-                    ForEach(Tab.allCases, id: \.self) { tab in
-                        Text(tab.rawValue).tag(tab)
+                Picker("", selection: $selectedKind) {
+                    ForEach(protocolTabs) { kind in
+                        Text(kind.shortBadge).tag(kind)
                     }
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 24)
                 .padding(.bottom, 18)
+                .onChange(of: selectedKind) { oldKind, newKind in
+                    errorMessage = nil
+                    let oldDefault = "\(oldKind.defaultPort)"
+                    if portText.isEmpty || portText == oldDefault || portText == "80" || portText == "443" {
+                        if newKind == .webdav {
+                            portText = useTLS ? "5006" : "5005"
+                        } else if newKind != .local {
+                            portText = "\(newKind.defaultPort)"
+                        }
+                    }
+                    if newKind == .ftps || newKind == .webdav {
+                        useTLS = true
+                    } else if newKind == .ftp {
+                        useTLS = false
+                    }
+                }
             }
 
             Divider().opacity(0.25)
 
-            if selectedTab == .smb {
-                smbFormView
-            } else {
+            if selectedKind == .local {
                 localFolderView
+            } else {
+                remoteFormView
             }
         }
-        .frame(width: 560, height: 610)
+        .frame(width: 590, height: 650)
         .background(Color(red: 0.09, green: 0.095, blue: 0.115))
         .onAppear {
             if let existing = editingSource {
-                selectedTab = .smb
+                selectedKind = existing.kind
                 contentType = existing.contentType
                 displayName = existing.name
                 host = existing.smbHost ?? ""
                 portText = "\(existing.smbPort)"
-                share = existing.smbShare ?? ""
+                shareOrExport = existing.smbShare ?? ""
                 subpath = existing.smbSubpath
                 username = existing.smbUsername ?? ""
                 password = ""
+                useTLS = existing.useTLS
+                allowInsecureTLS = existing.allowInsecureTLS
             }
             bonjour.start()
         }
         .onDisappear { bonjour.stop() }
+    }
+
+    private var headerSubtitle: String {
+        if editingSource != nil {
+            return "修改连接信息不会丢失已刮削封面与观看进度"
+        }
+        switch selectedKind {
+        case .smb: return "内置用户态 SMB2/3 协议直连 NAS，不会在访达中挂载磁盘"
+        case .webdav: return "直连 HTTP / HTTPS WebDAV 服务，支持局域网自签名证书与断点续传"
+        case .ftps: return "通过显式 / 隐式 TLS (FTPS) 加密直连 NAS，自动适配 21 / 990 端口"
+        case .ftp: return "内置 FTP 协议直连局域网服务器，支持断点拖动与中文目录"
+        case .nfs: return "内置用户态 NFSv3 / NFSv4 协议直连，不会在访达挂载磁盘"
+        case .local: return "直接扫描 Mac 本地文件夹或外接硬盘"
+        }
+    }
+
+    private var quickURLPlaceholder: String {
+        switch selectedKind {
+        case .smb: return "例如：smb://192.168.1.100/download"
+        case .webdav: return "例如：https://192.168.1.100:5006/download"
+        case .ftps: return "例如：ftps://192.168.1.100:21/download"
+        case .ftp: return "例如：ftp://192.168.1.100:21/download"
+        case .nfs: return "例如：nfs://192.168.1.100/fs/1000/nfs"
+        case .local: return ""
+        }
     }
 
     private var contentTypePickerView: some View {
@@ -121,12 +161,13 @@ struct AddSourceSheet: View {
         }
     }
 
-    private var smbFormView: some View {
+    private var remoteFormView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 contentTypePickerView
-                // Bonjour discovered NAS list
-                if !bonjour.servers.isEmpty {
+
+                // Bonjour discovered NAS list (helpful for SMB and quickly grabbing LAN NAS IP for any protocol)
+                if !bonjour.servers.isEmpty && (selectedKind == .smb || editingSource == nil) {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("局域网发现的设备", systemImage: "bonjour")
                             .font(.caption.weight(.semibold))
@@ -136,7 +177,9 @@ struct AddSourceSheet: View {
                                 ForEach(bonjour.servers) { srv in
                                     Button {
                                         host = srv.host
-                                        portText = "\(srv.port)"
+                                        if selectedKind == .smb {
+                                            portText = "\(srv.port)"
+                                        }
                                         if displayName.isEmpty { displayName = srv.name }
                                     } label: {
                                         HStack(spacing: 6) {
@@ -157,18 +200,19 @@ struct AddSourceSheet: View {
                     }
                 }
 
-                // Quick smb:// URL paste field
+                // Smart universal URL paste field
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("快速粘贴 SMB 地址（可选）")
+                    Text("快速粘贴地址（自动识别 SMB / WebDAV / FTPS / FTP / NFS）")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
-                    TextField("例如：smb://192.168.1.100/media", text: $quickURL)
+                    TextField(quickURLPlaceholder, text: $quickURL)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: quickURL) { _, newValue in
-                            parseQuickSMBURL(newValue)
+                            parseQuickURL(newValue)
                         }
                 }
 
+                // Host + Port
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("主机 / IP")
@@ -181,43 +225,105 @@ struct AddSourceSheet: View {
                         Text("端口")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
-                        TextField("445", text: $portText)
+                        TextField("\(selectedKind.defaultPort)", text: $portText)
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 78)
+                            .frame(width: 84)
                     }
                 }
 
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("共享名 (Share)")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        TextField("download", text: $share)
-                            .textFieldStyle(.roundedBorder)
+                // Protocol-specific Path / Share / Export fields
+                if selectedKind == .smb {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("共享名 (Share)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            TextField("download", text: $shareOrExport)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("子目录（可选）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            TextField("Movies", text: $subpath)
+                                .textFieldStyle(.roundedBorder)
+                        }
                     }
+                } else if selectedKind == .nfs {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("导出路径 (Export Path)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            TextField("/fs/1000/nfs", text: $shareOrExport)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("子目录（可选）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            TextField("download", text: $subpath)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .font(.caption2)
+                            .foregroundStyle(.cyan)
+                        Text("免挂载 NFS 无需密码；若服务器拒绝访问，请在 NAS 的 NFS 共享设置中开启「允许非特权端口 / insecure」。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    // WebDAV / FTPS / FTP directory path
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("子目录（可选）")
+                        Text(selectedKind == .webdav ? "目录路径（留空则扫描根目录，建议填如 download）" : "初始目录（留空则扫描根目录，建议填如 download）")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
-                        TextField("Movies", text: $subpath)
+                        TextField("download", text: $subpath)
                             .textFieldStyle(.roundedBorder)
                     }
                 }
 
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("用户名")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        TextField("留空则访客登录", text: $username)
-                            .textFieldStyle(.roundedBorder)
+                // TLS options for WebDAV & FTPS
+                if selectedKind == .webdav || selectedKind == .ftps {
+                    HStack(spacing: 18) {
+                        if selectedKind == .webdav {
+                            Toggle("使用 HTTPS 加密", isOn: $useTLS)
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .onChange(of: useTLS) { _, isHTTPS in
+                                    if portText == "5006" || portText == "5005" || portText == "443" || portText == "80" {
+                                        portText = isHTTPS ? "5006" : "5005"
+                                    }
+                                }
+                        }
+                        if selectedKind == .ftps || useTLS {
+                            Toggle("允许局域网自签名证书", isOn: $allowInsecureTLS)
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
                     }
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(editingSource == nil ? "密码（应用本地加密保存）" : "新密码（留空则保持原密码）")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        SecureField(editingSource == nil ? "输入密码" : "留空不修改", text: $password)
-                            .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                }
+
+                // Credentials (not needed for NFS)
+                if selectedKind != .nfs {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("用户名")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            TextField(selectedKind == .smb ? "留空则访客登录" : "输入账号", text: $username)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(editingSource == nil ? "密码（应用本地加密保存）" : "新密码（留空则保持原密码）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            SecureField(editingSource == nil ? "输入密码" : "留空不修改", text: $password)
+                                .textFieldStyle(.roundedBorder)
+                        }
                     }
                 }
 
@@ -225,17 +331,18 @@ struct AddSourceSheet: View {
                     Text("媒体库显示名称（可选）")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
-                    TextField("例如：客厅 NAS 下载", text: $displayName)
+                    TextField("例如：客厅 NAS（\(selectedKind.shortBadge)）", text: $displayName)
                         .textFieldStyle(.roundedBorder)
                 }
 
                 if let errorMessage {
-                    HStack(spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                         Text(errorMessage)
                             .font(.caption)
                             .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -248,7 +355,7 @@ struct AddSourceSheet: View {
                         .keyboardShortcut(.cancelAction)
 
                     Button {
-                        connectAndAddSMB()
+                        connectAndSaveRemote()
                     } label: {
                         HStack(spacing: 6) {
                             if isTesting {
@@ -259,12 +366,25 @@ struct AddSourceSheet: View {
                         .padding(.horizontal, 8)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(host.trimmingCharacters(in: .whitespaces).isEmpty || share.trimmingCharacters(in: .whitespaces).isEmpty || isTesting)
+                    .disabled(!canSubmitRemote || isTesting)
                     .keyboardShortcut(.defaultAction)
                 }
                 .padding(.top, 8)
             }
             .padding(24)
+        }
+    }
+
+    private var canSubmitRemote: Bool {
+        let hasHost = !host.trimmingCharacters(in: .whitespaces).isEmpty
+        guard hasHost else { return false }
+        switch selectedKind {
+        case .smb:
+            return !shareOrExport.trimmingCharacters(in: .whitespaces).isEmpty
+        case .nfs:
+            return !shareOrExport.trimmingCharacters(in: .whitespaces).isEmpty
+        default:
+            return true
         }
     }
 
@@ -299,56 +419,60 @@ struct AddSourceSheet: View {
         .padding(24)
     }
 
-    private func parseQuickSMBURL(_ raw: String) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.lowercased().hasPrefix("smb://"),
-              let url = URL(string: trimmed) else { return }
-        if let h = url.host, !h.isEmpty { host = h }
-        if let p = url.port { portText = "\(p)" }
-        if let u = url.user, !u.isEmpty { username = u }
-        let comps = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
-        if let first = comps.first {
-            share = first
-            if comps.count > 1 {
-                subpath = comps.dropFirst().joined(separator: "/")
-            } else {
-                subpath = ""
-            }
-            if displayName.isEmpty {
-                displayName = comps.last ?? first
-            }
+    private func parseQuickURL(_ raw: String) {
+        guard let parsed = RemoteURLParser.parse(raw) else { return }
+        if editingSource == nil {
+            selectedKind = parsed.kind
+        }
+        host = parsed.host
+        portText = "\(parsed.port)"
+        useTLS = parsed.useTLS
+        if !parsed.shareOrExport.isEmpty {
+            shareOrExport = parsed.shareOrExport
+        }
+        subpath = parsed.subpath
+        if !parsed.username.isEmpty {
+            username = parsed.username
+        }
+        if displayName.isEmpty {
+            displayName = parsed.suggestedName
         }
     }
 
-    private func connectAndAddSMB() {
+    private func connectAndSaveRemote() {
         isTesting = true
         errorMessage = nil
-        let port = Int(portText.trimmingCharacters(in: .whitespaces)) ?? 445
+        let port = Int(portText.trimmingCharacters(in: .whitespaces)) ?? selectedKind.defaultPort
 
         Task {
             do {
                 if let existing = editingSource {
-                    try await library.updateSMBSource(
+                    try await library.updateRemoteSource(
                         existing: existing,
                         name: displayName,
                         contentType: contentType,
                         host: host,
                         port: port,
-                        share: share,
+                        shareOrExport: shareOrExport,
                         subpath: subpath,
                         username: username,
-                        password: password
+                        password: password,
+                        useTLS: useTLS,
+                        allowInsecureTLS: allowInsecureTLS
                     )
                 } else {
-                    try await library.addSMBSource(
+                    try await library.addRemoteSource(
+                        kind: selectedKind,
                         name: displayName,
                         contentType: contentType,
                         host: host,
                         port: port,
-                        share: share,
+                        shareOrExport: shareOrExport,
                         subpath: subpath,
                         username: username,
-                        password: password
+                        password: password,
+                        useTLS: useTLS,
+                        allowInsecureTLS: allowInsecureTLS
                     )
                 }
                 dismiss()

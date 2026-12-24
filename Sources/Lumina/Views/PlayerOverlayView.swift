@@ -808,7 +808,7 @@ struct PlayerOverlayView: View {
             Divider().opacity(0.14)
 
             // Video & Audio technical telemetry
-            statRow("容器 / 来源", "\(player.stats.containerFormat) · \(library.source(for: item)?.kind == .smb ? "SMB2/3 免挂载" : "本地直读")")
+            statRow("容器 / 来源", "\(player.stats.containerFormat) · \(library.source(for: item)?.kind.streamDescription ?? "本地直读")")
             statRow("分辨率 / 帧率", "\(player.stats.resolution) @ \(player.stats.fps)")
             statRow("视频编码", "\(player.stats.videoCodec) (\(player.stats.pixelFormat))")
             statRow("解码引擎", "\(player.decodeMode.shortLabel) → \(player.stats.hwdecCurrent)")
