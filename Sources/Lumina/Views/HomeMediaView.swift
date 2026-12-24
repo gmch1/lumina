@@ -100,8 +100,8 @@ struct HomeMediaView: View {
                     let listing = MediaFolderListing.build(items: homeItems, currentPath: currentFolderPath)
                     if !listing.folders.isEmpty {
                         LazyVGrid(
-                            columns: [GridItem(.adaptive(minimum: 220, maximum: 280), spacing: 16)],
-                            spacing: 20
+                            columns: LuminaUI.Grid.cardColumns,
+                            spacing: LuminaUI.Grid.rowSpacing
                         ) {
                             ForEach(listing.folders) { folder in
                                 FolderCardView(
@@ -124,6 +124,7 @@ struct HomeMediaView: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 10)
             .padding(.bottom, 48)
         }
@@ -166,8 +167,8 @@ struct HomeMediaView: View {
             .padding(.horizontal, 28)
 
             LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 190, maximum: 240), spacing: 14)],
-                spacing: 16
+                columns: LuminaUI.Grid.cardColumns,
+                spacing: LuminaUI.Grid.rowSpacing
             ) {
                 ForEach(items) { item in
                     HomeMediaTile(item: item) {
@@ -193,7 +194,7 @@ private struct HomeMediaTile: View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottomTrailing) {
                 LocalThumbnailImage(path: item.thumbnailPath)
-                    .frame(height: 145)
+                    .frame(height: LuminaUI.Card.thumbHeight)
                     .frame(maxWidth: .infinity)
                     .clipped()
 
@@ -224,7 +225,8 @@ private struct HomeMediaTile: View {
                         .padding(8)
                 }
             }
-            .frame(height: 145)
+            .frame(height: LuminaUI.Card.thumbHeight)
+            .frame(minWidth: 0, maxWidth: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous)

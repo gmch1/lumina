@@ -268,4 +268,20 @@ enum LuminaUI {
         static let lg: CGFloat = 16  // Overlays, modals, large containers
         static let hero: CGFloat = 20 // Hero banners
     }
+
+    // MARK: - Unified Card & Grid Geometry (identical across Flat & Folder views)
+    enum Card {
+        static let thumbHeight: CGFloat = 158
+        static let folderTabHeight: CGFloat = 4
+        static var folderThumbHeight: CGFloat { thumbHeight - folderTabHeight }
+    }
+
+    enum Grid {
+        /// Adaptive 1fr-equivalent columns matching Web `.grid` (`minmax(250px, 1fr)`),
+        /// ensuring 1-item and multi-item rows always render identical card widths.
+        static let cardColumns: [GridItem] = [
+            GridItem(.adaptive(minimum: 255), spacing: 20)
+        ]
+        static let rowSpacing: CGFloat = 24
+    }
 }

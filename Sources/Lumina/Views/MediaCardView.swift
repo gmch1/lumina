@@ -110,7 +110,7 @@ struct MediaCardView: View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .bottomLeading) {
                 LocalThumbnailImage(path: item.thumbnailPath)
-                    .frame(height: 158)
+                    .frame(height: LuminaUI.Card.thumbHeight)
                     .frame(maxWidth: .infinity)
                     .clipped()
 
@@ -216,7 +216,8 @@ struct MediaCardView: View {
                     .padding(.bottom, 4)
                 }
             }
-            .frame(height: 158)
+            .frame(height: LuminaUI.Card.thumbHeight)
+            .frame(minWidth: 0, maxWidth: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous)
@@ -324,7 +325,7 @@ struct SeriesCardView: View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .bottomLeading) {
                 LocalThumbnailImage(path: series.representativeThumbnailPath)
-                    .frame(height: 158)
+                    .frame(height: LuminaUI.Card.thumbHeight)
                     .frame(maxWidth: .infinity)
                     .clipped()
 
@@ -350,7 +351,8 @@ struct SeriesCardView: View {
                     Spacer()
                 }
             }
-            .frame(height: 158)
+            .frame(height: LuminaUI.Card.thumbHeight)
+            .frame(minWidth: 0, maxWidth: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous)

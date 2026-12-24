@@ -395,6 +395,7 @@
   .content {
     flex: 1;
     overflow-y: auto;
+    scrollbar-gutter: stable;
     padding: 22px 28px 56px;
   }
   /* Sleek floating slim-to-expanded-on-hover scrollbars (4px idle -> 8px hover, zero track) */

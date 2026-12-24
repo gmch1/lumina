@@ -111,8 +111,8 @@ struct SeriesDetailView: View {
                         .padding(.horizontal, 28)
 
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 270, maximum: 340), spacing: 20)],
-                        spacing: 22
+                        columns: LuminaUI.Grid.cardColumns,
+                        spacing: LuminaUI.Grid.rowSpacing
                     ) {
                         ForEach(episodes) { ep in
                             MediaCardView(

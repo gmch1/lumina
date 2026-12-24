@@ -692,8 +692,8 @@ struct MainContentView: View {
                                 .font(LuminaUI.Font.sectionTitle)
                                 .padding(.horizontal, 28)
                             LazyVGrid(
-                                columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
-                                spacing: 24
+                                columns: LuminaUI.Grid.cardColumns,
+                                spacing: LuminaUI.Grid.rowSpacing
                             ) {
                                 ForEach(videos) { item in
                                     MediaCardView(
@@ -715,14 +715,14 @@ struct MainContentView: View {
                                 .font(LuminaUI.Font.sectionTitle)
                                 .padding(.horizontal, 28)
                             LazyVGrid(
-                                columns: [GridItem(.adaptive(minimum: 190, maximum: 240), spacing: 14)],
-                                spacing: 16
+                                columns: LuminaUI.Grid.cardColumns,
+                                spacing: LuminaUI.Grid.rowSpacing
                             ) {
                                 ForEach(Array(photos.enumerated()), id: \.element.id) { idx, photo in
                                     VStack(alignment: .leading, spacing: 6) {
                                         LocalThumbnailImage(path: photo.thumbnailPath)
-                                            .frame(height: 140)
-                                            .frame(maxWidth: .infinity)
+                                            .frame(height: LuminaUI.Card.thumbHeight)
+                                            .frame(minWidth: 0, maxWidth: .infinity)
                                             .clipped()
                                             .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
                                             .overlay(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous).stroke(.white.opacity(0.12), lineWidth: 0.8))
@@ -756,8 +756,8 @@ struct MainContentView: View {
                     emptySectionView(message: "暂无剧集")
                 } else {
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
-                        spacing: 24
+                        columns: LuminaUI.Grid.cardColumns,
+                        spacing: LuminaUI.Grid.rowSpacing
                     ) {
                         ForEach(groups) { group in
                             SeriesCardView(series: group) {

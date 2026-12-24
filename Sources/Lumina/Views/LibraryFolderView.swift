@@ -103,7 +103,7 @@ struct FolderCardView: View {
             VStack(spacing: 0) {
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(.white.opacity(isHovered ? 0.20 : 0.11))
-                    .frame(height: 5)
+                    .frame(height: LuminaUI.Card.folderTabHeight + 1)
                     .padding(.horizontal, 14)
                     .padding(.bottom, -1)
 
@@ -192,8 +192,8 @@ struct FolderCardView: View {
                         Spacer()
                     }
                 }
-                .frame(height: 158)
-                .frame(maxWidth: .infinity)
+                .frame(height: LuminaUI.Card.folderThumbHeight)
+                .frame(minWidth: 0, maxWidth: .infinity)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
                 .overlay(
@@ -498,8 +498,8 @@ struct LibrarySourceView: View {
 
                     if !listing.folders.isEmpty {
                         LazyVGrid(
-                            columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
-                            spacing: 24
+                            columns: LuminaUI.Grid.cardColumns,
+                            spacing: LuminaUI.Grid.rowSpacing
                         ) {
                             ForEach(listing.folders) { folder in
                                 FolderCardView(
@@ -531,6 +531,7 @@ struct LibrarySourceView: View {
                     itemsGrid(sourceItems)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 12)
             .padding(.bottom, 48)
         }
@@ -542,15 +543,15 @@ struct LibrarySourceView: View {
 
     private func itemsGrid(_ list: [MediaItem]) -> some View {
         LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
-            spacing: 24
+            columns: LuminaUI.Grid.cardColumns,
+            spacing: LuminaUI.Grid.rowSpacing
         ) {
             ForEach(list) { item in
                 if item.mediaKind == .photo {
                     VStack(alignment: .leading, spacing: 6) {
                         LocalThumbnailImage(path: item.thumbnailPath)
-                            .frame(height: 158)
-                            .frame(maxWidth: .infinity)
+                            .frame(height: LuminaUI.Card.thumbHeight)
+                            .frame(minWidth: 0, maxWidth: .infinity)
                             .clipped()
                             .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous).stroke(.white.opacity(0.12), lineWidth: 0.8))
@@ -662,8 +663,8 @@ struct MediaCollectionBrowseView: View {
                     let listing = MediaFolderListing.build(items: items, currentPath: currentFolderPath)
                     if !listing.folders.isEmpty {
                         LazyVGrid(
-                            columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
-                            spacing: 24
+                            columns: LuminaUI.Grid.cardColumns,
+                            spacing: LuminaUI.Grid.rowSpacing
                         ) {
                             ForEach(listing.folders) { folder in
                                 FolderCardView(
@@ -688,6 +689,7 @@ struct MediaCollectionBrowseView: View {
                     flatGrid(items)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 12)
             .padding(.bottom, 48)
         }
@@ -696,8 +698,8 @@ struct MediaCollectionBrowseView: View {
 
     private func flatGrid(_ list: [MediaItem]) -> some View {
         LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
-            spacing: 24
+            columns: LuminaUI.Grid.cardColumns,
+            spacing: LuminaUI.Grid.rowSpacing
         ) {
             ForEach(list) { item in
                 MediaCardView(
@@ -789,8 +791,8 @@ struct AllFoldersBrowseView: View {
 
                     if !listing.folders.isEmpty {
                         LazyVGrid(
-                            columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
-                            spacing: 24
+                            columns: LuminaUI.Grid.cardColumns,
+                            spacing: LuminaUI.Grid.rowSpacing
                         ) {
                             ForEach(listing.folders) { folder in
                                 FolderCardView(
@@ -817,15 +819,15 @@ struct AllFoldersBrowseView: View {
                                 .padding(.top, 6)
                         }
                         LazyVGrid(
-                            columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
-                            spacing: 24
+                            columns: LuminaUI.Grid.cardColumns,
+                            spacing: LuminaUI.Grid.rowSpacing
                         ) {
                             ForEach(listing.files) { item in
                                 if item.mediaKind == .photo {
                                     VStack(alignment: .leading, spacing: 6) {
                                         LocalThumbnailImage(path: item.thumbnailPath)
-                                            .frame(height: 158)
-                                            .frame(maxWidth: .infinity)
+                                            .frame(height: LuminaUI.Card.thumbHeight)
+                                            .frame(minWidth: 0, maxWidth: .infinity)
                                             .clipped()
                                             .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
                                         Text(item.title)
@@ -851,8 +853,8 @@ struct AllFoldersBrowseView: View {
                     }
                 } else {
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
-                        spacing: 24
+                        columns: LuminaUI.Grid.cardColumns,
+                        spacing: LuminaUI.Grid.rowSpacing
                     ) {
                         ForEach(library.sources) { src in
                             let srcItems = library.items(for: src.id)
@@ -876,6 +878,7 @@ struct AllFoldersBrowseView: View {
                     .padding(.horizontal, 28)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 12)
             .padding(.bottom, 48)
         }
