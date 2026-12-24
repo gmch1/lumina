@@ -264,12 +264,19 @@ struct LibrarySourceView: View {
     let onOpenPhoto: (MediaItem, [MediaItem]) -> Void
 
     enum ViewMode: String, CaseIterable {
-        case all = "全部"
+        case flat = "平铺"
         case folders = "文件夹"
     }
 
-    @State private var viewMode: ViewMode = .all
+    @AppStorage("lumina.library.viewMode") private var viewModeRaw: String = ViewMode.flat.rawValue
     @State private var currentFolderPath: String = ""
+
+    private var viewMode: Binding<ViewMode> {
+        Binding(
+            get: { ViewMode(rawValue: viewModeRaw) ?? .flat },
+            set: { viewModeRaw = $0.rawValue }
+        )
+    }
 
     private var sourceItems: [MediaItem] {
         library.items(for: source.id)
@@ -317,7 +324,7 @@ struct LibrarySourceView: View {
 
                     Spacer()
 
-                    Picker("", selection: $viewMode) {
+                    Picker("", selection: viewMode) {
                         ForEach(ViewMode.allCases, id: \.self) { m in
                             Text(m.rawValue).tag(m)
                         }
@@ -359,7 +366,7 @@ struct LibrarySourceView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 110)
-                } else if viewMode == .folders {
+                } else if viewMode.wrappedValue == .folders {
                     // Breadcrumbs
                     if !currentFolderPath.isEmpty {
                         HStack(spacing: 6) {
@@ -452,5 +459,294 @@ struct LibrarySourceView: View {
             }
         }
         .padding(.horizontal, 28)
+    }
+}
+
+/// Reusable collection view for "电影" / "全部视频" supporting Flat (平铺) & Folder (文件夹) modes.
+struct MediaCollectionBrowseView: View {
+    @EnvironmentObject private var library: LibraryManager
+    let items: [MediaItem]
+    let emptyMessage: String
+    let onPlay: (MediaItem, Bool) -> Void
+    let onInspect: (MediaItem) -> Void
+
+    @AppStorage("lumina.collection.viewMode") private var viewModeRaw: String = LibrarySourceView.ViewMode.flat.rawValue
+    @State private var currentFolderPath: String = ""
+
+    private var viewMode: Binding<LibrarySourceView.ViewMode> {
+        Binding(
+            get: { LibrarySourceView.ViewMode(rawValue: viewModeRaw) ?? .flat },
+            set: { viewModeRaw = $0.rawValue }
+        )
+    }
+
+    private var breadcrumbs: [(title: String, path: String)] {
+        var list: [(String, String)] = [("全部文件夹", "")]
+        let segs = currentFolderPath.split(separator: "/").map(String.init)
+        var acc = ""
+        for seg in segs {
+            acc = acc.isEmpty ? seg : "\(acc)/\(seg)"
+            list.append((seg, acc))
+        }
+        return list
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 12) {
+                    if viewMode.wrappedValue == .folders && !currentFolderPath.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(Array(breadcrumbs.enumerated()), id: \.offset) { idx, crumb in
+                                if idx > 0 {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Button {
+                                    currentFolderPath = crumb.path
+                                } label: {
+                                    Text(crumb.title)
+                                        .font(.caption.weight(idx == breadcrumbs.count - 1 ? .semibold : .regular))
+                                        .foregroundStyle(idx == breadcrumbs.count - 1 ? .white : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    } else {
+                        Text("共 \(items.count) 项")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Picker("", selection: viewMode) {
+                        ForEach(LibrarySourceView.ViewMode.allCases, id: \.self) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 156)
+                }
+                .padding(.horizontal, 28)
+
+                if items.isEmpty {
+                    VStack(spacing: 14) {
+                        Image(systemName: "film.stack")
+                            .font(.system(size: LuminaUI.Icon.empty, weight: .light))
+                            .foregroundStyle(.white.opacity(0.3))
+                        Text(emptyMessage)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 110)
+                } else if viewMode.wrappedValue == .folders {
+                    let listing = MediaFolderListing.build(items: items, currentPath: currentFolderPath)
+                    if !listing.folders.isEmpty {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
+                            spacing: 24
+                        ) {
+                            ForEach(listing.folders) { folder in
+                                FolderCardView(folder: folder) {
+                                    currentFolderPath = folder.path
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                    }
+                    if !listing.files.isEmpty {
+                        if !listing.folders.isEmpty {
+                            Text("文件 (\(listing.files.count))")
+                                .font(LuminaUI.Font.sectionTitle)
+                                .padding(.horizontal, 28)
+                                .padding(.top, 6)
+                        }
+                        flatGrid(listing.files)
+                    }
+                } else {
+                    flatGrid(items)
+                }
+            }
+            .padding(.top, 12)
+            .padding(.bottom, 48)
+        }
+        .luminaOverlayScrollbar()
+    }
+
+    private func flatGrid(_ list: [MediaItem]) -> some View {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
+            spacing: 24
+        ) {
+            ForEach(list) { item in
+                MediaCardView(
+                    item: item,
+                    onPlay: { onPlay(item, false) },
+                    onInspect: { onInspect(item) },
+                    onPlayFromStart: { onPlay(item, true) },
+                    onToggleWatched: { library.toggleWatched(item: item) }
+                )
+            }
+        }
+        .padding(.horizontal, 28)
+    }
+}
+
+/// Top-level "文件夹" browser across all libraries: shows each library as a root folder,
+/// drilling cleanly into its real directory tree with first-file folder covers.
+struct AllFoldersBrowseView: View {
+    @EnvironmentObject private var library: LibraryManager
+    let onPlay: (MediaItem, Bool) -> Void
+    let onInspect: (MediaItem) -> Void
+    let onOpenPhoto: (MediaItem, [MediaItem]) -> Void
+
+    @State private var selectedSourceId: UUID? = nil
+    @State private var currentFolderPath: String = ""
+
+    private var activeSource: MediaSource? {
+        if let id = selectedSourceId {
+            return library.sources.first(where: { $0.id == id })
+        }
+        return nil
+    }
+
+    private var breadcrumbs: [(title: String, sourceId: UUID?, path: String)] {
+        var list: [(String, UUID?, String)] = [("全部媒体库", nil, "")]
+        if let src = activeSource {
+            list.append((src.name, src.id, ""))
+            let segs = currentFolderPath.split(separator: "/").map(String.init)
+            var acc = ""
+            for seg in segs {
+                acc = acc.isEmpty ? seg : "\(acc)/\(seg)"
+                list.append((seg, src.id, acc))
+            }
+        }
+        return list
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if activeSource != nil {
+                    HStack(spacing: 6) {
+                        ForEach(Array(breadcrumbs.enumerated()), id: \.offset) { idx, crumb in
+                            if idx > 0 {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button {
+                                selectedSourceId = crumb.sourceId
+                                currentFolderPath = crumb.path
+                            } label: {
+                                Text(crumb.title)
+                                    .font(.caption.weight(idx == breadcrumbs.count - 1 ? .semibold : .regular))
+                                    .foregroundStyle(idx == breadcrumbs.count - 1 ? .white : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                }
+
+                if library.sources.isEmpty {
+                    VStack(spacing: 14) {
+                        Image(systemName: "folder")
+                            .font(.system(size: LuminaUI.Icon.empty, weight: .light))
+                            .foregroundStyle(.white.opacity(0.3))
+                        Text("还没有添加媒体库")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 110)
+                } else if let src = activeSource {
+                    let srcItems = library.items(for: src.id)
+                    let photos = srcItems.filter { $0.mediaKind == .photo }
+                    let listing = MediaFolderListing.build(items: srcItems, currentPath: currentFolderPath)
+
+                    if !listing.folders.isEmpty {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
+                            spacing: 24
+                        ) {
+                            ForEach(listing.folders) { folder in
+                                FolderCardView(folder: folder) {
+                                    currentFolderPath = folder.path
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                    }
+
+                    if !listing.files.isEmpty {
+                        if !listing.folders.isEmpty {
+                            Text("文件 (\(listing.files.count))")
+                                .font(LuminaUI.Font.sectionTitle)
+                                .padding(.horizontal, 28)
+                                .padding(.top, 6)
+                        }
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
+                            spacing: 24
+                        ) {
+                            ForEach(listing.files) { item in
+                                if item.mediaKind == .photo {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        LocalThumbnailImage(path: item.thumbnailPath)
+                                            .aspectRatio(16 / 9, contentMode: .fill)
+                                            .clipped()
+                                            .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
+                                        Text(item.title)
+                                            .font(LuminaUI.Font.cardTitle)
+                                            .foregroundStyle(.white.opacity(0.95))
+                                            .lineLimit(1)
+                                    }
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { onOpenPhoto(item, photos) }
+                                } else {
+                                    MediaCardView(
+                                        item: item,
+                                        onPlay: { onPlay(item, false) },
+                                        onInspect: { onInspect(item) },
+                                        onPlayFromStart: { onPlay(item, true) },
+                                        onToggleWatched: { library.toggleWatched(item: item) }
+                                    )
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                    }
+                } else {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 255, maximum: 320), spacing: 20)],
+                        spacing: 24
+                    ) {
+                        ForEach(library.sources) { src in
+                            let srcItems = library.items(for: src.id)
+                            let rootListing = MediaFolderListing.build(items: srcItems, currentPath: "")
+                            let entry = MediaFolderEntry(
+                                path: src.id.uuidString,
+                                name: src.name,
+                                itemCount: srcItems.count,
+                                subfolderCount: rootListing.folders.count,
+                                coverThumbnailPath: library.representativeThumbnailPath(for: src.id)
+                            )
+                            FolderCardView(folder: entry) {
+                                selectedSourceId = src.id
+                                currentFolderPath = ""
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                }
+            }
+            .padding(.top, 12)
+            .padding(.bottom, 48)
+        }
+        .luminaOverlayScrollbar()
     }
 }

@@ -8,10 +8,14 @@
     privateToken: sessionStorage.getItem(PRIVATE_TOKEN_KEY) || '',
     nav: 'home',
     sourceId: null,
-    sourceViewMode: 'all', // 'all' | 'folders'
+    sourceViewMode: localStorage.getItem('lumina.web.viewMode') || 'flat', // 'flat' | 'folders'
     sourceFolderPath: '',
-    homeMediaViewMode: 'all', // 'all' | 'folders'
+    moviesViewMode: localStorage.getItem('lumina.web.moviesViewMode') || 'flat',
+    moviesFolderPath: '',
+    homeMediaViewMode: localStorage.getItem('lumina.web.homeMediaViewMode') || 'flat', // 'flat' | 'folders'
     homeMediaFolderPath: '',
+    foldersRootSourceId: null,
+    foldersSubPath: '',
     selectedSeries: null,
     selectedSeason: 1,
     search: '',
@@ -62,6 +66,7 @@
     if (state.nav === 'movies') return `${p}/movies`;
     if (state.nav === 'shows') return `${p}/shows`;
     if (state.nav === 'homeMedia') return `${p}/home-media`;
+    if (state.nav === 'folders') return `${p}/folders`;
     if (state.nav === 'source' && state.sourceId) return `${p}/library/${encodeURIComponent(state.sourceId)}`;
     return p || '/';
   }
@@ -169,6 +174,8 @@
       state.nav = 'shows';
     } else if (segs[0] === 'home-media') {
       state.nav = 'homeMedia';
+    } else if (segs[0] === 'folders') {
+      state.nav = 'folders';
     } else if (segs[0] === 'library' && segs[1]) {
       state.nav = 'source';
       state.sourceId = segs[1];
@@ -624,13 +631,78 @@
     } else if (state.nav === 'movies') {
       $('pageTitle').textContent = '电影';
       const list = lib.movies || [];
-      container.innerHTML = list.length ? `<div class="grid">${list.map(mediaCardHTML).join('')}</div>` : `<div class="empty">暂无电影</div>`;
+      const mode = state.moviesViewMode;
+      const toolbar = `
+        <div class="sub-toolbar">
+          <div class="breadcrumbs">${mode === 'folders' ? breadcrumbsHTML('全部电影文件夹', state.moviesFolderPath, 'movies') : `<span style="color:var(--muted);font-size:12.5px;">共 ${list.length} 部电影</span>`}</div>
+          <div class="view-seg">
+            <button class="view-seg-btn ${mode !== 'folders' ? 'active' : ''}" data-mv-mode="flat" type="button">平铺</button>
+            <button class="view-seg-btn ${mode === 'folders' ? 'active' : ''}" data-mv-mode="folders" type="button">文件夹</button>
+          </div>
+        </div>`;
+      if (!list.length) {
+        container.innerHTML = toolbar + `<div class="empty">暂无电影</div>`;
+      } else if (mode === 'folders') {
+        const listing = buildFolderListing(list, state.moviesFolderPath);
+        const foldersHtml = listing.folders.length ? `<div class="grid" style="margin-bottom:${listing.files.length ? '24px' : '0'}">${listing.folders.map(f => folderCardHTML(f, 'movies')).join('')}</div>` : '';
+        const filesHtml = listing.files.length ? `<div class="grid">${listing.files.map(mediaCardHTML).join('')}</div>` : '';
+        container.innerHTML = toolbar + (foldersHtml + filesHtml || `<div class="empty">该目录为空</div>`);
+      } else {
+        container.innerHTML = toolbar + `<div class="grid">${list.map(mediaCardHTML).join('')}</div>`;
+      }
       bindCards(container);
+      container.querySelectorAll('[data-mv-mode]').forEach(b => {
+        b.onclick = () => {
+          state.moviesViewMode = b.dataset.mvMode;
+          localStorage.setItem('lumina.web.moviesViewMode', state.moviesViewMode);
+          renderMain();
+        };
+      });
     } else if (state.nav === 'shows') {
       $('pageTitle').textContent = '剧集';
       const list = lib.series || [];
       container.innerHTML = list.length ? `<div class="grid">${list.map(seriesCardHTML).join('')}</div>` : `<div class="empty">暂无剧集</div>`;
       bindCards(container);
+    } else if (state.nav === 'folders') {
+      $('pageTitle').textContent = '文件夹';
+      const sources = lib.sources || [];
+      if (!sources.length) {
+        container.innerHTML = `<div class="empty">还没有添加媒体库</div>`;
+      } else if (!state.foldersRootSourceId) {
+        const rootFolders = sources.map(src => {
+          const srcItems = (lib.allItems || []).filter(i => i.sourceId === src.id);
+          const sub = buildFolderListing(srcItems, '');
+          return {
+            path: src.id,
+            name: src.name,
+            itemCount: srcItems.length,
+            subfolderCount: sub.folders.length,
+            coverUrl: src.thumbUrl || ''
+          };
+        });
+        container.innerHTML = `<div class="grid">${rootFolders.map(f => folderCardHTML(f, 'allFoldersRoot')).join('')}</div>`;
+        bindCards(container);
+      } else {
+        const src = sources.find(s => s.id === state.foldersRootSourceId);
+        const srcItems = (lib.allItems || []).filter(i => i.sourceId === state.foldersRootSourceId);
+        const segs = state.foldersSubPath ? state.foldersSubPath.split('/').filter(Boolean) : [];
+        let crumbsHtml = `<button class="crumb-btn" type="button" data-allf-reset="1">全部媒体库</button>`;
+        crumbsHtml += `<span style="color:var(--muted);">›</span><button class="crumb-btn ${segs.length === 0 ? 'current' : ''}" type="button" data-crumb-path="" data-crumb-scope="allFolders">${esc(src?.name || '媒体库')}</button>`;
+        let acc = '';
+        segs.forEach((s, idx) => {
+          acc = acc ? `${acc}/${s}` : s;
+          crumbsHtml += `<span style="color:var(--muted);">›</span><button class="crumb-btn ${idx === segs.length - 1 ? 'current' : ''}" type="button" data-crumb-path="${esc(acc)}" data-crumb-scope="allFolders">${esc(s)}</button>`;
+        });
+        const toolbar = `<div class="sub-toolbar"><div class="breadcrumbs">${crumbsHtml}</div></div>`;
+        const listing = buildFolderListing(srcItems, state.foldersSubPath);
+        const foldersHtml = listing.folders.length ? `<div class="grid" style="margin-bottom:${listing.files.length ? '24px' : '0'}">${listing.folders.map(f => folderCardHTML(f, 'allFolders')).join('')}</div>` : '';
+        const filesHtml = listing.files.length ? `<div class="grid">${listing.files.map(mediaCardHTML).join('')}</div>` : '';
+        container.innerHTML = toolbar + (foldersHtml + filesHtml || `<div class="empty">该目录为空</div>`);
+        bindCards(container);
+        container.querySelectorAll('[data-allf-reset]').forEach(b => {
+          b.onclick = () => { state.foldersRootSourceId = null; state.foldersSubPath = ''; renderMain(); };
+        });
+      }
     } else if (state.nav === 'homeMedia') {
       $('pageTitle').textContent = '家庭视频与照片';
       const list = lib.homeMedia || [];
@@ -640,7 +712,7 @@
           <div class="breadcrumbs">${mode === 'folders' ? breadcrumbsHTML('全部家庭媒体', state.homeMediaFolderPath, 'homeMedia') : `<span style="color:var(--muted);font-size:12.5px;">共 ${list.length} 项（本地解析，不联网查询）</span>`}</div>
           <div style="display:flex;align-items:center;gap:8px;">
             <div class="view-seg">
-              <button class="view-seg-btn ${mode === 'all' ? 'active' : ''}" data-hm-mode="all" type="button">全部</button>
+              <button class="view-seg-btn ${mode !== 'folders' ? 'active' : ''}" data-hm-mode="flat" type="button">平铺</button>
               <button class="view-seg-btn ${mode === 'folders' ? 'active' : ''}" data-hm-mode="folders" type="button">文件夹</button>
             </div>
             <button class="scrape-pill-btn" id="pageScrapeBtn" type="button">✦ 一键刮削</button>
@@ -658,7 +730,11 @@
       }
       bindCards(container);
       container.querySelectorAll('[data-hm-mode]').forEach(b => {
-        b.onclick = () => { state.homeMediaViewMode = b.dataset.hmMode; renderMain(); };
+        b.onclick = () => {
+          state.homeMediaViewMode = b.dataset.hmMode;
+          localStorage.setItem('lumina.web.homeMediaViewMode', state.homeMediaViewMode);
+          renderMain();
+        };
       });
       const psBtn = $('pageScrapeBtn');
       if (psBtn) psBtn.onclick = () => triggerScrape(null, false);
@@ -673,7 +749,7 @@
           <div class="breadcrumbs">${mode === 'folders' ? breadcrumbsHTML(src?.name || '根目录', state.sourceFolderPath, 'source') : `<span style="color:var(--muted);font-size:12.5px;">${metaSummary}</span>`}</div>
           <div style="display:flex;align-items:center;gap:8px;">
             <div class="view-seg">
-              <button class="view-seg-btn ${mode === 'all' ? 'active' : ''}" data-src-mode="all" type="button">全部</button>
+              <button class="view-seg-btn ${mode !== 'folders' ? 'active' : ''}" data-src-mode="flat" type="button">平铺</button>
               <button class="view-seg-btn ${mode === 'folders' ? 'active' : ''}" data-src-mode="folders" type="button">文件夹</button>
             </div>
             <button class="scrape-pill-btn" id="pageScrapeBtn" type="button">✦ 一键刮削</button>
@@ -691,7 +767,11 @@
       }
       bindCards(container);
       container.querySelectorAll('[data-src-mode]').forEach(b => {
-        b.onclick = () => { state.sourceViewMode = b.dataset.srcMode; renderMain(); };
+        b.onclick = () => {
+          state.sourceViewMode = b.dataset.srcMode;
+          localStorage.setItem('lumina.web.viewMode', state.sourceViewMode);
+          renderMain();
+        };
       });
       const psBtn = $('pageScrapeBtn');
       if (psBtn && src) psBtn.onclick = () => triggerScrape(src.id, false);
@@ -1174,8 +1254,16 @@
     });
     root.querySelectorAll('[data-folder-path]').forEach(el => {
       el.onclick = () => {
-        if (el.dataset.folderScope === 'homeMedia') {
+        const scope = el.dataset.folderScope;
+        if (scope === 'homeMedia') {
           state.homeMediaFolderPath = el.dataset.folderPath;
+        } else if (scope === 'movies') {
+          state.moviesFolderPath = el.dataset.folderPath;
+        } else if (scope === 'allFoldersRoot') {
+          state.foldersRootSourceId = el.dataset.folderPath;
+          state.foldersSubPath = '';
+        } else if (scope === 'allFolders') {
+          state.foldersSubPath = el.dataset.folderPath;
         } else {
           state.sourceFolderPath = el.dataset.folderPath;
         }
@@ -1184,8 +1272,13 @@
     });
     root.querySelectorAll('[data-crumb-path]').forEach(el => {
       el.onclick = () => {
-        if (el.dataset.crumbScope === 'homeMedia') {
+        const scope = el.dataset.crumbScope;
+        if (scope === 'homeMedia') {
           state.homeMediaFolderPath = el.dataset.crumbPath;
+        } else if (scope === 'movies') {
+          state.moviesFolderPath = el.dataset.crumbPath;
+        } else if (scope === 'allFolders') {
+          state.foldersSubPath = el.dataset.crumbPath;
         } else {
           state.sourceFolderPath = el.dataset.crumbPath;
         }

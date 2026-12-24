@@ -5,6 +5,7 @@ enum SidebarDestination: Hashable {
     case movies
     case shows
     case homeMedia
+    case folders
     case allVideos
     case source(UUID)
 }
@@ -186,6 +187,8 @@ struct MainContentView: View {
                     .tag(SidebarDestination.shows)
                 sidebarRow("家庭视频与照片", icon: "photo.on.rectangle.angled")
                     .tag(SidebarDestination.homeMedia)
+                sidebarRow("文件夹", icon: "folder")
+                    .tag(SidebarDestination.folders)
                 sidebarRow("全部视频", icon: "square.grid.2x2")
                     .tag(SidebarDestination.allVideos)
             }
@@ -553,7 +556,12 @@ struct MainContentView: View {
                 )
 
             case .movies:
-                mediaGrid(title: "电影", items: library.movieItems)
+                MediaCollectionBrowseView(
+                    items: library.movieItems,
+                    emptyMessage: "当前分类下还没有电影文件",
+                    onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
+                    onInspect: { inspectedItem = $0 }
+                )
 
             case .shows:
                 showsGrid(groups: library.seriesGroups)
@@ -568,8 +576,23 @@ struct MainContentView: View {
                     }
                 )
 
+            case .folders:
+                AllFoldersBrowseView(
+                    onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
+                    onInspect: { inspectedItem = $0 },
+                    onOpenPhoto: { photo, all in
+                        let idx = all.firstIndex(where: { $0.id == photo.id }) ?? 0
+                        activePhotoLightbox = (all, idx)
+                    }
+                )
+
             case .allVideos:
-                mediaGrid(title: "全部视频", items: library.recentlyAddedItems)
+                MediaCollectionBrowseView(
+                    items: library.recentlyAddedItems,
+                    emptyMessage: "当前分类下还没有视频文件",
+                    onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
+                    onInspect: { inspectedItem = $0 }
+                )
 
             case .source(let srcId):
                 if let src = library.sources.first(where: { $0.id == srcId }) {
@@ -748,6 +771,7 @@ struct MainContentView: View {
         case .movies: return "电影"
         case .shows: return "剧集"
         case .homeMedia: return "家庭视频与照片"
+        case .folders: return "文件夹"
         case .allVideos: return "全部视频"
         case .source(let id):
             return library.sources.first(where: { $0.id == id })?.name ?? "媒体库"
