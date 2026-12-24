@@ -448,43 +448,54 @@ enum RemoteWebUI {
   .player-hud-top {
     position: absolute;
     top: 0; left: 0; right: 0;
-    padding: 18px 22px 34px;
-    background: linear-gradient(to bottom, rgba(0,0,0,0.82), transparent);
+    padding: 18px 24px 40px;
+    background: linear-gradient(to bottom, rgba(0,0,0,0.78) 0%, rgba(0,0,0,0.32) 60%, transparent 100%);
     display: flex;
     align-items: center;
     gap: 10px;
     z-index: 10;
     max-width: 100%;
     overflow: hidden;
+    transition: opacity 0.25s ease;
   }
   .player-title-wrap { margin-right: auto; min-width: 0; flex: 1; }
-  .player-title { font-size: 16px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .player-subtitle { font-size: 12px; color: rgba(255,255,255,0.72); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .player-title { font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .player-subtitle { font-size: 11.5px; color: rgba(255,255,255,0.62); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .hud-select {
-    background: rgba(20,24,34,0.82);
-    color: #fff;
-    border: 1px solid rgba(255,255,255,0.22);
-    border-radius: 99px;
-    padding: 6px 11px;
+    background: rgba(255,255,255,0.10);
+    color: rgba(255,255,255,0.92);
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 8px;
+    padding: 5px 10px;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     outline: none;
     cursor: pointer;
     flex-shrink: 0;
-    max-width: 160px;
+    max-width: 150px;
+    backdrop-filter: blur(12px);
+    transition: background 0.15s;
   }
+  .hud-select:hover { background: rgba(255,255,255,0.18); }
+
+  /* Sleek cinematic bottom HUD (Apple TV / YouTube / Jellyfin style) */
   .player-hud-bottom {
     position: absolute;
-    left: 20px;
-    right: 20px;
-    bottom: 20px;
-    padding: 14px 18px;
-    border-radius: 18px;
-    background: rgba(18, 22, 32, 0.78);
-    border: 1px solid rgba(255,255,255,0.16);
-    backdrop-filter: blur(22px);
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 44px 26px 18px;
+    background: linear-gradient(to top, rgba(0,0,0,0.88) 0%, rgba(0,0,0,0.48) 58%, transparent 100%);
     z-index: 10;
+    transition: opacity 0.25s ease;
   }
+  .player-stage.hud-hidden .player-hud-top,
+  .player-stage.hud-hidden .player-hud-bottom {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .player-stage.hud-hidden { cursor: none; }
+
   .seekbar-wrap {
     position: relative;
     height: 18px;
@@ -495,50 +506,119 @@ enum RemoteWebUI {
   }
   .seekbar-bg {
     width: 100%;
-    height: 5px;
+    height: 3.5px;
     border-radius: 99px;
     background: rgba(255,255,255,0.22);
     position: relative;
-    overflow: hidden;
+    transition: height 0.14s ease;
   }
-  .seekbar-wrap:hover .seekbar-bg { height: 7px; }
+  .seekbar-wrap:hover .seekbar-bg { height: 5.5px; }
   .seekbar-buf {
     position: absolute;
     left: 0; top: 0; bottom: 0;
-    background: rgba(0,164,220,0.48);
+    border-radius: 99px;
+    background: rgba(255,255,255,0.36);
   }
   .seekbar-played {
     position: absolute;
     left: 0; top: 0; bottom: 0;
+    border-radius: 99px;
     background: #fff;
   }
-  .time-row {
-    display: flex;
-    justify-content: space-between;
-    font-size: 12px;
-    color: rgba(255,255,255,0.82);
-    font-variant-numeric: tabular-nums;
-    margin-bottom: 10px;
+  .seekbar-thumb {
+    position: absolute;
+    top: 50%;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 0 8px rgba(0,0,0,0.6);
+    transform: translate(-50%, -50%) scale(0);
+    transition: transform 0.14s ease;
+    pointer-events: none;
   }
+  .seekbar-wrap:hover .seekbar-thumb { transform: translate(-50%, -50%) scale(1); }
+  .seekbar-tip {
+    position: absolute;
+    bottom: 20px;
+    transform: translateX(-50%);
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(12,15,22,0.88);
+    border: 1px solid rgba(255,255,255,0.16);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.12s;
+  }
+  .seekbar-wrap:hover .seekbar-tip { opacity: 1; }
+
   .controls-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 12px;
+    height: 36px;
   }
-  .ctrl-group { display: flex; align-items: center; gap: 14px; }
-  .ctrl-btn {
-    background: rgba(255,255,255,0.12);
-    border: 1px solid rgba(255,255,255,0.14);
-    color: #fff;
+  .ctrl-group { display: flex; align-items: center; gap: 4px; }
+  .ctrl-icon-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: rgba(255,255,255,0.9);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 0.14s ease, transform 0.12s ease, color 0.14s;
+  }
+  .ctrl-icon-btn:hover { background: rgba(255,255,255,0.14); color: #fff; }
+  .ctrl-icon-btn:active { transform: scale(0.92); }
+  .ctrl-icon-btn svg { width: 19px; height: 19px; }
+  .ctrl-icon-btn.play-main svg { width: 22px; height: 22px; }
+  .time-label {
+    font-size: 12.5px;
+    color: rgba(255,255,255,0.85);
+    font-variant-numeric: tabular-nums;
+    margin-left: 8px;
+    user-select: none;
+  }
+  .time-label .time-muted { color: rgba(255,255,255,0.48); }
+  .stream-hint {
+    font-size: 11.5px;
+    color: rgba(255,255,255,0.48);
+    margin-right: 6px;
+    user-select: none;
+  }
+  .vol-wrap {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 2px;
+  }
+  .vol-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 72px;
+    height: 3.5px;
     border-radius: 99px;
-    padding: 8px 14px;
-    font-size: 13px;
-    font-weight: 600;
+    background: rgba(255,255,255,0.26);
+    outline: none;
     cursor: pointer;
   }
-  .ctrl-btn:hover { background: rgba(255,255,255,0.22); }
-  .ctrl-btn.play-main { width: 44px; height: 44px; padding: 0; display: grid; place-items: center; background: #fff; color: #000; }
+  .vol-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: #fff;
+    cursor: pointer;
+  }
   .player-loading {
     position: absolute;
     padding: 16px 24px;
@@ -701,26 +781,38 @@ enum RemoteWebUI {
         <div class="seekbar-bg">
           <div class="seekbar-buf" id="seekbarBuf" style="width:0%"></div>
           <div class="seekbar-played" id="seekbarPlayed" style="width:0%"></div>
+          <div class="seekbar-thumb" id="seekbarThumb" style="left:0%"></div>
         </div>
-      </div>
-      <div class="time-row">
-        <span id="timeElapsed">0:00 / 0:00</span>
-        <span id="streamModeHint">VideoToolbox 硬件转码</span>
-        <span id="timeRemain">-0:00</span>
+        <div class="seekbar-tip" id="seekbarTip" style="left:0%">0:00</div>
       </div>
       <div class="controls-row">
         <div class="ctrl-group">
-          <button class="ctrl-btn" id="muteBtn">音量</button>
-          <input id="volSlider" type="range" min="0" max="1" step="0.05" value="1" style="width:90px;accent-color:#fff;" />
+          <button class="ctrl-icon-btn play-main" id="playPauseBtn" title="播放 / 暂停 (Space)">
+            <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>
+          </button>
+          <button class="ctrl-icon-btn" id="back10Btn" title="快退 10 秒 (←)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><text x="12" y="15.5" text-anchor="middle" fill="currentColor" stroke="none" font-size="7.5" font-weight="700">10</text></svg>
+          </button>
+          <button class="ctrl-icon-btn" id="fwd10Btn" title="快进 10 秒 (→)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/><text x="12" y="15.5" text-anchor="middle" fill="currentColor" stroke="none" font-size="7.5" font-weight="700">10</text></svg>
+          </button>
+          <div class="vol-wrap">
+            <button class="ctrl-icon-btn" id="muteBtn" title="静音 (M)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" stroke="none"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.8 5.8a9 9 0 0 1 0 12.4"/></svg>
+            </button>
+            <input class="vol-slider" id="volSlider" type="range" min="0" max="1" step="0.05" value="1" />
+          </div>
+          <span class="time-label" id="timeElapsed">0:00 <span class="time-muted">/ 0:00</span></span>
         </div>
+
         <div class="ctrl-group">
-          <button class="ctrl-btn" id="back10Btn">-10s</button>
-          <button class="ctrl-btn play-main" id="playPauseBtn">❚❚</button>
-          <button class="ctrl-btn" id="fwd10Btn">+10s</button>
-        </div>
-        <div class="ctrl-group">
-          <button class="ctrl-btn" id="nextEpBtn" style="display:none;">下一集 ›</button>
-          <button class="ctrl-btn" id="fsBtn">全屏</button>
+          <span class="stream-hint" id="streamModeHint">原画</span>
+          <button class="ctrl-icon-btn" id="nextEpBtn" style="display:none;" title="下一集">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zm10-12v12h2V6h-2z"/></svg>
+          </button>
+          <button class="ctrl-icon-btn" id="fsBtn" title="全屏 (F)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+          </button>
         </div>
       </div>
     </div>
@@ -1018,7 +1110,7 @@ enum RemoteWebUI {
     $('playerMeta').textContent = [item.sourceKind, item.resolutionBadge, item.videoCodec, item.audioCodec, item.formattedFileSize].filter(Boolean).join(' · ');
 
     const nextEp = findNextEpisode(item);
-    $('nextEpBtn').style.display = nextEp ? 'inline-block' : 'none';
+    $('nextEpBtn').style.display = nextEp ? 'grid' : 'none';
     $('nextEpBtn').onclick = () => nextEp && openPlayer(nextEp, false);
 
     $('qualitySelect').value = 'original';
@@ -1105,27 +1197,66 @@ enum RemoteWebUI {
     loadAll();
   }
 
+  const ICON_PLAY = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8A1 1 0 0 0 7 5.2z"/></svg>';
+  const ICON_PAUSE = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>';
+  const ICON_VOL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" stroke="none"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.8 5.8a9 9 0 0 1 0 12.4"/></svg>';
+  const ICON_MUTE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" stroke="none"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>';
+
+  let hudTimer = null;
+  function revealHUD() {
+    $('playerStage').classList.remove('hud-hidden');
+    clearTimeout(hudTimer);
+    if (!videoEl.paused) {
+      hudTimer = setTimeout(() => {
+        if (!videoEl.paused) $('playerStage').classList.add('hud-hidden');
+      }, 2800);
+    }
+  }
+  $('playerStage').addEventListener('mousemove', revealHUD);
+  videoEl.addEventListener('click', () => {
+    videoEl.paused ? videoEl.play() : videoEl.pause();
+    revealHUD();
+  });
+  videoEl.addEventListener('dblclick', () => $('fsBtn').click());
+
   videoEl.addEventListener('playing', () => {
     $('playerLoading').classList.remove('show');
-    $('playPauseBtn').textContent = '❚❚';
+    $('playPauseBtn').innerHTML = ICON_PAUSE;
+    revealHUD();
   });
   videoEl.addEventListener('waiting', () => {
     $('playerLoading').classList.add('show');
   });
-  videoEl.addEventListener('pause', () => { $('playPauseBtn').textContent = '▶'; });
+  videoEl.addEventListener('pause', () => {
+    $('playPauseBtn').innerHTML = ICON_PLAY;
+    $('playerStage').classList.remove('hud-hidden');
+    clearTimeout(hudTimer);
+  });
   videoEl.addEventListener('timeupdate', () => {
     const item = state.playingItem;
     if (!item) return;
     const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
     const cur = effectiveCurrentTime();
     const ratio = dur > 0 ? Math.min(1, Math.max(0, cur / dur)) : 0;
-    $('seekbarPlayed').style.width = `${(ratio * 100).toFixed(2)}%`;
-    $('timeElapsed').textContent = `${fmtTime(cur)} / ${fmtTime(dur)}`;
-    $('timeRemain').textContent = `-${fmtTime(Math.max(0, dur - cur))}`;
+    const pct = `${(ratio * 100).toFixed(2)}%`;
+    $('seekbarPlayed').style.width = pct;
+    $('seekbarThumb').style.left = pct;
+    $('timeElapsed').innerHTML = `${fmtTime(cur)} <span class="time-muted">/ ${fmtTime(dur)}</span>`;
     if (videoEl.buffered.length && dur > 0) {
       const bufEnd = (state.isTranscoded ? state.streamOffset : 0) + videoEl.buffered.end(videoEl.buffered.length - 1);
       $('seekbarBuf').style.width = `${Math.min(100, (bufEnd / dur) * 100).toFixed(2)}%`;
     }
+  });
+
+  $('seekbarWrap').addEventListener('mousemove', (e) => {
+    const item = state.playingItem;
+    if (!item) return;
+    const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
+    if (!dur) return;
+    const rect = $('seekbarWrap').getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    $('seekbarTip').style.left = `${(ratio * 100).toFixed(2)}%`;
+    $('seekbarTip').textContent = fmtTime(ratio * dur);
   });
 
   $('seekbarWrap').onclick = (e) => {
@@ -1144,18 +1275,27 @@ enum RemoteWebUI {
   };
 
   $('closePlayerBtn').onclick = closePlayer;
-  $('playPauseBtn').onclick = () => videoEl.paused ? videoEl.play() : videoEl.pause();
+  $('playPauseBtn').onclick = () => { videoEl.paused ? videoEl.play() : videoEl.pause(); revealHUD(); };
   $('back10Btn').onclick = () => {
     const target = Math.max(0, effectiveCurrentTime() - 10);
     state.isTranscoded ? startStreamAt(target) : (videoEl.currentTime = target);
+    revealHUD();
   };
   $('fwd10Btn').onclick = () => {
     const dur = state.playingItem?.duration || videoEl.duration || 0;
     const target = dur ? Math.min(dur, effectiveCurrentTime() + 10) : effectiveCurrentTime() + 10;
     state.isTranscoded ? startStreamAt(target) : (videoEl.currentTime = target);
+    revealHUD();
   };
-  $('muteBtn').onclick = () => { videoEl.muted = !videoEl.muted; $('muteBtn').textContent = videoEl.muted ? '已静音' : '音量'; };
-  $('volSlider').oninput = (e) => { videoEl.volume = Number(e.target.value); videoEl.muted = false; };
+  $('muteBtn').onclick = () => {
+    videoEl.muted = !videoEl.muted;
+    $('muteBtn').innerHTML = (videoEl.muted || videoEl.volume === 0) ? ICON_MUTE : ICON_VOL;
+  };
+  $('volSlider').oninput = (e) => {
+    videoEl.volume = Number(e.target.value);
+    videoEl.muted = videoEl.volume === 0;
+    $('muteBtn').innerHTML = videoEl.muted ? ICON_MUTE : ICON_VOL;
+  };
   $('qualitySelect').onchange = () => startStreamAt(effectiveCurrentTime());
   $('speedSelect').onchange = (e) => { videoEl.playbackRate = Number(e.target.value); };
   $('subtitleSelect').onchange = (e) => {
