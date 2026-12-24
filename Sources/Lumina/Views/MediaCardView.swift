@@ -146,6 +146,7 @@ struct MediaCardView: View {
                                     .shadow(radius: 4)
                             }
                             .buttonStyle(.plain)
+                            .pointingHandCursor()
                             .help("查看影片详情")
                             .transition(.opacity)
                         } else if item.isWatched {
@@ -258,6 +259,7 @@ struct MediaCardView: View {
             .padding(.horizontal, 2)
         }
         .contentShape(Rectangle())
+        .pointingHandCursor()
         .onHover { hovering in
             isHovered = hovering
         }
@@ -358,6 +360,7 @@ struct SeriesCardView: View {
             .padding(.horizontal, 2)
         }
         .contentShape(Rectangle())
+        .pointingHandCursor()
         .onHover { isHovered = $0 }
         .onTapGesture { onOpen() }
     }

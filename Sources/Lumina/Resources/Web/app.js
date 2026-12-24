@@ -1680,7 +1680,15 @@
     if (!state.playingItem || !videoEl.getAttribute('src') || !$('playerOverlay').classList.contains('open')) return;
     $('playerLoading').classList.remove('show');
     $('autoplayGate').classList.remove('show');
-    $('playerErrorMsg').textContent = '播放中断，请检查 Mac 或网络连接';
+    let msg = '视频加载失败，请检查 Mac 服务或 NAS 是否在线';
+    if (state.playingItem.isDownloading) {
+      msg = '该视频尚未下载完成，请等待下载完毕后刷新重试';
+    } else if (videoEl.error?.code === 2) {
+      msg = '视频加载中断，请检查 Mac 服务或局域网连接';
+    } else if (videoEl.error?.code === 3 || videoEl.error?.code === 4) {
+      msg = '无法解析该视频文件：文件可能尚未下载完成或格式异常';
+    }
+    $('playerErrorMsg').textContent = msg;
     $('playerErrorGate').classList.add('show');
   });
   $('playerRetryBtn').onclick = () => {

@@ -144,6 +144,7 @@ struct HomeView: View {
                         .background(.white, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
 
                     Button {
                         onInspect(item)
@@ -160,6 +161,7 @@ struct HomeView: View {
                         .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
                 }
                 .padding(.top, 4)
             }
@@ -294,6 +296,7 @@ struct HomeView: View {
                         .background(.white, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
 
                 Button {
                     onAddSource()
@@ -305,6 +308,7 @@ struct HomeView: View {
                         .background(.white.opacity(0.14), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
             }
             .padding(.top, 4)
             Spacer()
@@ -344,6 +348,7 @@ struct HomeView: View {
                 .background(.white, in: Capsule())
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
             .padding(.top, 6)
 
             Spacer()

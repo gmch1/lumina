@@ -51,6 +51,7 @@ struct MediaDetailView: View {
                         .padding(14)
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
             }
 
             // Actions & technical metadata
@@ -70,6 +71,7 @@ struct MediaDetailView: View {
                         .background(.white, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
 
                     if item.isInProgress {
                         Button {
@@ -81,6 +83,7 @@ struct MediaDetailView: View {
                                 .background(.white.opacity(0.12), in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .pointingHandCursor()
                     }
 
                     Button {
@@ -92,6 +95,7 @@ struct MediaDetailView: View {
                             .background(.white.opacity(0.12), in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
                 }
 
                 // Technical specs grid

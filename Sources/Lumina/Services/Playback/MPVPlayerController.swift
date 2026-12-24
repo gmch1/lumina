@@ -342,7 +342,7 @@ final class MPVPlayerController: ObservableObject {
 
     private func setupMPV() {
         guard let handle = mpv_create() else {
-            errorMessage = "无法创建 libmpv 播放引擎"
+            errorMessage = "播放引擎启动失败，请重启应用后重试"
             return
         }
         self.mpv = handle
@@ -381,7 +381,7 @@ final class MPVPlayerController: ObservableObject {
 
         let initStatus = mpv_initialize(handle)
         if initStatus < 0 {
-            errorMessage = "初始化 libmpv 失败 (code \(initStatus))"
+            errorMessage = "播放引擎初始化失败，请重启应用后重试"
             mpv_destroy(handle)
             self.mpv = nil
             return
@@ -472,7 +472,7 @@ final class MPVPlayerController: ObservableObject {
             }
         } else {
             DispatchQueue.main.async {
-                self.errorMessage = "无法创建视频 OpenGL 渲染上下文 (code \(status))"
+                self.errorMessage = "视频画面渲染初始化失败，请重试"
             }
         }
     }
@@ -866,9 +866,19 @@ final class MPVPlayerController: ObservableObject {
                     }
 
                     releaseSleepAssertion()
+                    let friendlyErr: String = {
+                        let lower = errText.lowercased()
+                        if lower.contains("unrecognized") || lower.contains("format") || lower.contains("invalid data") {
+                            return "无法解析该视频文件：文件可能尚未下载完成或已损坏"
+                        }
+                        if lower.contains("loading failed") || lower.contains("eof") {
+                            return "视频加载失败：请检查 NAS 是否在线，或确认该文件已下载完成"
+                        }
+                        return "视频加载失败，请检查网络连接或确认 NAS 在线"
+                    }()
                     DispatchQueue.main.async {
                         self.isBuffering = false
-                        self.errorMessage = "无法播放该视频，请检查网络连接或 NAS 是否在线"
+                        self.errorMessage = friendlyErr
                     }
                 }
 

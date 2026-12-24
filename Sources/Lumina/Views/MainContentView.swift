@@ -239,6 +239,7 @@ struct MainContentView: View {
                     .foregroundStyle(.white.opacity(0.82))
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
                 .padding(.vertical, 4)
             } header: {
                 Text("媒体库")
@@ -275,6 +276,7 @@ struct MainContentView: View {
                         .font(.callout.weight(.medium))
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(.ultraThinMaterial, in: Capsule())
@@ -300,6 +302,7 @@ struct MainContentView: View {
                             .font(.caption2)
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -324,6 +327,7 @@ struct MainContentView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
                 }
             }
             .padding(.horizontal, 10)
@@ -350,6 +354,7 @@ struct MainContentView: View {
                     .overlay(Capsule().stroke(Color.green.opacity(0.38), lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
                 .help("局域网网页访问运行中 (IPv4 :\(String(remoteServer.activePort)))，点击扫码或复制地址")
                 .popover(isPresented: $showWebQRPopover, arrowEdge: .bottom) {
                     VStack(spacing: 12) {
@@ -411,6 +416,7 @@ struct MainContentView: View {
                         .overlay(Circle().stroke(Color.indigo.opacity(0.35), lineWidth: 0.7))
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
                 .help("一键清理隐私空间观看进度")
                 .confirmationDialog("一键清理隐私空间观看进度？", isPresented: $confirmQuickClearProgress) {
                     Button("立即清理全部观看进度与已看状态", role: .destructive) {
@@ -435,6 +441,7 @@ struct MainContentView: View {
                     .overlay(Capsule().stroke(Color.indigo.opacity(0.95), lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
                 .help("立即锁定并退出隐私空间 (⌘⇧L)")
                 .keyboardShortcut("l", modifiers: [.command, .shift])
             } else {
@@ -449,6 +456,7 @@ struct MainContentView: View {
                         .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
                 .help("隐私空间")
             }
 
@@ -463,6 +471,7 @@ struct MainContentView: View {
                     .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
             .help("偏好设置 (⌘,)")
             .keyboardShortcut(",", modifiers: .command)
 
@@ -476,6 +485,7 @@ struct MainContentView: View {
                     .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
             .help("一键刮削：扫描并提取全部视频封面与媒体信息（右键可强制重刮）")
             .disabled(library.sources.isEmpty || library.isScanning)
             .contextMenu {
@@ -497,6 +507,7 @@ struct MainContentView: View {
                     .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
             .help("刷新全部媒体库")
             .disabled(library.sources.isEmpty || library.isScanning)
 
@@ -515,6 +526,7 @@ struct MainContentView: View {
                 .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.7))
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
         }
         .padding(.horizontal, 26)
         .padding(.top, 12)

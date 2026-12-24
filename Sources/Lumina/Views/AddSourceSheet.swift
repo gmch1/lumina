@@ -67,6 +67,7 @@ struct AddSourceSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
             }
             .padding(.horizontal, 24)
             .padding(.top, 20)
@@ -127,6 +128,7 @@ struct AddSourceSheet: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
             }
 
             let isMoreSelected = moreProtocols.contains(selectedKind)
@@ -148,6 +150,7 @@ struct AddSourceSheet: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
+            .pointingHandCursor()
             .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
             .background(
                 HStack(spacing: 4) {
@@ -356,6 +359,7 @@ struct AddSourceSheet: View {
                                             )
                                         }
                                         .buttonStyle(.plain)
+                                        .pointingHandCursor()
                                     }
                                 }
                             }

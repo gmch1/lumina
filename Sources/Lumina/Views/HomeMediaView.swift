@@ -39,6 +39,7 @@ struct HomeMediaView: View {
                                 .background(.white.opacity(0.12), in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .pointingHandCursor()
 
                         Text(currentFolderPath)
                             .font(.caption.weight(.medium))
@@ -73,6 +74,7 @@ struct HomeMediaView: View {
                             .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.7))
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
                     .help("从视频画面与照片 EXIF 提取本地封面与信息（不联网）")
                 }
                 .padding(.horizontal, 28)
@@ -250,6 +252,7 @@ private struct HomeMediaTile: View {
                 .lineLimit(1)
         }
         .contentShape(Rectangle())
+        .pointingHandCursor()
         .onHover { isHovered = $0 }
         .onTapGesture { onTap() }
     }

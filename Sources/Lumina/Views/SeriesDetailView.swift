@@ -68,6 +68,7 @@ struct SeriesDetailView: View {
                                 .background(.white, in: Capsule())
                             }
                             .buttonStyle(.plain)
+                            .pointingHandCursor()
                             .padding(.top, 4)
                         }
                     }
@@ -96,6 +97,7 @@ struct SeriesDetailView: View {
                                     )
                             }
                             .buttonStyle(.plain)
+                            .pointingHandCursor()
                         }
                     }
                     .padding(.horizontal, 28)

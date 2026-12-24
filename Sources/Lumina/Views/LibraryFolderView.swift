@@ -244,6 +244,7 @@ struct FolderCardView: View {
             .padding(.horizontal, 2)
         }
         .contentShape(Rectangle())
+        .pointingHandCursor()
         .onHover { isHovered = $0 }
         .onTapGesture {
             if let single = folder.singleItem, let onPlaySingleItem {
@@ -351,6 +352,7 @@ struct LibraryCategoryCardView: View {
         .scaleEffect(isHovered ? 1.03 : 1.0)
         .animation(.spring(response: 0.25, dampingFraction: 0.82), value: isHovered)
         .contentShape(Rectangle())
+        .pointingHandCursor()
         .onHover { isHovered = $0 }
         .onTapGesture { onOpen() }
     }
@@ -445,6 +447,7 @@ struct LibrarySourceView: View {
                             .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.7))
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
                     .help("扫描新文件并解析视频封面、分辨率与照片 EXIF（右键可强制重刮全部封面）")
                     .contextMenu {
                         Button("一键刮削（仅补全缺失封面与元数据）", systemImage: "sparkles") {
@@ -486,6 +489,7 @@ struct LibrarySourceView: View {
                                         .foregroundStyle(idx == breadcrumbs.count - 1 ? .white : .secondary)
                                 }
                                 .buttonStyle(.plain)
+                                .pointingHandCursor()
                             }
                         }
                         .padding(.horizontal, 28)
@@ -556,6 +560,7 @@ struct LibrarySourceView: View {
                             .lineLimit(1)
                     }
                     .contentShape(Rectangle())
+                    .pointingHandCursor()
                     .onTapGesture { onOpenPhoto(item, allPhotos) }
                 } else {
                     MediaCardView(
@@ -621,6 +626,7 @@ struct MediaCollectionBrowseView: View {
                                         .foregroundStyle(idx == breadcrumbs.count - 1 ? .white : .secondary)
                                 }
                                 .buttonStyle(.plain)
+                                .pointingHandCursor()
                             }
                         }
                     } else {
@@ -759,6 +765,7 @@ struct AllFoldersBrowseView: View {
                                     .foregroundStyle(idx == breadcrumbs.count - 1 ? .white : .secondary)
                             }
                             .buttonStyle(.plain)
+                            .pointingHandCursor()
                         }
                     }
                     .padding(.horizontal, 28)
@@ -826,6 +833,7 @@ struct AllFoldersBrowseView: View {
                                             .lineLimit(1)
                                     }
                                     .contentShape(Rectangle())
+                                    .pointingHandCursor()
                                     .onTapGesture { onOpenPhoto(item, photos) }
                                 } else {
                                     MediaCardView(

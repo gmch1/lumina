@@ -156,10 +156,68 @@ private struct OverlayScrollbarEnforcer: NSViewRepresentable {
     }
 }
 
+/// Ref-counted pointing-hand cursor manager so nested clickable views (e.g. an info button inside a media card)
+/// never flicker back to an arrow or leave a stuck cursor when a sheet/view disappears.
+@MainActor
+private final class PointingHandCursorManager {
+    static let shared = PointingHandCursorManager()
+    private var activeCount = 0
+
+    func enter() {
+        activeCount += 1
+        if activeCount == 1 {
+            NSCursor.pointingHand.set()
+        }
+    }
+
+    func exit() {
+        activeCount = max(0, activeCount - 1)
+        if activeCount == 0 {
+            NSCursor.arrow.set()
+        }
+    }
+}
+
+private struct PointingHandCursorModifier: ViewModifier {
+    let enabled: Bool
+    @State private var isInside = false
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { hovering in
+                guard enabled else {
+                    if isInside {
+                        isInside = false
+                        PointingHandCursorManager.shared.exit()
+                    }
+                    return
+                }
+                if hovering && !isInside {
+                    isInside = true
+                    PointingHandCursorManager.shared.enter()
+                } else if !hovering && isInside {
+                    isInside = false
+                    PointingHandCursorManager.shared.exit()
+                }
+            }
+            .onDisappear {
+                if isInside {
+                    isInside = false
+                    PointingHandCursorManager.shared.exit()
+                }
+            }
+    }
+}
+
 extension View {
     /// Applies macOS floating overlay scrollbar styling (slim translucent pill, expands on hover, zero track).
     func luminaOverlayScrollbar() -> some View {
         self.background(OverlayScrollbarEnforcer().allowsHitTesting(false))
+    }
+
+    /// Shows the macOS pointing-hand cursor on hover for clickable controls and cards.
+    func pointingHandCursor(_ enabled: Bool = true) -> some View {
+        self.modifier(PointingHandCursorModifier(enabled: enabled))
     }
 }
 

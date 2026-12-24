@@ -98,6 +98,7 @@ struct SettingsSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
             }
             .padding(.horizontal, 24)
             .padding(.top, 20)

@@ -227,32 +227,57 @@ struct PlayerOverlayView: View {
                     .allowsHitTesting(false)
             }
 
-            // Clean, jargon-free error overlay (only appears after all 3 silent auto-fallbacks fail)
+            // Clean, compact error overlay (only appears after all 3 silent auto-fallbacks fail)
             if let err = player.errorMessage {
-                VStack(spacing: 16) {
-                    Image(systemName: "wifi.exclamationmark")
-                        .font(.system(size: 32, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.85))
-                    Text(err)
-                        .font(.callout)
-                        .foregroundStyle(.white.opacity(0.9))
+                let displayMessage = item.isIncompleteDownload
+                    ? "该视频尚未下载完成，请等待下载完毕后刷新重试"
+                    : err
+                VStack(spacing: 12) {
+                    Image(systemName: item.isIncompleteDownload ? "arrow.down.circle" : "exclamationmark.circle")
+                        .font(.system(size: 26, weight: .medium))
+                        .foregroundStyle(item.isIncompleteDownload ? Color.orange : .white.opacity(0.85))
+                    Text(item.isIncompleteDownload ? "文件尚未下载完成" : "无法播放该视频")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text(displayMessage)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.75))
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 320)
-                    HStack(spacing: 12) {
-                        Button("重试") {
+                        .frame(maxWidth: 280)
+                    HStack(spacing: 10) {
+                        Button {
                             selectedQuality = .original
                             player.setDecodeMode(.auto)
                             reloadStream(at: player.currentTime, quality: .original)
+                        } label: {
+                            Text("重试")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 16)
+                                .frame(height: 30)
+                                .background(.white, in: Capsule())
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.plain)
+                        .pointingHandCursor()
 
-                        Button("返回", action: closePlayer)
-                            .buttonStyle(.bordered)
+                        Button(action: closePlayer) {
+                            Text("返回")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .padding(.horizontal, 16)
+                                .frame(height: 30)
+                                .background(.white.opacity(0.14), in: Capsule())
+                                .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.7))
+                        }
+                        .buttonStyle(.plain)
+                        .pointingHandCursor()
                     }
+                    .padding(.top, 2)
                 }
-                .padding(26)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(.white.opacity(0.16), lineWidth: 0.8))
+                .padding(.horizontal, 24)
+                .padding(.vertical, 20)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.white.opacity(0.16), lineWidth: 0.8))
             }
 
             // Apple TV "Up Next" auto-play countdown card when episode finishes
@@ -455,6 +480,7 @@ struct PlayerOverlayView: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
+            .pointingHandCursor()
             .fixedSize()
             .help("调整画质码率 / 软硬解切换 / 缓冲")
 
@@ -481,6 +507,7 @@ struct PlayerOverlayView: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
+            .pointingHandCursor()
             .fixedSize()
             .help("音轨")
 
@@ -552,6 +579,7 @@ struct PlayerOverlayView: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
+            .pointingHandCursor()
             .fixedSize()
             .help("字幕")
 
@@ -580,6 +608,7 @@ struct PlayerOverlayView: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
+            .pointingHandCursor()
             .fixedSize()
             .help("播放倍速")
 
@@ -709,6 +738,7 @@ struct PlayerOverlayView: View {
                     }
                     .frame(maxHeight: .infinity)
                     .contentShape(Rectangle())
+                    .pointingHandCursor()
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let loc):
@@ -763,6 +793,7 @@ struct PlayerOverlayView: View {
                             .foregroundStyle(.white.opacity(0.75))
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
                     .help("点击切换总时长 / 剩余时长")
                 }
             }
@@ -778,6 +809,7 @@ struct PlayerOverlayView: View {
                             .frame(width: 20)
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
 
                     Slider(
                         value: Binding(
@@ -802,6 +834,7 @@ struct PlayerOverlayView: View {
                             .font(.title3)
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
 
                     Button {
                         player.togglePlayPause()
@@ -813,6 +846,7 @@ struct PlayerOverlayView: View {
                             .background(.white.opacity(0.18), in: Circle())
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
 
                     Button {
                         seekRelativePlayback(10)
@@ -822,6 +856,7 @@ struct PlayerOverlayView: View {
                             .font(.title3)
                     }
                     .buttonStyle(.plain)
+                    .pointingHandCursor()
                 }
 
                 Spacer()
@@ -842,6 +877,7 @@ struct PlayerOverlayView: View {
                             .background(.white.opacity(0.16), in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .pointingHandCursor()
                     }
                 }
                 .frame(width: 140)
@@ -958,7 +994,7 @@ struct PlayerOverlayView: View {
             startSeconds: startPos,
             preferSoftwareEncoder: preferSW
         ) else {
-            player.errorMessage = "无法解析视频源路径"
+            player.errorMessage = "找不到该视频的来源路径，请确认媒体库或磁盘已连接"
             return
         }
 
