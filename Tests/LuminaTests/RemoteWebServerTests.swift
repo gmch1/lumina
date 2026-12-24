@@ -64,9 +64,14 @@ final class RemoteWebServerTests: XCTestCase {
         }
 
         let server = RemoteWebServer.shared
+        let prevSleepPref = server.preventSystemSleep
+        server.preventSystemSleep = true
         let testPort: UInt16 = 18096
         server.start(port: testPort)
-        defer { server.stop() }
+        defer {
+            server.stop()
+            server.preventSystemSleep = prevSleepPref
+        }
 
         // Wait briefly for NWListener .ready
         for _ in 0..<20 {
@@ -74,6 +79,11 @@ final class RemoteWebServerTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTAssertTrue(server.isRunning)
+        XCTAssertTrue(server.isPreventingSleep, "PreventUserIdleSystemSleep assertion should be active when running & enabled")
+        server.preventSystemSleep = false
+        XCTAssertFalse(server.isPreventingSleep, "Disabling preventSystemSleep should immediately release IOPMAssertion")
+        server.preventSystemSleep = true
+        XCTAssertTrue(server.isPreventingSleep)
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]

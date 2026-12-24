@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Darwin
+import IOKit.pwr_mgt
 
 struct LocalIPv4Address: Identifiable, Hashable {
     let interfaceName: String
@@ -88,8 +89,10 @@ final class RemoteWebServer: ObservableObject {
 
     private static let enabledKey = "lumina.remote.enabled"
     private static let portKey = "lumina.remote.port"
+    private static let preventSleepKey = "lumina.remote.preventSleep"
 
     @Published private(set) var isRunning = false
+    @Published private(set) var isPreventingSleep = false
     @Published private(set) var activePort: UInt16 = 8096
     @Published private(set) var lanAddresses: [LocalIPv4Address] = []
     @Published private(set) var lastError: String?
@@ -103,11 +106,18 @@ final class RemoteWebServer: ObservableObject {
             UserDefaults.standard.set(isEnabledPreference, forKey: Self.enabledKey)
         }
     }
+    @Published var preventSystemSleep: Bool {
+        didSet {
+            UserDefaults.standard.set(preventSystemSleep, forKey: Self.preventSleepKey)
+            syncSleepAssertion()
+        }
+    }
 
     private weak var library: LibraryManager?
     private let listenerQueue = DispatchQueue(label: "com.lumina.remote.web.listener", qos: .userInitiated)
     private var listener: NWListener?
     private let transcoderRegistry = RemoteProcessRegistry()
+    private var sleepAssertionID: IOPMAssertionID = 0
 
     nonisolated private static let ffmpegPath: String = {
         for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
@@ -122,6 +132,11 @@ final class RemoteWebServer: ObservableObject {
         let savedPort = UserDefaults.standard.integer(forKey: Self.portKey)
         self.configuredPort = (1024...65535).contains(savedPort) ? savedPort : 8096
         self.isEnabledPreference = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        if UserDefaults.standard.object(forKey: Self.preventSleepKey) == nil {
+            self.preventSystemSleep = true
+        } else {
+            self.preventSystemSleep = UserDefaults.standard.bool(forKey: Self.preventSleepKey)
+        }
         self.lanAddresses = NetworkInterfaceHelper.activeLANIPv4Addresses()
     }
 
@@ -190,15 +205,18 @@ final class RemoteWebServer: ObservableObject {
                         self.isRunning = true
                         self.lastError = nil
                         self.refreshAddresses()
+                        self.syncSleepAssertion()
                         print("[RemoteWeb] IPv4 server listening on 0.0.0.0:\(self.activePort)")
                         fflush(stdout)
                     case .failed(let err):
                         self.isRunning = false
+                        self.syncSleepAssertion()
                         self.lastError = "启动远程访问失败（端口 \(port) 可能已被占用）：\(err.localizedDescription)"
                         self.listener?.cancel()
                         self.listener = nil
                     case .cancelled:
                         self.isRunning = false
+                        self.syncSleepAssertion()
                     default:
                         break
                     }
@@ -221,7 +239,35 @@ final class RemoteWebServer: ObservableObject {
         listener?.cancel()
         listener = nil
         isRunning = false
+        syncSleepAssertion()
         transcoderRegistry.terminateAll()
+    }
+
+    /// Holds `PreventUserIdleSystemSleep` while Remote Mode is running and user opted in.
+    /// Allows the display to dim/turn off normally while keeping CPU + network awake for LAN browsers.
+    private func syncSleepAssertion() {
+        let shouldHold = isRunning && preventSystemSleep
+        if shouldHold {
+            guard sleepAssertionID == 0 else { return }
+            var id: IOPMAssertionID = 0
+            let reason = "Lumina 局域网远程访问服务运行中" as CFString
+            let rc = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                reason,
+                &id
+            )
+            if rc == kIOReturnSuccess {
+                sleepAssertionID = id
+                isPreventingSleep = true
+            }
+        } else {
+            if sleepAssertionID != 0 {
+                IOPMAssertionRelease(sleepAssertionID)
+                sleepAssertionID = 0
+            }
+            isPreventingSleep = false
+        }
     }
 
     // MARK: - HTTP Connection Handling

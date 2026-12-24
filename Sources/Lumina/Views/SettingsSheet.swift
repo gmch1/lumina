@@ -184,6 +184,14 @@ struct SettingsSheet: View {
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
                                     .background(Color.green, in: Capsule())
+                                if remoteServer.isPreventingSleep {
+                                    Text("防休眠")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.cyan)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Color.cyan.opacity(0.16), in: Capsule())
+                                }
                             }
                         }
                         Text("开启后，局域网内的 Windows 电脑、平板或手机无需安装客户端，直接打开浏览器即可浏览与播放本机影视库。")
@@ -202,6 +210,23 @@ struct SettingsSheet: View {
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
+                }
+
+                Divider().opacity(0.2)
+
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("服务运行时阻止 Mac 空闲休眠")
+                            .font(.callout.weight(.medium))
+                        Text("允许屏幕正常熄屏省电，仅保持系统与网络在线，避免其他设备观影中途断连（关闭远程访问或退出应用即自动恢复休眠）。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $remoteServer.preventSystemSleep)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                 }
 
                 Divider().opacity(0.2)
