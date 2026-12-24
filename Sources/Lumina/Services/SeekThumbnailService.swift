@@ -287,6 +287,7 @@ final class SeekThumbnailService: @unchecked Sendable {
             "-nostdin", "-hide_banner", "-loglevel", "error",
             "-probesize", "1000000",
             "-analyzeduration", "500000",
+            "-skip_frame", "nokey",
             "-ss", "\(bucket)",
             "-noaccurate_seek"
         ]

@@ -1000,6 +1000,8 @@ final class RemoteWebServer: ObservableObject {
                 }
             }()
             let isHTTPInput = inputSource.hasPrefix("http://")
+            let srcHeight = item.height
+            let srcFPS = item.frameRate ?? 30
             if method == "GET" {
                 SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: inputSource, duration: item.duration, isPrivate: false)
             }
@@ -1009,6 +1011,8 @@ final class RemoteWebServer: ObservableObject {
                     inputArg: inputSource,
                     isHTTPInput: isHTTPInput,
                     remuxVideoCopy: canRemuxVideo,
+                    sourceHeight: srcHeight,
+                    sourceFPS: srcFPS,
                     maxHeight: maxH,
                     bitrateKbps: bitrateKbps,
                     startSeconds: startSec,
@@ -1364,6 +1368,8 @@ final class RemoteWebServer: ObservableObject {
                 }
             }()
             let isHTTPInput = inputSource.hasPrefix("http://")
+            let srcHeight = item.height
+            let srcFPS = item.frameRate ?? 30
             if method == "GET" {
                 SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: inputSource, duration: item.duration, isPrivate: true)
             }
@@ -1373,6 +1379,8 @@ final class RemoteWebServer: ObservableObject {
                     inputArg: inputSource,
                     isHTTPInput: isHTTPInput,
                     remuxVideoCopy: canRemuxVideo,
+                    sourceHeight: srcHeight,
+                    sourceFPS: srcFPS,
                     maxHeight: maxH,
                     bitrateKbps: bitrateKbps,
                     startSeconds: startSec,
@@ -1582,7 +1590,7 @@ final class RemoteWebServer: ObservableObject {
                 connection.cancel()
                 return
             }
-            self?.streamReaderLoop(connection: connection, readerBox: readerBox, offset: start, endInclusive: end, cancelled: cancelled, queue: queue)
+            self?.streamReaderLoop(connection: connection, readerBox: readerBox, offset: start, endInclusive: end, isFirstChunk: true, cancelled: cancelled, queue: queue)
         })
     }
 
@@ -1591,6 +1599,7 @@ final class RemoteWebServer: ObservableObject {
         readerBox: RemoteReaderBox,
         offset: Int64,
         endInclusive: Int64,
+        isFirstChunk: Bool,
         cancelled: RemoteFlag,
         queue: DispatchQueue
     ) {
@@ -1598,7 +1607,9 @@ final class RemoteWebServer: ObservableObject {
             connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
             return
         }
-        let toRead = Int(min(512 * 1024, endInclusive - offset + 1))
+        // First chunk 256 KB for instant startup; steady state 4 MB to saturate 4x async SMB2 pipelining over Wi-Fi 6E/7!
+        let chunkCap: Int64 = isFirstChunk ? (256 * 1024) : (4 * 1024 * 1024)
+        let toRead = Int(min(chunkCap, endInclusive - offset + 1))
         guard let chunk = readerBox.reader.read(at: offset, count: toRead), !chunk.isEmpty, !cancelled.isSet else {
             connection.cancel()
             return
@@ -1610,7 +1621,7 @@ final class RemoteWebServer: ObservableObject {
                 return
             }
             queue.async {
-                self?.streamReaderLoop(connection: connection, readerBox: readerBox, offset: nextOffset, endInclusive: endInclusive, cancelled: cancelled, queue: queue)
+                self?.streamReaderLoop(connection: connection, readerBox: readerBox, offset: nextOffset, endInclusive: endInclusive, isFirstChunk: false, cancelled: cancelled, queue: queue)
             }
         })
     }
@@ -1622,6 +1633,8 @@ final class RemoteWebServer: ObservableObject {
         inputArg: String,
         isHTTPInput: Bool,
         remuxVideoCopy: Bool,
+        sourceHeight: Int,
+        sourceFPS: Double,
         maxHeight: Int,
         bitrateKbps: Int,
         startSeconds: Double,
@@ -1639,6 +1652,8 @@ final class RemoteWebServer: ObservableObject {
         process.executableURL = URL(fileURLWithPath: Self.ffmpegPath)
         var args: [String] = [
             "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-probesize", "2000000",
+            "-analyzeduration", "1000000",
             "-fflags", "+genpts+discardcorrupt",
             // Burst first 12s at full speed for instant playback start, then pace at 1.6x so transcode
             // doesn't run far ahead and bloat browser memory!
@@ -1663,8 +1678,18 @@ final class RemoteWebServer: ObservableObject {
                 "-avoid_negative_ts", "make_zero"
             ]
         } else {
+            // Skip redundant CPU software scaling when source resolution & FPS already fit target tier!
+            var vfParts: [String] = []
+            if sourceHeight <= 0 || sourceHeight > maxHeight {
+                vfParts.append("scale=-2:'min(ih,\(maxHeight))':flags=fast_bilinear")
+            }
+            if sourceFPS > 60.5 {
+                vfParts.append("fps=fps=min(source_fps\\,60)")
+            }
+            if !vfParts.isEmpty {
+                args += ["-vf", vfParts.joined(separator: ",")]
+            }
             args += [
-                "-vf", "scale=-2:'min(ih,\(maxHeight))':flags=fast_bilinear,fps=fps=min(source_fps\\,60)",
                 "-c:v", "h264_videotoolbox",
                 "-realtime", "1",
                 "-g", "48",

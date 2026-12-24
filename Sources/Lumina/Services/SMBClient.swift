@@ -51,7 +51,8 @@ final class SMBReadHandle {
     private var ctx: OpaquePointer?
     private var fh: OpaquePointer?
     let fileSize: Int64
-    private let maxReadSize: UInt32
+    let maxReadSize: UInt32
+    private(set) var isHealthy: Bool = true
 
     init(config: SMBConfig, relativePath: String) throws {
         guard let smb = smb2_init_context() else {
@@ -100,34 +101,168 @@ final class SMBReadHandle {
     }
 
     func pread(offset: UInt64, length: Int) throws -> Data {
-        guard let ctx, let fh, length > 0 else { return Data() }
-        var result = Data()
-        result.reserveCapacity(length)
+        guard let ctx, let fh, length > 0, isHealthy else { return Data() }
+        let fileEnd = UInt64(max(0, fileSize))
+        guard offset < fileEnd else { return Data() }
+        let clampedLen = Int(min(UInt64(length), fileEnd - offset))
+        guard clampedLen > 0 else { return Data() }
 
-        var currentOffset = offset
-        var remaining = length
-        var chunk = [UInt8](repeating: 0, count: min(length, Int(maxReadSize)))
-
-        while remaining > 0 {
-            let toRead = UInt32(min(remaining, chunk.count))
-            let bytesRead: Int32 = chunk.withUnsafeMutableBytes { rawBuf in
-                guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                    return -1
-                }
-                return smb2_pread(ctx, fh, base, toRead, currentOffset)
-            }
-            if bytesRead < 0 {
-                throw SMBError.readFailed(SMBClient.lastError(ctx))
-            }
-            if bytesRead == 0 {
-                break
-            }
-            result.append(contentsOf: chunk[0..<Int(bytesRead)])
-            currentOffset += UInt64(bytesRead)
-            remaining -= Int(bytesRead)
+        let sliceLimit = max(65_536, Int(maxReadSize))
+        // Fast path: single SMB2 PDU fits in one request
+        if clampedLen <= sliceLimit {
+            return try preadSingle(ctx: ctx, fh: fh, offset: offset, length: clampedLen)
         }
 
-        return result
+        // High-throughput multi-credit pipelined async read (up to 4 concurrent SMB2 READs in flight!)
+        return try preadPipelined(ctx: ctx, fh: fh, offset: offset, length: clampedLen, sliceSize: sliceLimit)
+    }
+
+    private func preadSingle(ctx: OpaquePointer, fh: OpaquePointer, offset: UInt64, length: Int) throws -> Data {
+        var chunk = [UInt8](repeating: 0, count: length)
+        let bytesRead: Int32 = chunk.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return -1
+            }
+            return smb2_pread(ctx, fh, base, UInt32(length), offset)
+        }
+        if bytesRead < 0 {
+            isHealthy = false
+            throw SMBError.readFailed(SMBClient.lastError(ctx))
+        }
+        return Data(chunk[0..<Int(bytesRead)])
+    }
+
+    private final class AsyncPipelineState {
+        var results: [Int32]
+        var inFlight: Int = 0
+        var firstError: Int32 = 0
+
+        init(sliceCount: Int) {
+            self.results = Array(repeating: -1, count: sliceCount)
+        }
+    }
+
+    private final class SliceCallbackBox {
+        let state: AsyncPipelineState
+        let index: Int
+        init(state: AsyncPipelineState, index: Int) {
+            self.state = state
+            self.index = index
+        }
+    }
+
+    private func preadPipelined(
+        ctx: OpaquePointer,
+        fh: OpaquePointer,
+        offset: UInt64,
+        length: Int,
+        sliceSize: Int
+    ) throws -> Data {
+        let sliceCount = (length + sliceSize - 1) / sliceSize
+        let maxInFlight = 4
+        var buffer = [UInt8](repeating: 0, count: length)
+        let state = AsyncPipelineState(sliceCount: sliceCount)
+
+        var serviceError: SMBError?
+
+        buffer.withUnsafeMutableBytes { rawBuf in
+            guard let basePtr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                serviceError = SMBError.readFailed("内存缓冲区初始化失败")
+                return
+            }
+
+            var nextSlice = 0
+
+            func enqueueUpToWindow() -> Bool {
+                while state.inFlight < maxInFlight && nextSlice < sliceCount && state.firstError == 0 {
+                    let idx = nextSlice
+                    let relOff = idx * sliceSize
+                    let count = min(sliceSize, length - relOff)
+                    let fileOff = offset + UInt64(relOff)
+                    let tag = SliceCallbackBox(state: state, index: idx)
+                    let opaqueTag = Unmanaged.passRetained(tag).toOpaque()
+
+                    let rc = smb2_pread_async(
+                        ctx,
+                        fh,
+                        basePtr.advanced(by: relOff),
+                        UInt32(count),
+                        fileOff,
+                        { _, status, _, cbData in
+                            guard let cbData else { return }
+                            let box = Unmanaged<SliceCallbackBox>.fromOpaque(cbData).takeRetainedValue()
+                            box.state.inFlight -= 1
+                            box.state.results[box.index] = status
+                            if status < 0 && box.state.firstError == 0 {
+                                box.state.firstError = status
+                            }
+                        },
+                        opaqueTag
+                    )
+                    if rc != 0 {
+                        Unmanaged<SliceCallbackBox>.fromOpaque(opaqueTag).release()
+                        isHealthy = false
+                        serviceError = SMBError.readFailed(SMBClient.lastError(ctx))
+                        return false
+                    }
+                    state.inFlight += 1
+                    nextSlice += 1
+                }
+                return true
+            }
+
+            if !enqueueUpToWindow() {
+                return
+            }
+
+            while state.inFlight > 0 {
+                let fd = smb2_get_fd(ctx)
+                if fd < 0 {
+                    isHealthy = false
+                    serviceError = SMBError.readFailed("SMB2 连接已断开")
+                    return
+                }
+                var pfd = pollfd(fd: fd, events: Int16(smb2_which_events(ctx)), revents: 0)
+                let prc = Darwin.poll(&pfd, 1, 15_000)
+                if prc < 0 {
+                    if errno == EINTR { continue }
+                    isHealthy = false
+                    serviceError = SMBError.readFailed("SMB2 poll 错误 (errno=\(errno))")
+                    return
+                }
+                if prc == 0 {
+                    isHealthy = false
+                    serviceError = SMBError.readFailed("SMB2 读取超时")
+                    return
+                }
+                if smb2_service(ctx, Int32(pfd.revents)) < 0 {
+                    isHealthy = false
+                    serviceError = SMBError.readFailed(SMBClient.lastError(ctx))
+                    return
+                }
+                if state.firstError == 0 {
+                    if !enqueueUpToWindow() { return }
+                }
+            }
+        }
+
+        if let serviceError {
+            throw serviceError
+        }
+        if state.firstError < 0 {
+            isHealthy = false
+            throw SMBError.readFailed(SMBClient.lastError(ctx))
+        }
+
+        var totalBytes = 0
+        for idx in 0..<sliceCount {
+            let r = Int(state.results[idx])
+            if r <= 0 { break }
+            totalBytes += r
+            let expected = min(sliceSize, length - idx * sliceSize)
+            if r < expected { break }
+        }
+        return Data(buffer[0..<totalBytes])
     }
 
     func close() {
