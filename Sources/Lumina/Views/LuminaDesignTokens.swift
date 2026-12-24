@@ -1,8 +1,89 @@
 import SwiftUI
 import AppKit
 
-/// Forces macOS native `.overlay` floating scrollbars (slim translucent pill by default, smoothly expands on hover,
-/// zero opaque legacy gutter even when an external mouse is plugged in).
+/// Custom zero-track overlay NSScroller matching Antigravity's sleek scrollbar:
+/// - Idle: slim 4.5pt rounded pill in muted translucent gray (`white 0.26`), zero background track/gutter.
+/// - Hover / Drag: widens cleanly to 8.5pt (`white 0.40`) and shrinks back immediately on mouse exit.
+private final class LuminaSlimScroller: NSScroller {
+    private var isHovered = false
+    private var isDraggingThumb = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isDraggingThumb = true
+        needsDisplay = true
+        super.mouseDown(with: event)
+        isDraggingThumb = false
+        // Re-check if pointer is still inside after drag ends
+        if let win = window {
+            let pt = convert(win.mouseLocationOutsideOfEventStream, from: nil)
+            isHovered = bounds.contains(pt)
+        } else {
+            isHovered = false
+        }
+        needsDisplay = true
+    }
+
+    /// Never paint any opaque legacy track/gutter behind the knob.
+    override func draw(_ dirtyRect: NSRect) {
+        drawKnob()
+    }
+
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {
+        // Intentionally empty: zero background track or border line.
+    }
+
+    override func drawKnob() {
+        let knobRect = rect(for: .knob)
+        guard knobRect.height > 4, knobRect.width > 0 else { return }
+
+        let expanded = isHovered || isDraggingThumb
+        let targetWidth: CGFloat = expanded ? 8.5 : 4.5
+        let rightInset: CGFloat = expanded ? 2.5 : 3.5
+        let verticalInset: CGFloat = 2.0
+
+        let pillHeight = max(24, knobRect.height - verticalInset * 2)
+        let pillX = bounds.maxX - rightInset - targetWidth
+        let pillY = knobRect.minY + verticalInset
+        let pillRect = NSRect(x: pillX, y: pillY, width: targetWidth, height: pillHeight)
+
+        let alpha: CGFloat = isDraggingThumb ? 0.48 : (isHovered ? 0.38 : 0.25)
+        NSColor(white: 1.0, alpha: alpha).setFill()
+        NSBezierPath(roundedRect: pillRect, xRadius: targetWidth / 2, yRadius: targetWidth / 2).fill()
+    }
+}
+
+/// Installs `LuminaSlimScroller` on every `NSScrollView` in the current window/sheet and enforces
+/// `.overlay` style even when an external mouse is connected.
 private struct OverlayScrollbarEnforcer: NSViewRepresentable {
     final class Coordinator {
         weak var hostView: NSView?
@@ -39,7 +120,11 @@ private struct OverlayScrollbarEnforcer: NSViewRepresentable {
                 sv.scrollerStyle = .overlay
             }
             sv.autohidesScrollers = true
-            sv.scrollerKnobStyle = .light
+            if sv.hasVerticalScroller, !(sv.verticalScroller is LuminaSlimScroller) {
+                let slim = LuminaSlimScroller(frame: sv.verticalScroller?.frame ?? .zero)
+                slim.scrollerStyle = .overlay
+                sv.verticalScroller = slim
+            }
         }
 
         private static func applyOverlayRecursively(in view: NSView) {

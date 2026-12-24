@@ -419,7 +419,7 @@
   .content::-webkit-scrollbar-thumb,
   .sidebar::-webkit-scrollbar-thumb,
   .as-scroll::-webkit-scrollbar-thumb {
-    background-color: rgba(255,255,255,0.20);
+    background-color: rgba(255,255,255,0.25);
     border-radius: 99px;
     border: 4px solid transparent;
     background-clip: padding-box;
