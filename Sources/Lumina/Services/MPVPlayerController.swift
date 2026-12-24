@@ -540,15 +540,16 @@ final class MPVPlayerController: ObservableObject {
         guard mpv != nil, !isShuttingDown else { return }
         pendingResumeAfterLoad = startPosition
         if isTranscodedStream {
-            // Hard-cap rolling transcode RAM window (~90s forward + ~30s backward <= 128 MB RAM).
-            // Kernel pipe backpressure automatically pauses ffmpeg once window is full.
-            setProperty("demuxer-readahead-secs", "90")
-            setProperty("demuxer-max-bytes", "96MiB")
-            setProperty("demuxer-max-back-bytes", "32MiB")
+            // Hard-cap rolling transcode RAM window: 384 MiB forward + 128 MiB backward = 512 MiB max
+            // (holds ~2 min ahead + ~40s back even at 4K 25 Mbps, and caps at 180s for lower bitrates).
+            // Kernel pipe backpressure automatically pauses ffmpeg once the window is full.
+            setProperty("demuxer-readahead-secs", "180")
+            setProperty("demuxer-max-bytes", "384MiB")
+            setProperty("demuxer-max-back-bytes", "128MiB")
         } else {
             setProperty("demuxer-readahead-secs", bufferPreset.readaheadSecs)
             setProperty("demuxer-max-bytes", bufferPreset.rawValue)
-            setProperty("demuxer-max-back-bytes", "40MiB")
+            setProperty("demuxer-max-back-bytes", "128MiB")
         }
         setProperty("start", "0")
         runCommand(["loadfile", url, "replace"])
