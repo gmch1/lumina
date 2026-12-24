@@ -133,6 +133,16 @@ final class SubtitleAndLibraryTypeTests: XCTestCase {
         XCTAssertEqual(nestedListing.folders.count, 1)
         XCTAssertEqual(nestedListing.folders[0].name, "美食")
         XCTAssertEqual(nestedListing.folders[0].coverThumbnailPath, "/tmp/ramen.jpg")
+        XCTAssertNotNil(nestedListing.folders[0].singleItem, "Single-file folder with no subfolders should expose singleItem for direct play")
+        XCTAssertEqual(nestedListing.folders[0].singleItem?.fileName, "拉面.mp4")
+
+        // Folder where all files are downloading -> isAllDownloading == true
+        var dlItem = makeItem("正在下/movie.mkv", thumb: nil)
+        dlItem.probeStatus = .downloading
+        let dlListing = MediaFolderListing.build(items: [dlItem], currentPath: "")
+        XCTAssertEqual(dlListing.folders.count, 1)
+        XCTAssertTrue(dlListing.folders[0].isAllDownloading)
+        XCTAssertEqual(dlListing.folders[0].downloadingCount, 1)
     }
 
     func testDownloadCompletenessDetectorCompanionAndZeroHoleSampling() {

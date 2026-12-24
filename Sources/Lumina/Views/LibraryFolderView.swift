@@ -1,15 +1,21 @@
 import SwiftUI
 
 /// Represents a virtual subfolder derived from indexed `MediaItem.relativePath` entries.
-/// Uses the first sorted media file's thumbnail inside this folder (recursively) as its cover image.
+/// - Uses the first sorted media file's thumbnail inside this folder (recursively) as its cover image.
+/// - Tracks `singleItem` when the folder contains exactly 1 file and 0 subfolders so clicking plays directly.
+/// - Tracks `downloadingCount` so folders whose files are downloading display a clear orange status badge.
 struct MediaFolderEntry: Identifiable, Hashable {
     let path: String
     let name: String
     let itemCount: Int
     let subfolderCount: Int
+    let downloadingCount: Int
     let coverThumbnailPath: String?
+    let singleItem: MediaItem?
 
     var id: String { path }
+    var isAllDownloading: Bool { itemCount > 0 && downloadingCount >= itemCount }
+    var hasPartialDownloading: Bool { downloadingCount > 0 && downloadingCount < itemCount }
 }
 
 struct MediaFolderListing {
@@ -53,14 +59,20 @@ struct MediaFolderListing {
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             .map { folderPath in
                 let list = folderItemsMap[folderPath] ?? []
+                let subCount = folderSubdirsMap[folderPath]?.count ?? 0
                 let name = (folderPath as NSString).lastPathComponent
-                let firstCover = list.first(where: { $0.thumbnailPath != nil })?.thumbnailPath
+                let firstCover = list.first(where: { $0.thumbnailPath != nil && !$0.isIncompleteDownload })?.thumbnailPath
+                    ?? list.first(where: { $0.thumbnailPath != nil })?.thumbnailPath
+                let dlCount = list.filter(\.isIncompleteDownload).count
+                let single = (list.count == 1 && subCount == 0) ? list.first : nil
                 return MediaFolderEntry(
                     path: folderPath,
                     name: name,
                     itemCount: list.count,
-                    subfolderCount: folderSubdirsMap[folderPath]?.count ?? 0,
-                    coverThumbnailPath: firstCover
+                    subfolderCount: subCount,
+                    downloadingCount: dlCount,
+                    coverThumbnailPath: firstCover,
+                    singleItem: single
                 )
             }
 
@@ -69,15 +81,22 @@ struct MediaFolderListing {
 }
 
 /// 16:9 widescreen folder card whose cover is automatically rendered from its first media file.
+/// - Single-file folders (no subfolders) play directly on click when `onPlaySingleItem` is provided.
+/// - Folders with downloading files display an orange `下载中` status pill.
 struct FolderCardView: View {
     let folder: MediaFolderEntry
     let onOpen: () -> Void
+    var onPlaySingleItem: ((MediaItem) -> Void)? = nil
     @State private var isHovered = false
+    @State private var confirmPlayIncomplete = false
+
+    private var canDirectPlaySingle: Bool {
+        folder.singleItem != nil && onPlaySingleItem != nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(spacing: 0) {
-                // Subtle stacked folder tab edge
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(.white.opacity(isHovered ? 0.20 : 0.11))
                     .frame(height: 5)
@@ -97,9 +116,9 @@ struct FolderCardView: View {
                             endPoint: .bottomTrailing
                         )
                         .overlay {
-                            Image(systemName: "folder.fill")
+                            Image(systemName: folder.isAllDownloading ? "arrow.down.circle" : "folder.fill")
                                 .font(.system(size: 32, weight: .light))
-                                .foregroundStyle(.white.opacity(0.28))
+                                .foregroundStyle(folder.isAllDownloading ? Color.orange.opacity(0.6) : .white.opacity(0.28))
                         }
                     }
 
@@ -109,28 +128,74 @@ struct FolderCardView: View {
                         endPoint: .bottom
                     )
 
+                    if isHovered && canDirectPlaySingle && folder.singleItem?.mediaKind != .photo {
+                        ZStack {
+                            Circle()
+                                .fill(.ultraThinMaterial)
+                                .frame(width: 44, height: 44)
+                                .overlay(Circle().stroke(.white.opacity(0.38), lineWidth: 1))
+                            Image(systemName: "play.fill")
+                                .font(.system(size: LuminaUI.Icon.sm + 2, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .offset(x: 1.5)
+                        }
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                    }
+
                     VStack {
-                        HStack {
-                            HStack(spacing: 4) {
-                                Image(systemName: "folder.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text("文件夹")
-                                    .font(LuminaUI.Font.micro)
+                        HStack(spacing: 5) {
+                            if folder.isAllDownloading {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text("下载中")
+                                        .font(LuminaUI.Font.micro)
+                                }
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.95), in: Capsule())
+                            } else {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "folder.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text("文件夹")
+                                        .font(LuminaUI.Font.micro)
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(.black.opacity(0.58), in: Capsule())
+                                .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.6))
+
+                                if folder.hasPartialDownloading {
+                                    Text("下载中 \(folder.downloadingCount)/\(folder.itemCount)")
+                                        .font(LuminaUI.Font.micro.monospacedDigit())
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Color.orange.opacity(0.92), in: Capsule())
+                                }
                             }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(.black.opacity(0.58), in: Capsule())
-                            .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.6))
 
                             Spacer()
 
-                            Text("\(folder.itemCount) 项")
-                                .font(LuminaUI.Font.micro.monospacedDigit())
-                                .foregroundStyle(.white.opacity(0.92))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(.black.opacity(0.62), in: Capsule())
+                            if let single = folder.singleItem, !single.formattedDuration.isEmpty {
+                                Text(single.formattedDuration)
+                                    .font(LuminaUI.Font.micro.monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(.black.opacity(0.62), in: Capsule())
+                            } else {
+                                Text("\(folder.itemCount) 项")
+                                    .font(LuminaUI.Font.micro.monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(.black.opacity(0.62), in: Capsule())
+                            }
                         }
                         .padding(9)
 
@@ -150,20 +215,57 @@ struct FolderCardView: View {
             .animation(.spring(response: 0.25, dampingFraction: 0.82), value: isHovered)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(folder.name)
+                Text(folder.singleItem?.title ?? folder.name)
                     .font(LuminaUI.Font.cardTitle)
                     .foregroundStyle(.white.opacity(0.95))
                     .lineLimit(1)
-                Text(folder.subfolderCount > 0 ? "\(folder.subfolderCount) 个子文件夹 · \(folder.itemCount) 个文件" : "共 \(folder.itemCount) 个文件")
-                    .font(LuminaUI.Font.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if folder.isAllDownloading {
+                    Text(folder.itemCount == 1 ? "下载未完成" : "全部文件下载中（共 \(folder.itemCount) 项）")
+                        .font(LuminaUI.Font.caption)
+                        .foregroundStyle(Color.orange.opacity(0.9))
+                        .lineLimit(1)
+                } else if folder.hasPartialDownloading {
+                    Text("共 \(folder.itemCount) 个文件 · \(folder.downloadingCount) 个下载中")
+                        .font(LuminaUI.Font.caption)
+                        .foregroundStyle(Color.orange.opacity(0.85))
+                        .lineLimit(1)
+                } else if let single = folder.singleItem {
+                    Text([single.year.map(String.init), single.resolutionBadge, single.videoCodec, "点击直接播放"].compactMap { $0 }.joined(separator: " · "))
+                        .font(LuminaUI.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else {
+                    Text(folder.subfolderCount > 0 ? "\(folder.subfolderCount) 个子文件夹 · \(folder.itemCount) 个文件" : "共 \(folder.itemCount) 个文件")
+                        .font(LuminaUI.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             .padding(.horizontal, 2)
         }
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
-        .onTapGesture { onOpen() }
+        .onTapGesture {
+            if let single = folder.singleItem, let onPlaySingleItem {
+                if single.isIncompleteDownload {
+                    confirmPlayIncomplete = true
+                } else {
+                    onPlaySingleItem(single)
+                }
+            } else {
+                onOpen()
+            }
+        }
+        .confirmationDialog("该视频可能尚未下载完成", isPresented: $confirmPlayIncomplete) {
+            Button("仍要尝试播放") {
+                if let single = folder.singleItem {
+                    onPlaySingleItem?(single)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("检测到该文件仍在下载中或存在未写入数据块，播放可能中断或无法打开。下载完成后点刷新即可自动生成封面。")
+        }
     }
 }
 
@@ -397,9 +499,17 @@ struct LibrarySourceView: View {
                             spacing: 24
                         ) {
                             ForEach(listing.folders) { folder in
-                                FolderCardView(folder: folder) {
-                                    currentFolderPath = folder.path
-                                }
+                                FolderCardView(
+                                    folder: folder,
+                                    onOpen: { currentFolderPath = folder.path },
+                                    onPlaySingleItem: { single in
+                                        if single.mediaKind == .photo {
+                                            onOpenPhoto(single, allPhotos)
+                                        } else {
+                                            onPlay(single, false)
+                                        }
+                                    }
+                                )
                             }
                         }
                         .padding(.horizontal, 28)
@@ -550,9 +660,11 @@ struct MediaCollectionBrowseView: View {
                             spacing: 24
                         ) {
                             ForEach(listing.folders) { folder in
-                                FolderCardView(folder: folder) {
-                                    currentFolderPath = folder.path
-                                }
+                                FolderCardView(
+                                    folder: folder,
+                                    onOpen: { currentFolderPath = folder.path },
+                                    onPlaySingleItem: { single in onPlay(single, false) }
+                                )
                             }
                         }
                         .padding(.horizontal, 28)
@@ -674,9 +786,17 @@ struct AllFoldersBrowseView: View {
                             spacing: 24
                         ) {
                             ForEach(listing.folders) { folder in
-                                FolderCardView(folder: folder) {
-                                    currentFolderPath = folder.path
-                                }
+                                FolderCardView(
+                                    folder: folder,
+                                    onOpen: { currentFolderPath = folder.path },
+                                    onPlaySingleItem: { single in
+                                        if single.mediaKind == .photo {
+                                            onOpenPhoto(single, photos)
+                                        } else {
+                                            onPlay(single, false)
+                                        }
+                                    }
+                                )
                             }
                         }
                         .padding(.horizontal, 28)
@@ -728,12 +848,15 @@ struct AllFoldersBrowseView: View {
                         ForEach(library.sources) { src in
                             let srcItems = library.items(for: src.id)
                             let rootListing = MediaFolderListing.build(items: srcItems, currentPath: "")
+                            let dlCount = srcItems.filter(\.isIncompleteDownload).count
                             let entry = MediaFolderEntry(
                                 path: src.id.uuidString,
                                 name: src.name,
                                 itemCount: srcItems.count,
                                 subfolderCount: rootListing.folders.count,
-                                coverThumbnailPath: library.representativeThumbnailPath(for: src.id)
+                                downloadingCount: dlCount,
+                                coverThumbnailPath: library.representativeThumbnailPath(for: src.id),
+                                singleItem: nil
                             )
                             FolderCardView(folder: entry) {
                                 selectedSourceId = src.id

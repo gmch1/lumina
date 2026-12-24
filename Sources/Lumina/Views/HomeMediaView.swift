@@ -102,9 +102,17 @@ struct HomeMediaView: View {
                             spacing: 20
                         ) {
                             ForEach(listing.folders) { folder in
-                                FolderCardView(folder: folder) {
-                                    currentFolderPath = folder.path
-                                }
+                                FolderCardView(
+                                    folder: folder,
+                                    onOpen: { currentFolderPath = folder.path },
+                                    onPlaySingleItem: { single in
+                                        if single.mediaKind == .photo {
+                                            onOpenPhoto(single, allPhotos)
+                                        } else {
+                                            onPlayVideo(single)
+                                        }
+                                    }
+                                )
                             }
                         }
                         .padding(.horizontal, 28)

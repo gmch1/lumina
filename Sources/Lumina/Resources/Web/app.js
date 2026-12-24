@@ -400,37 +400,78 @@
 
     const folders = [...folderMap.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map(path => {
       const list = folderMap.get(path) || [];
-      const firstCover = list.find(i => i.thumbUrl)?.thumbUrl || '';
+      const subCount = subdirMap.get(path)?.size || 0;
+      const dlCount = list.filter(i => i.isDownloading).length;
+      const firstCover = list.find(i => i.thumbUrl && !i.isDownloading)?.thumbUrl || list.find(i => i.thumbUrl)?.thumbUrl || '';
       const segs = path.split('/');
+      const singleItem = (list.length === 1 && subCount === 0) ? list[0] : null;
       return {
         path,
         name: segs[segs.length - 1],
         itemCount: list.length,
-        subfolderCount: subdirMap.get(path)?.size || 0,
-        coverUrl: firstCover
+        subfolderCount: subCount,
+        downloadingCount: dlCount,
+        coverUrl: firstCover,
+        singleItem
       };
     });
     return { folders, files };
   }
 
   function folderCardHTML(folder, scope) {
-    const sub = folder.subfolderCount > 0 ? `${folder.subfolderCount} 个子文件夹 · ${folder.itemCount} 个文件` : `共 ${folder.itemCount} 个文件`;
+    const isAllDl = folder.itemCount > 0 && (folder.downloadingCount || 0) >= folder.itemCount;
+    const isPartialDl = (folder.downloadingCount || 0) > 0 && folder.downloadingCount < folder.itemCount;
+    const single = folder.singleItem || null;
+
+    // Single-file folders (no subfolders) play directly on click!
+    const dataAttrs = single
+      ? `data-play-id="${single.id}" data-kind="${single.mediaKind}"`
+      : `data-folder-path="${esc(folder.path)}" data-folder-scope="${scope}"`;
+
+    let leftBadge = '';
+    if (isAllDl) {
+      leftBadge = `<span class="pill downloading">下载中</span>`;
+    } else {
+      leftBadge = `<span class="folder-badge"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>文件夹</span>`;
+      if (isPartialDl) {
+        leftBadge += `<span class="pill downloading">下载中 ${folder.downloadingCount}/${folder.itemCount}</span>`;
+      }
+    }
+
+    const rightBadge = (single && single.formattedDuration)
+      ? `<span class="dur-pill">${esc(single.formattedDuration)}</span>`
+      : `<span class="dur-pill">${folder.itemCount} 项</span>`;
+
+    const playHover = (single && single.mediaKind !== 'photo')
+      ? `<div class="play-hover"><div class="play-circle"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div></div>`
+      : '';
+
+    const titleText = single ? single.title : folder.name;
+    let subText = '';
+    let subStyle = '';
+    if (isAllDl) {
+      subText = folder.itemCount === 1 ? '下载未完成' : `全部文件下载中（共 ${folder.itemCount} 项）`;
+      subStyle = 'style="color:#f59e0b;"';
+    } else if (isPartialDl) {
+      subText = `共 ${folder.itemCount} 个文件 · ${folder.downloadingCount} 个下载中`;
+      subStyle = 'style="color:#f59e0b;"';
+    } else if (single) {
+      subText = [single.year, single.resolutionBadge, single.videoCodec, '点击直接播放'].filter(Boolean).join(' · ');
+    } else {
+      subText = folder.subfolderCount > 0 ? `${folder.subfolderCount} 个子文件夹 · ${folder.itemCount} 个文件` : `共 ${folder.itemCount} 个文件`;
+    }
+
     return `
-      <div class="card" data-folder-path="${esc(folder.path)}" data-folder-scope="${scope}">
+      <div class="card" ${dataAttrs}>
         <div class="folder-tab-edge"></div>
         <div class="card-thumb ${folder.coverUrl ? '' : 'img-ready'}">
           ${folder.coverUrl ? `<img src="${folder.coverUrl}" loading="lazy" alt="" onload="this.classList.add('loaded');this.parentElement.classList.add('img-ready')" onerror="this.parentElement.classList.add('img-ready')" />` : ''}
           <div class="card-vignette"></div>
-          <div class="card-top">
-            <span class="folder-badge">
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>
-              文件夹
-            </span>
-            <span class="dur-pill">${folder.itemCount} 项</span>
-          </div>
+          <div class="card-top"><div style="display:flex;align-items:center;gap:5px;">${leftBadge}</div>${rightBadge}</div>
+          ${playHover}
         </div>
-        <div class="card-title">${esc(folder.name)}</div>
-        <div class="card-sub">${esc(sub)}</div>
+        <div class="card-title">${esc(titleText)}</div>
+        <div class="card-sub" ${subStyle}>${esc(subText)}</div>
       </div>
     `;
   }
@@ -677,7 +718,9 @@
             name: src.name,
             itemCount: srcItems.length,
             subfolderCount: sub.folders.length,
-            coverUrl: src.thumbUrl || ''
+            downloadingCount: srcItems.filter(i => i.isDownloading).length,
+            coverUrl: src.thumbUrl || '',
+            singleItem: null
           };
         });
         container.innerHTML = `<div class="grid">${rootFolders.map(f => folderCardHTML(f, 'allFoldersRoot')).join('')}</div>`;
