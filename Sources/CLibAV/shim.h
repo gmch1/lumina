@@ -57,7 +57,7 @@ static inline int lumina_av_rotation_degrees(const AVStream *st, const AVFrame *
     int32_t matrix[9];
     memcpy(matrix, rawMatrix, sizeof(matrix));
     double ccw = av_display_rotation_get(matrix);
-    if (isnan(ccw)) {
+    if (!isfinite(ccw)) {
         return 0;
     }
     int cw = (((int)llround(-ccw)) % 360 + 360) % 360;

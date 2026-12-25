@@ -1858,6 +1858,7 @@
     if (!state.isTranscoded || isTargetInVideoBuffer(clamped)) {
       clearTimeout(seekDebounceTimer);
       pendingSeekTarget = null;
+      $('seekBlurBackdrop').onload = null;
       $('seekBlurBackdrop').classList.remove('show');
       videoEl.currentTime = state.isTranscoded ? Math.max(0, clamped - state.streamOffset) : clamped;
       return;
@@ -1953,6 +1954,7 @@
     $('autoplayGate').classList.remove('show');
     $('playerErrorGate').classList.remove('show');
     $('playerLoading').classList.remove('show');
+    $('seekBlurBackdrop').onload = null;
     $('seekBlurBackdrop').classList.remove('show');
     $('playPauseBtn').innerHTML = ICON_PAUSE;
     revealHUD();
@@ -2138,6 +2140,7 @@
     touchScrubSec = updateSeekPreviewAtClientX(e.touches[0].clientX);
   }, { passive: false });
   $('seekbarWrap').addEventListener('touchend', (e) => {
+    clearTimeout(previewDebounceTimer);
     $('seekbarWrap').classList.remove('scrubbing');
     $('seekbarPreview').classList.remove('loading');
     if (touchScrubSec !== null) {
@@ -2149,6 +2152,7 @@
     }
   });
   $('seekbarWrap').addEventListener('touchcancel', () => {
+    clearTimeout(previewDebounceTimer);
     $('seekbarWrap').classList.remove('scrubbing');
     $('seekbarPreview').classList.remove('loading');
     touchScrubSec = null;

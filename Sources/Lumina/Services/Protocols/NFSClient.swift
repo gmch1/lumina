@@ -118,7 +118,7 @@ final class NFSReadHandle {
         let clampedLen = Int(min(UInt64(length), fileEnd - offset))
         guard clampedLen > 0 else { return Data() }
 
-        let sliceLimit = max(65_536, maxReadSize)
+        let sliceLimit = max(4096, maxReadSize)
         if clampedLen <= sliceLimit {
             var chunk = [UInt8](repeating: 0, count: clampedLen)
             let bytesRead: Int32 = chunk.withUnsafeMutableBytes { rawBuf in

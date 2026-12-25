@@ -38,6 +38,7 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
     private let cancelBox = AVCancelBox()
     private var isClosed = false
     private var idleEvictWorkItem: DispatchWorkItem?
+    private var idleEvictToken: UInt64 = 0
     private let idleTimeout: TimeInterval
 
     // Exclusively owned & mutated on `serialQueue`
@@ -76,6 +77,7 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
             stateLock.unlock()
             return nil
         }
+        idleEvictToken &+= 1
         idleEvictWorkItem?.cancel()
         idleEvictWorkItem = nil
         stateLock.unlock()
@@ -102,6 +104,7 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
             return
         }
         isClosed = true
+        idleEvictToken &+= 1
         idleEvictWorkItem?.cancel()
         idleEvictWorkItem = nil
         stateLock.unlock()
@@ -121,19 +124,19 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
             return
         }
         idleEvictWorkItem?.cancel()
-        var workRef: DispatchWorkItem?
+        idleEvictToken &+= 1
+        let expectedToken = idleEvictToken
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            // Already executing on `serialQueue` — check we weren't superseded by a newer `extractFrameSync`!
+            // Already executing on `serialQueue` — value-type token avoids strong DispatchWorkItem self-cycle!
             self.stateLock.lock()
-            let stillCurrent = (!self.isClosed && self.idleEvictWorkItem === workRef)
+            let stillCurrent = (!self.isClosed && self.idleEvictToken == expectedToken)
             if stillCurrent { self.idleEvictWorkItem = nil }
             self.stateLock.unlock()
             guard stillCurrent else { return }
             self.teardownOnSerialQueue()
             self.failedOpenUntil = 0
         }
-        workRef = work
         idleEvictWorkItem = work
         stateLock.unlock()
         serialQueue.asyncAfter(deadline: .now() + idleTimeout, execute: work)
@@ -351,20 +354,23 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
         let srcFmt = AVPixelFormat(rawValue: srcFrame.pointee.format)
         guard srcW > 0, srcH > 0, srcFmt != AV_PIX_FMT_NONE else { return nil }
 
-        // Apply non-square Sample Aspect Ratio (SAR) if present on anamorphic streams
+        // Apply non-square Sample Aspect Ratio (SAR) clamped to sane range [0.25, 4.0] to prevent corrupt-header OOM
         let frameSAR = srcFrame.pointee.sample_aspect_ratio
         let streamSAR = stream.pointee.sample_aspect_ratio
         let sarNum = frameSAR.num > 0 ? frameSAR.num : (streamSAR.num > 0 ? streamSAR.num : 1)
         let sarDen = frameSAR.den > 0 ? frameSAR.den : (streamSAR.den > 0 ? streamSAR.den : 1)
-        let displaySrcW = (sarNum != sarDen && sarNum > 0 && sarDen > 0)
-            ? max(2, Int((Double(srcW) * Double(sarNum) / Double(sarDen)).rounded()))
+        let sarRatio: Double = (sarNum != sarDen && sarNum > 0 && sarDen > 0)
+            ? min(4.0, max(0.25, Double(sarNum) / Double(sarDen)))
+            : 1.0
+        let displaySrcW = sarRatio != 1.0
+            ? max(2, Int((Double(srcW) * sarRatio).rounded()))
             : srcW
 
         let isQuarterTurn = (rotationCW == 90 || rotationCW == 270)
-        let targetMaxPreRotate = isQuarterTurn ? max(maxWidth, Int((Double(maxWidth) * Double(displaySrcW) / Double(max(1, srcH))).rounded())) : maxWidth
+        let maxSideCap = maxWidth * 4
 
-        let dstW: Int
-        let dstH: Int
+        var dstW: Int
+        var dstH: Int
         if isQuarterTurn {
             // For rotated portrait video, cap the post-rotation width (`srcH`) at `maxWidth`
             if srcH > maxWidth {
@@ -375,13 +381,18 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
                 dstW = max(2, displaySrcW & ~1)
                 dstH = max(2, srcH & ~1)
             }
-        } else if displaySrcW > targetMaxPreRotate {
-            dstW = max(2, targetMaxPreRotate & ~1)
+        } else if displaySrcW > maxWidth {
+            dstW = max(2, maxWidth & ~1)
             let scaledH = Int((Double(srcH) * Double(dstW) / Double(displaySrcW)).rounded())
             dstH = max(2, scaledH & ~1)
         } else {
             dstW = max(2, displaySrcW & ~1)
             dstH = max(2, srcH & ~1)
+        }
+        if dstW > maxSideCap || dstH > maxSideCap {
+            let scale = Double(maxSideCap) / Double(max(dstW, dstH))
+            dstW = max(2, Int((Double(dstW) * scale).rounded()) & ~1)
+            dstH = max(2, Int((Double(dstH) * scale).rounded()) & ~1)
         }
 
         guard let sws = sws_getCachedContext(
@@ -497,33 +508,32 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
         var out = [UInt8](repeating: 0, count: outStride * outH)
         source.withUnsafeBytes { srcRaw in
             out.withUnsafeMutableBytes { dstRaw in
-                guard let sBase = srcRaw.baseAddress?.assumingMemoryBound(to: UInt32.self),
-                      let dBase = dstRaw.baseAddress?.assumingMemoryBound(to: UInt32.self) else { return }
-                let sRowPixels = srcStride / 4
-                let dRowPixels = outW
                 switch clockwiseDegrees {
                 case 90:
                     for y in 0..<height {
-                        let sRow = y * sRowPixels
-                        let dx = height - 1 - y
+                        let sRowBytes = y * srcStride
+                        let dxBytes = (height - 1 - y) * 4
                         for x in 0..<width {
-                            dBase[x * dRowPixels + dx] = sBase[sRow + x]
+                            let px = srcRaw.load(fromByteOffset: sRowBytes + x * 4, as: UInt32.self)
+                            dstRaw.storeBytes(of: px, toByteOffset: x * outStride + dxBytes, as: UInt32.self)
                         }
                     }
                 case 270:
                     for y in 0..<height {
-                        let sRow = y * sRowPixels
-                        let dx = y
+                        let sRowBytes = y * srcStride
+                        let dxBytes = y * 4
                         for x in 0..<width {
-                            dBase[(width - 1 - x) * dRowPixels + dx] = sBase[sRow + x]
+                            let px = srcRaw.load(fromByteOffset: sRowBytes + x * 4, as: UInt32.self)
+                            dstRaw.storeBytes(of: px, toByteOffset: (width - 1 - x) * outStride + dxBytes, as: UInt32.self)
                         }
                     }
                 default: // 180
                     for y in 0..<height {
-                        let sRow = y * sRowPixels
-                        let dRow = (height - 1 - y) * dRowPixels
+                        let sRowBytes = y * srcStride
+                        let dRowBytes = (height - 1 - y) * outStride
                         for x in 0..<width {
-                            dBase[dRow + (width - 1 - x)] = sBase[sRow + x]
+                            let px = srcRaw.load(fromByteOffset: sRowBytes + x * 4, as: UInt32.self)
+                            dstRaw.storeBytes(of: px, toByteOffset: dRowBytes + (width - 1 - x) * 4, as: UInt32.self)
                         }
                     }
                 }

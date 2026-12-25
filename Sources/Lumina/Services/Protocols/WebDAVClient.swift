@@ -498,7 +498,10 @@ enum WebDAVClient {
             sem.signal()
         }
         task.resume()
-        sem.wait()
+        if sem.wait(timeout: .now() + 35) == .timedOut {
+            task.cancel()
+            throw WebDAVError.networkError("WebDAV 请求超时")
+        }
 
         if let err = outErr {
             throw WebDAVError.networkError(err.localizedDescription)

@@ -1232,6 +1232,11 @@ final class RemoteWebServer: ObservableObject {
         }
 
         if method == "GET" && segments.count == 2 && segments[0] == "preview" {
+            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if isPriv && privateGen == nil {
+                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                return
+            }
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.item(id: itemId),
                   let src = snap.source(for: item),
@@ -1253,6 +1258,10 @@ final class RemoteWebServer: ObservableObject {
                     isPrivate: isPriv,
                     cancelPrevious: true
                 ) {
+                    if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                        self.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                        return
+                    }
                     self.sendData(connection, status: "200 OK", contentType: "image/jpeg", data: jpeg, extraHeaders: cacheHdr)
                 } else {
                     self.sendPlain(connection, status: "404 Not Found", body: "Preview unavailable")
@@ -1262,6 +1271,11 @@ final class RemoteWebServer: ObservableObject {
         }
 
         if (method == "GET" || method == "HEAD") && segments.count == 2 && segments[0] == "thumb" {
+            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if isPriv && privateGen == nil {
+                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                return
+            }
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.item(id: itemId),
                   let thumbPath = item.thumbnailPath else {
@@ -1271,6 +1285,10 @@ final class RemoteWebServer: ObservableObject {
             let cacheHdr = context.mediaCacheHeader
             // 0ms RAM hit: zero SSD reads, zero repeated AES-GCM decryptions!
             if let hit = WebThumbnailByteCache.shared.entry(forPath: thumbPath, isPrivate: isPriv) {
+                if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                    sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                    return
+                }
                 if !isPriv && Self.etagMatches(ifNoneMatch: ifNoneMatch, etag: hit.etag) {
                     sendNotModified(connection, etag: hit.etag, cacheControl: "public, max-age=86400")
                     return
@@ -1280,11 +1298,6 @@ final class RemoteWebServer: ObservableObject {
                 return
             }
             // Offload disk I/O + Private Space AES-GCM decryption off @MainActor!
-            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
-            if isPriv && privateGen == nil {
-                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
-                return
-            }
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self else { return }
                 guard let raw = try? Data(contentsOf: URL(fileURLWithPath: thumbPath)) else {
@@ -1322,6 +1335,11 @@ final class RemoteWebServer: ObservableObject {
         }
 
         if method == "GET" && segments.count == 2 && segments[0] == "photo" {
+            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if isPriv && privateGen == nil {
+                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                return
+            }
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.item(id: itemId),
                   let src = snap.source(for: item) else {
@@ -1334,6 +1352,10 @@ final class RemoteWebServer: ObservableObject {
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self else { return }
                 if let data = PhotoProbeService.loadFullPhotoData(item: item, access: access, isPrivate: isPriv) {
+                    if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                        self.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                        return
+                    }
                     self.sendData(connection, status: "200 OK", contentType: mime, data: data, extraHeaders: cacheHdr)
                 } else {
                     self.sendPlain(connection, status: "404 Not Found", body: "Failed to read photo")

@@ -200,6 +200,7 @@ final class SeekThumbnailService: @unchecked Sendable {
             sessionsToClose.append(s.session)
             avSessionsByItem.removeValue(forKey: k)
         }
+        prewarmTokens = prewarmTokens.filter { !$0.key.hasPrefix(prefix) }
         cachedBucketsByItem = cachedBucketsByItem.filter { !$0.key.hasPrefix(prefix) }
         latestInteractiveBucketByItem = latestInteractiveBucketByItem.filter { !$0.key.hasPrefix(prefix) }
         lock.unlock()
@@ -282,6 +283,8 @@ final class SeekThumbnailService: @unchecked Sendable {
     /// `CLibAV` session (~4–5 MB total sparse keyframe reads over LAN, finishes in ~1–2s on AC power).
     func prewarmTimeline(itemId: UUID, input: String, duration: Double, isPrivate: Bool) {
         guard duration >= 30, PowerStateMonitor.canRunBackgroundWorkNow else { return }
+        let privateGen: UInt64? = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+        if isPrivate && privateGen == nil { return }
         let itemKey = (isPrivate ? "prv:" : "pub:") + itemId.uuidString
         let runToken = UUID()
 
@@ -340,7 +343,16 @@ final class SeekThumbnailService: @unchecked Sendable {
                 }
 
                 if let jpeg = session.extractFrameSync(at: Double(b)) {
-                    self.storeCachedJPEG(jpeg, itemId: itemId, itemKey: itemKey, bucket: b, isPrivate: isPrivate)
+                    if let gen = privateGen {
+                        guard PrivateSpaceManager.shared.isSessionValid(generation: gen) else { break }
+                        self.storeCachedJPEG(jpeg, itemId: itemId, itemKey: itemKey, bucket: b, isPrivate: true)
+                        if !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                            self.purgePrivateCache()
+                            break
+                        }
+                    } else {
+                        self.storeCachedJPEG(jpeg, itemId: itemId, itemKey: itemKey, bucket: b, isPrivate: false)
+                    }
                 }
 
                 // Light pacing (25ms) so NAS & CPU stay 100% focused on smooth video playback
@@ -360,8 +372,14 @@ final class SeekThumbnailService: @unchecked Sendable {
         isPrivate: Bool,
         cancelPrevious: Bool = true
     ) async -> Data? {
+        let privateGen: UInt64? = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+        if isPrivate && privateGen == nil { return nil }
+
         let bucket = Self.quantizedBucket(seconds: seconds, duration: duration)
         if let hit = cachedJPEG(itemId: itemId, bucketSeconds: bucket, isPrivate: isPrivate) {
+            if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                return nil
+            }
             return hit
         }
 
@@ -394,6 +412,11 @@ final class SeekThumbnailService: @unchecked Sendable {
                     self.lock.unlock()
                 }
 
+                let isPrivateStillValid: () -> Bool = {
+                    guard let gen = privateGen else { return true }
+                    return PrivateSpaceManager.shared.isSessionValid(generation: gen)
+                }
+
                 // Skip decoding if mouse has already moved far past this bucket while waiting on queue
                 let isSuperseded: Bool = {
                     guard cancelPrevious else { return false }
@@ -406,16 +429,30 @@ final class SeekThumbnailService: @unchecked Sendable {
                 }()
 
                 let result: Data?
-                if let hit = self.cachedJPEG(itemId: itemId, bucketSeconds: bucket, isPrivate: isPrivate) {
-                    result = hit
+                if !isPrivateStillValid() {
+                    result = nil
+                } else if let hit = self.cachedJPEG(itemId: itemId, bucketSeconds: bucket, isPrivate: isPrivate) {
+                    result = isPrivateStillValid() ? hit : nil
                 } else if isSuperseded {
                     result = nil
                 } else {
                     // Primary fast path: persistent in-process CLibAV session (~30–80ms, zero fork/exec!)
                     let session = self.sessionFor(itemKey: itemKey, input: input)
                     if let fastJPEG = session.extractFrameSync(at: Double(bucket)) {
-                        self.storeCachedJPEG(fastJPEG, itemId: itemId, itemKey: itemKey, bucket: bucket, isPrivate: isPrivate)
-                        result = fastJPEG
+                        if isPrivateStillValid() {
+                            self.storeCachedJPEG(fastJPEG, itemId: itemId, itemKey: itemKey, bucket: bucket, isPrivate: isPrivate)
+                            if !isPrivateStillValid() {
+                                self.purgePrivateCache()
+                                result = nil
+                            } else {
+                                result = fastJPEG
+                            }
+                        } else {
+                            result = nil
+                        }
+                    } else if !isPrivateStillValid() {
+                        // Never spawn external ffmpeg CLI fallback if Private Space locked while CLibAV was running!
+                        result = nil
                     } else if let fallbackJPEG = self.extractFrameSync(
                         itemKey: itemKey,
                         input: Self.previewTaggedInput(input),
@@ -424,8 +461,17 @@ final class SeekThumbnailService: @unchecked Sendable {
                         maxConcurrentForItem: cancelPrevious ? 3 : 4,
                         timeoutSeconds: 8.0
                     ) {
-                        self.storeCachedJPEG(fallbackJPEG, itemId: itemId, itemKey: itemKey, bucket: bucket, isPrivate: isPrivate)
-                        result = fallbackJPEG
+                        if isPrivateStillValid() {
+                            self.storeCachedJPEG(fallbackJPEG, itemId: itemId, itemKey: itemKey, bucket: bucket, isPrivate: isPrivate)
+                            if !isPrivateStillValid() {
+                                self.purgePrivateCache()
+                                result = nil
+                            } else {
+                                result = fallbackJPEG
+                            }
+                        } else {
+                            result = nil
+                        }
                     } else {
                         result = nil
                     }

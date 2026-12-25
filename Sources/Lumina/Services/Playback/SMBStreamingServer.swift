@@ -997,7 +997,7 @@ final class SMBStreamingServer {
                 connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
                 return
             }
-            if let hit = cachedEdgeSlice(key: poolKey, isPrivate: isPrivate, start: start, endInclusive: end) {
+            if let hit = cachedEdgeSlice(key: poolKey, isPrivate: isPrivate, start: start, endInclusive: end, expectedFileSize: cachedSize) {
                 let contentLength = end - start + 1
                 var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
                 header += "Content-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
@@ -1163,24 +1163,19 @@ final class SMBStreamingServer {
             }
             header += "Connection: close\r\n\r\n"
 
-            if let hit = cachedEdgeSlice(key: poolKey, isPrivate: isPrivate, start: start, endInclusive: end, expectedFileSize: totalSize),
-               start + Int64(hit.data.count) > end {
-                releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: handle.isHealthy)
-                var resp = Data(header.utf8)
-                resp.append(hit.data)
-                connection.send(content: resp, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
-                return
-            }
-
-            // Fix cold-open double-read on `Range: bytes=0-`: if `populateEdgeCacheIfNeeded` just cached the
-            // 256 KB head prefix, emit it immediately with the HTTP headers and stream starting at `nextOffset`!
+            // Single edge-cache lookup: satisfies full RAM hit immediately, or emits 256 KB head prefix on cold-open!
             var initialPayload = Data(header.utf8)
             var streamStartOffset = start
             var initialIsFirstChunk = true
-            if let prefixHit = cachedEdgeSlice(key: poolKey, isPrivate: isPrivate, start: start, endInclusive: end, expectedFileSize: totalSize) {
-                initialPayload.append(prefixHit.data)
-                streamStartOffset = start + Int64(prefixHit.data.count)
+            if let hit = cachedEdgeSlice(key: poolKey, isPrivate: isPrivate, start: start, endInclusive: end, expectedFileSize: totalSize) {
+                initialPayload.append(hit.data)
+                streamStartOffset = start + Int64(hit.data.count)
                 initialIsFirstChunk = false
+                if streamStartOffset > end {
+                    releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: handle.isHealthy)
+                    connection.send(content: initialPayload, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+                    return
+                }
             }
 
             let cancelled = ManagedFlag()
@@ -1637,6 +1632,7 @@ final class SMBStreamingServer {
                 }
                 return (
                     readChunk: { off, len in try h.pread(offset: off, length: len) },
+                    onCancel: { h.close() },
                     onRelease: { _ in h.close() }
                 )
             }
@@ -1883,6 +1879,7 @@ final class SMBStreamingServer {
                             throw error
                         }
                     },
+                    onCancel: nil,
                     onRelease: { [weak self] healthy in
                         if let self {
                             self.releaseNFSHandle(activeHandle, key: poolKey, isPrivate: isPrivate, healthy: healthy && activeHandle.isHealthy)
@@ -2138,7 +2135,7 @@ final class SMBStreamingServer {
         rangeHeader: String?,
         connection: NWConnection,
         queue: DispatchQueue,
-        openContinuation: @escaping () -> (readChunk: (UInt64, Int) throws -> Data, onRelease: (Bool) -> Void)?
+        openContinuation: @escaping () -> (readChunk: (UInt64, Int) throws -> Data, onCancel: (() -> Void)?, onRelease: (Bool) -> Void)?
     ) -> Bool {
         guard let cachedSize = lookupCachedFileSize(key: edgeKey, isPrivate: isPrivate, expectedFileSize: expectedFileSize),
               let (start, end, isPartial) = HTTPMediaHelper.parseByteRange(rangeHeader, totalSize: cachedSize) else {
@@ -2155,7 +2152,7 @@ final class SMBStreamingServer {
             connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
             return true
         }
-        guard let hit = cachedEdgeSlice(key: edgeKey, isPrivate: isPrivate, start: start, endInclusive: end, expectedFileSize: expectedFileSize) else {
+        guard let hit = cachedEdgeSlice(key: edgeKey, isPrivate: isPrivate, start: start, endInclusive: end, expectedFileSize: cachedSize) else {
             return false
         }
         var resp = Data(header.utf8)
@@ -2230,6 +2227,7 @@ final class SMBStreamingServer {
                     steadyChunkSize: 4 * 1024 * 1024,
                     deliveryQueue: queue,
                     readChunk: cont.readChunk,
+                    onCancel: cont.onCancel,
                     onRelease: cont.onRelease
                 )
                 cancelCallbackLock.lock()

@@ -1039,12 +1039,16 @@ struct PlayerOverlayView: View {
         guard dur > 1 else { return }
         let bucket = SeekThumbnailService.quantizedBucket(seconds: seconds, duration: dur)
         hoverRequestedBucket = bucket
-        if bucket == hoverPreviewBucket && hoverPreviewImage != nil { return }
+        if bucket == hoverPreviewBucket && hoverPreviewImage != nil {
+            hoverPreviewWorkItem?.cancel()
+            return
+        }
 
         let isPriv = library.isPrivateMode
         // Instant 0ms hit from RAM cache (exact bucket, or nearest prewarmed frame as 0ms placeholder)
         if let cached = SeekThumbnailService.shared.cachedJPEG(itemId: item.id, bucketSeconds: bucket, isPrivate: isPriv),
            let img = NSImage(data: cached) {
+            hoverPreviewWorkItem?.cancel()
             hoverPreviewBucket = bucket
             hoverPreviewImage = img
             return
