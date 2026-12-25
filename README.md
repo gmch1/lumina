@@ -1,45 +1,192 @@
+<div align="center">
+
+<img src="docs/images/hero-showcase.jpg" alt="Lumina — Native Apple Silicon NAS Media Center & 4K Video Player" width="100%" />
+
 # Lumina
 
-专为 Apple Silicon (`arm64`) macOS 打造的 Apple TV 风格原生影音中心与本地硬解播放器。
+**专为 Apple Silicon Mac 打造的原生 NAS 影院与 4K 播放器**  
+**不挂载访达 · 零 SSD 写入 · 进度条秒出预览 · 一键把 Mac 变成全家都能看的局域网影院**
 
-## 核心特性
+[![Platform](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0A84FF?style=flat-square&logo=apple)](https://github.com/gmch1/lumina)
+[![Swift](https://img.shields.io/badge/Swift-5%20Native-F05138?style=flat-square&logo=swift)](https://github.com/gmch1/lumina)
+[![Protocols](https://img.shields.io/badge/NAS-SMB3%20%7C%20WebDAV%20%7C%20NFS%20%7C%20FTPS-22C55E?style=flat-square)](https://github.com/gmch1/lumina)
+[![Zero SSD Write](https://img.shields.io/badge/Transcode-RAM%20Only%20(0%20SSD%20Writes)-8B5CF6?style=flat-square)](https://github.com/gmch1/lumina)
 
-- **无挂载 SMB2/3 直连**：内置静态编译 `libsmb2` 用户态客户端，直接通过 TCP 445 与 NAS 通信，**不在访达中挂载虚拟磁盘**；支持局域网 Bonjour (`_smb._tcp`) 自动发现。
-- **本地硬件直解 & 零写盘实时转码**：
-  - `libmpv` + `VideoToolbox` 硬件解码，支持 MKV / MP4 / MOV / TS、HEVC / H.264 / AV1、HDR、DTS / EAC3 / AAC、ASS / SRT / PGS 字幕；
-  - 支持软/硬解热切换（默认 `auto-safe` 硬解优先、异常静默三段自愈）；
-  - 支持本地实时多档码率转码（纯内存管道流，**零 SSD 写放大**，RAM 窗口内 0ms 原地秒跳）；
-  - 集成 MP4 B 帧缺 `ctts` 时间轴盒级检测，命中文件自动启用时间轴修复流。
-- **离线智能刮削 & 媒体库分类**：
-  - 4 种媒体库类型：**混合影视 / 电影 / 电视剧 / 家庭视频与照片**；
-  - 影视库支持中英文发布名清洗、剧集季/集自动聚合、多点关键帧清晰度评分抽帧（3 路并发、本地增量缓存）；
-  - 家庭视频与照片严格离线，支持 EXIF 拍摄时间轴、相册文件夹与原图灯箱浏览。
-- **智能字幕系统**：
-  - 扫描视频同目录及 `Subs/`、`Subtitles/`、`字幕/` 子目录，自动 GB18030/GBK/UTF-16 转 UTF-8；
-  - 支持 OpenSubtitles REST API v1（64KB 首尾 MovieHash 精准匹配 + 关键词）与伪射手 Assrt API；
-  - 播放器内置时间轴偏移（`Z`/`X`）与字号调节。
-- **隐私加密与版本迁移**：
-  - 硬件绑定 `HKDF-SHA256 (IOPlatformUUID)` + `AES-256-GCM` 加密凭据、NAS 配置及观看进度；
-  - SQLite `PRAGMA user_version` + `schema_migrations` 事务性迁移与独立刮削/抽帧版本管理；
-  - 内置存储统计、孤儿缩略图自动保洁与一键 SQLite `VACUUM`。
+[为什么做 Lumina](#-为什么做-lumina说人话版) · [核心亮点](#-核心亮点一览) · [和常见播放器对比](#-和-infuse--iina--jellyfin-对比差在哪) · [底层为什么这么快](#-底层为什么这么快) · [快速上手](#-3-步安装运行) · [English Summary](#-english-summary)
 
-## 构建与运行
+</div>
 
-依赖（Apple Silicon Homebrew）：
+---
+
+## 💬 为什么做 Lumina？（说人话版）
+
+如果你有一台 **M 系列 Mac** 和一台 **NAS（群晖 / 飞牛 / 威联通 / 极空间 / 自建 Linux 等）**，平时看片大概率踩过这些坑：
+
+- **用访达挂 SMB 看片很折磨**：Mac 合盖休眠再打开经常断连卡死，访达转半天菊花，桌面还挂一堆网络磁盘图标。
+- **装 Jellyfin / Emby / Plex 太重了**：只是家里看看片，还得在 NAS 上折腾 Docker、映射目录、配核显硬解权限，转码时还会疯狂读写硬盘切片。
+- **单机播放器（比如 IINA）缺“影院感”**：每次得手动翻文件夹找视频，没有海报墙、没有剧集自动归类、没有跨设备续播，也没有隐私隔离。
+- **收费播放器（比如 Infuse）订阅贵，且只能在苹果生态里看**：家里如果还有一台 Windows 电脑或安卓手机，就没法一起用。
+
+**Lumina 想做的事情很简单**：  
+**在 Mac 上像 IINA 一样点开即用，像 Infuse 一样不挂载直连 NAS、有海报墙，同时一键开关就能变身局域网里的 Jellyfin，让家里任何设备打开浏览器就能直接看。**
+
+---
+
+## ✨ 核心亮点一览
+
+<p align="center">
+  <img src="docs/images/features-overview.jpg" alt="Lumina Four Core Features: Zero-Mount NAS, Instant Seek & Preview, Isolated Private Space, Built-in LAN Web Server" width="100%" />
+</p>
+
+### 1. 🔌 全协议直连 NAS，彻底告别访达挂载
+- 原生内置 **SMB2/3、WebDAV (HTTP/HTTPS)、NFS (v3/v4)、FTPS/FTP** 与本地磁盘读取引擎，直接和 NAS 握手拉流，**访达里不挂载任何虚拟盘**。
+- 支持局域网自动发现（Bonjour）与粘贴链接自动解析，合盖休眠自动释放连接，唤醒不卡死。
+
+### 2. ⚡ 进度条悬停秒出图，点哪跳哪不转圈
+- **进程内直解关键帧（CLibAV）**：跳过传统反复起停 `ffmpeg` 子进程的开销，单张预览图仅需 **30–80ms**；播放时后台静默预热 48 个全片节点放进内存，鼠标扫过进度条几乎 **0ms 出图**。
+- **点击跳转 0ms 响应**：局域网拖拽或点击进度条立刻触发跳转，SMB 首块直接拉取 1 MB 吃下完整 4K 关键帧，配合“先模糊过渡帧、后清晰正片”的视觉衔接，告别黑屏干等。
+- **自动识别“没下完的 BT 文件”**：自动检测 qBittorrent 等下载器产生的临时后缀与稀疏预分配空洞，在卡片和对应文件夹上标出“下载中”，避免点开报错。
+
+### 3. 🧠 4K 硬解 + 内存管道转码，零 SSD 写放大
+- Mac 端基于 `libmpv` + Apple `VideoToolbox` 原生硬解，通吃 4K HEVC / AV1 / HDR、DTS / EAC3 / AAC 及 ASS / SRT / PGS 字幕；遇到奇葩封装自动三段静默自愈（硬解 → 软解 → 兼容流），不弹一堆看不懂的技术报错吓唬人。
+- **保护 Mac 昂贵的板载 SSD**：需要降码率、修复异常时间轴，或给浏览器转码时，全程走 **纯内存管道（上限 512 MB 滚动窗口）**，**0 字节落地写盘**；跳回已缓冲区间 0ms 原地秒跳。
+- **自动修复 B 帧时间轴错位视频**：自动检测缺少 `ctts` 表的异常 MP4/MOV（常见于部分录屏或二次封装片源），播放时静默修复卡顿掉帧，无需手动折腾。
+
+### 4. 🌐 一键开启局域网网页影院（Windows / iPad / 手机都能看）
+- 不需要给 Windows 单独开发客户端，也不用部署 Docker：在设置里打开 **“局域网远程访问”**，显示本机 IPv4 地址和端口，同一 Wi-Fi 下的 **Windows / iPad / 手机浏览器打开即用**。
+- 网页端完整对齐 Jellyfin 风格：支持海报墙、文件夹/平铺双视图、4K HEVC 浏览器无损直通/零重编码封装（`<1% CPU`）、Apple Silicon 实时硬转码、外挂字幕自动转 WebVTT、手机端双指/触摸拖动预览，且进度与 Mac 端实时同步。
+- 支持按需勾选 **“防休眠保持服务在线”**，并在笔记本切换电池或合盖时自动配合停止后台重任务，不发热不偷跑电量。
+
+### 5. 🔐 真正独立隔离的“隐私空间”
+- 点界面上的钥匙图标，输入 **4 位数字密码** 即可进入独立隐私空间（自带错误次数冷却保护），Mac 端与局域网网页版均完整支持。
+- **物理与逻辑双重隔离**：独立加密数据库、独立 AES-256-GCM 加密封面、独立内存缓存、独立凭据库；**零控制台日志**、退出或锁定时毫秒级销毁内存密钥与所有临时缓存、断开所有隐私网络会话。
+- 支持在隐私空间外直接一键清理播放记录，方便安心使用。
+
+### 6. 🎬 智能媒体库分类 + 字幕匹配 + 内置控制台
+- **4 种媒体库分类**：混合影视 / 电影 / 电视剧 / **家庭视频与照片**。影视库自动识别中英文片名、合并季和集、智能挑选最清晰关键帧做封面；家庭视频与照片**严格不联网**，直接按拍摄时间轴展示，竖屏手机视频自动纠正方向，支持原图灯箱。
+- **智能字幕**：自动扫描同目录及 `Subs/`、`字幕/` 子目录，GBK/GB18030/UTF-16 自动转 UTF-8 防乱码；支持 OpenSubtitles（64KB MovieHash 精准匹配）与伪射手在线搜字幕。
+- **内置资源与任务控制台**：应用内随时查看内存占用、实时下载吞吐、刮削/转码任务队列，支持一键释放缓存与清理孤儿缩略图。
+
+---
+
+## 🆚 和 Infuse / IINA / Jellyfin 对比，差在哪？
+
+不吹不黑，按日常真实使用体验做一张横评表，帮你一眼判断 Lumina 适不适合你：
+
+| 对比维度 | **Lumina** | **Infuse** | **IINA** | **Jellyfin / Emby / Plex** |
+| :--- | :---: | :---: | :---: | :---: |
+| **定位** | Mac 原生影院 + 一键局域网网页服 | 苹果生态商业海报墙播放器 | 轻量级本地单机播放器 | 重型 C/S 架构流媒体服务端 |
+| **费用与开源** | **完全免费 · 开源** | 订阅 / 买断收费 | 免费开源 | 开源免费（部分硬解/客户端收费） |
+| **上手门槛** | **极低（打开填 NAS 地址即看）** | 低 | 极低 | 较高（需 Docker/服务端/权限配置） |
+| **NAS 直连（免访达挂载）** | **支持（SMB3 / WebDAV / NFS / FTPS）** | 支持 | ❌ 需先在访达手动挂载 | 依赖服务端本地挂载或扫盘 |
+| **海报墙 / 剧集聚合 / 文件夹模式** | **全部内置（平铺 & 文件夹随时切）** | 优秀（偏在线元数据） | ❌ 无媒体库管理 | 完整 |
+| **进度条悬停预览速度** | **极快（进程内直解 + 48 点内存预热，0 SSD 写）** | 较快 | ❌ 无（依赖文件本身） | 需提前生成大量 BIF/图集占硬盘 |
+| **实时转码是否伤 SSD** | **零写入（纯内存管道流）** | 仅客户端直解，不提供服务端转码 | 无转码服务 | 默认写硬盘临时切片（需手配内存盘） |
+| **Windows / 安卓 / iPad 同享** | **一键开网页端，浏览器直接看** | ❌ 仅限 Apple 生态 | ❌ 仅限 macOS | 支持（多端 App + 网页） |
+| **内置加密隐私空间** | **独立加密库 + 4 位密码 + 零日志** | ❌ 无原生隔离 | ❌ 无 | 需建独立账号与权限隔离 |
+| **BT 未下完文件防误点** | **自动识别并标“下载中”** | ❌ 易点开报错 | ❌ 易点开报错 | ❌ 易扫出残缺条目 |
+| **适合谁？** | **Mac + NAS 家庭用户，追求省心、快、护硬盘、全屋浏览器能看** | 全家桶 Apple TV + iOS 重度用户 | 临时双击打开单个本地视频 | 需要公网外网访问、多用户分权的重度玩家 |
+
+> **坦诚说一句边界**：Lumina 专为 **Apple Silicon Mac + 家庭局域网** 场景打磨，不做公网穿透，也不做复杂的多租户企业权限系统；如果你正好有一台 M 系列 Mac 和一台 NAS，想在家里获得最丝滑的看片体验，它就是为你做的。
+
+---
+
+## ⚙️ 底层为什么这么快？
+
+<p align="center">
+  <img src="docs/images/architecture-pipeline.jpg" alt="Lumina Architecture: Zero-Mount User-Space I/O, In-Process CLibAV Preview, RAM-Only Transcode Pipe, and VideoToolbox 4K Decode" width="100%" />
+</p>
+
+如果你对技术实现感兴趣，Lumina 针对 2.5G NAS + Wi-Fi 6E/7 局域网做了几项硬核优化：
+
+- **零拷贝感的用户态并行读取**：内置静态编译 `libsmb2`（4 路异步流水线 + 20s 句柄复用池 + 256 KB 首尾热缓存）、`libnfs`（`nfs_pread_async` 4 并发异步流水线 + v3/v4 版本缓存）和持久化 `URLSession` WebDAV 连接池，并统一接入双缓冲 `ReadAheadPipeline` 预读管线。
+- **进程内 `CLibAV` 抽帧引擎**：直接链接 Homebrew `libavformat / libavcodec / libswscale`，一次解析 MKV Cues / MP4 `moov` 索引常驻内存，跳帧解码直走 `CGImageDestination` 硬件 JPEG 编码，彻底摆脱频繁 `fork/exec` 外部进程。
+- **缩略图 RAM 缓存 + ETag 304**：Web 端 `/api/thumb/:id` 命中纯内存字节缓存 0ms 返回并支持 `304 Not Modified`，冷读与隐私 AES-GCM 解密全部离屏异步执行，不卡 UI 主线程；Mac 启动自动预解首屏 24 张封面。
+- **硬件绑定静态加密**：隐私空间主密钥由 `PBKDF2-HMAC-SHA256`（绑定本机 `IOPlatformUUID`）封存，库路径、封面与凭据全部通过 `AES-256-GCM` 隔离加密，锁定时通过代次号（`sessionGeneration`）杜绝任何异步任务回写缓存或泄露响应。
+
+---
+
+## 🚀 3 步安装运行
+
+### 环境要求
+- **macOS 14.0+**（Apple Silicon `arm64`：M1 / M2 / M3 / M4）
+- Xcode 15+（用于 Swift 编译与本地代码签名）
+- Homebrew
+
+### 1. 安装底层依赖
 
 ```bash
-brew install mpv ffmpeg
+brew install mpv ffmpeg libnfs
 ```
 
-编译、签名并打包 `build/Lumina.app`：
+### 2. 克隆、编译并打包 `.app`
 
 ```bash
+git clone https://github.com/gmch1/lumina.git
+cd lumina
 ./scripts/build_app.sh debug
 open build/Lumina.app
 ```
 
-运行单元测试：
+> **提示**：如果你本机配置了 Apple Development 开发者证书，`scripts/build_app.sh` 会自动使用固定证书签名，这样每次重新编译后 macOS 的**“本地网络”权限只需授权一次**，不会反复弹窗。
+
+### 3. 运行单元测试（可选）
 
 ```bash
 swift test --arch arm64
 ```
+
+---
+
+## ⌨️ 常用快捷键
+
+| 按键 | 功能 |
+| :--- | :--- |
+| `Space` | 播放 / 暂停 |
+| `←` / `→` | 快退 / 快进 10 秒（支持连按） |
+| `↑` / `↓` | 增大 / 减小音量 |
+| `F` / 双击画面 | 进入 / 退出全屏 |
+| `I` / 右键画面 | 显示播放与转码统计信息（Stats for Nerds） |
+| `Z` / `X` | 字幕时间轴微调（-0.1s / +0.1s） |
+| `⌘⇧L` | 立即锁定并退出隐私空间 |
+| `Esc` | 返回上一级 / 关闭播放器 |
+
+---
+
+## ❓ 常见问题（FAQ）
+
+<details>
+<summary><b>为什么局域网远程访问只提供 IPv4 地址？</b></summary>
+
+家庭局域网中 IPv4（如 `192.168.x.x`）最稳定、输入最直观，且手机/平板/Windows 浏览器兼容性最好；过滤掉 IPv6 与虚拟网卡地址可以避免给出无法连通的无效链接。
+</details>
+
+<details>
+<summary><b>远程模式开启后，Mac 会不会休眠导致手机断连？</b></summary>
+
+不会。在设置中开启远程服务后，你可以选择开启“插电时阻止系统休眠”以保持局域网影院随时在线；当你拔掉电源改用电池，或合上笔记本盖子时，Lumina 会自动释放防休眠锁并暂停后台刮削/预热，防止笔记本发热掉电。
+</details>
+
+<details>
+<summary><b>隐私空间忘记 4 位密码怎么办？</b></summary>
+
+出于真正的本地加密安全，隐私空间没有“找回密码”后门。如果确实忘记密码，可以在解锁弹窗中选择“重置隐私空间”，系统会彻底清空隔离目录 `.private/` 并允许你重新设置密码，完全不会影响外部普通媒体库的数据。
+</details>
+
+---
+
+## 🌍 English Summary
+
+**Lumina** is a free, open-source, native **Apple Silicon (`arm64`) macOS NAS media center & 4K video player** built with Swift, `libmpv`, `CLibAV`, `libsmb2`, and `libnfs`.
+
+- **Zero-Mount NAS Streaming**: Connects directly to **SMB2/3, WebDAV, NFS, and FTPS/FTP** in user-space — no Finder mounting, no stale network volumes after sleep.
+- **0ms Hover Previews & Instant Seek**: In-process `CLibAV` keyframe decoder (~30–80ms/frame) + 48-point RAM timeline prewarming + 1 MB first-chunk SMB read-ahead.
+- **Zero-SSD-Write Transcoding**: Hardware-accelerated VideoToolbox decoding & live RAM-pipe transcoding (512 MB rolling buffer, 0 bytes written to SSD).
+- **One-Click LAN Web Cinema**: Turn your Mac into a Jellyfin-style IPv4 web media server for Windows, iPad, and mobile browsers with live HEVC remux/transcoding and synced progress.
+- **Isolated Private Space**: 4-digit PIN protected, hardware-bound `AES-256-GCM` encrypted library, thumbnails, and credentials with zero console logging and instant lock-purge.
+
+---
+
+<div align="center">
+Made for Apple Silicon & Home NAS lovers. If Lumina saves you from Finder SMB freezes or Docker headaches, feel free to leave a ⭐!
+</div>
