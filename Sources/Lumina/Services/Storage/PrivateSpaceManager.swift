@@ -243,6 +243,7 @@ final class PrivateSpaceManager: ObservableObject {
         PrivateThumbnailCache.shared.clear()
         SeekThumbnailService.shared.purgePrivateCache()
         SubtitleService.purgePrivateCache()
+        SMBStreamingServer.shared.purgePrivateTargets()
         publishState(configured: FileManager.default.fileExists(atPath: headerURL.path), unlocked: false)
     }
 
@@ -256,6 +257,7 @@ final class PrivateSpaceManager: ObservableObject {
         PrivateThumbnailCache.shared.clear()
         SeekThumbnailService.shared.purgePrivateCache()
         SubtitleService.purgePrivateCache()
+        SMBStreamingServer.shared.purgePrivateTargets()
         publishState(configured: false, unlocked: false)
     }
 

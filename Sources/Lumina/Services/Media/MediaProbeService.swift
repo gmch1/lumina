@@ -168,8 +168,11 @@ enum DownloadCompletenessDetector {
             }
         }
 
-        for (idx, offset) in offsets.enumerated() {
-            guard let data = reader.read(at: offset, count: chunkSize), data.count >= 16 else {
+        // Batch all sampling offsets in a single pipelined read (1-2 RTTs on SMB instead of 17 serial RTTs!)
+        // Keeps full preallocated-BT zero-hole detection accuracy with ~10x lower LAN latency.
+        let samples = reader.readBatch(offsets: offsets, count: chunkSize)
+        for idx in offsets.indices {
+            guard idx < samples.count, let data = samples[idx], data.count >= 16 else {
                 continue
             }
             // Normal compressed video entropy never produces a 4 KB block of all 0x00 bytes

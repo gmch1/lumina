@@ -12,11 +12,15 @@ protocol RandomAccessByteReader {
     var allocatedSize: Int64? { get }
     var isSparseFile: Bool { get }
     func read(at offset: Int64, count: Int) -> Data?
+    func readBatch(offsets: [Int64], count: Int) -> [Data?]
 }
 
 extension RandomAccessByteReader {
     var allocatedSize: Int64? { nil }
     var isSparseFile: Bool { false }
+    func readBatch(offsets: [Int64], count: Int) -> [Data?] {
+        offsets.map { read(at: $0, count: count) }
+    }
 }
 
 final class LocalFileByteReader: RandomAccessByteReader {
@@ -89,6 +93,12 @@ final class SMBFileByteReader: RandomAccessByteReader {
         guard offset >= 0, offset < totalSize, count > 0 else { return nil }
         let clamped = Int(min(Int64(count), totalSize - offset))
         return try? handle.pread(offset: UInt64(offset), length: clamped)
+    }
+
+    func readBatch(offsets: [Int64], count: Int) -> [Data?] {
+        guard count > 0, !offsets.isEmpty else { return Array(repeating: nil, count: offsets.count) }
+        let uOffsets = offsets.map { $0 >= 0 ? UInt64($0) : UInt64.max }
+        return handle.preadBatch(offsets: uOffsets, length: count)
     }
 }
 

@@ -196,7 +196,10 @@ final class SMBReadHandle {
     }
 
     func pread(offset: UInt64, length: Int) throws -> Data {
-        guard let ctx, let fh, length > 0, isHealthy else { return Data() }
+        guard length > 0 else { return Data() }
+        guard let ctx, let fh, isHealthy else {
+            throw SMBError.readFailed("SMB2 连接已失效")
+        }
         let fileEnd = UInt64(max(0, fileSize))
         guard offset < fileEnd else { return Data() }
         let clampedLen = Int(min(UInt64(length), fileEnd - offset))
@@ -306,6 +309,18 @@ final class SMBReadHandle {
                 return true
             }
 
+            defer {
+                // CRITICAL: If exiting while async READ PDUs are still in flight, destroy the SMB2 context
+                // BEFORE `buffer` is unpinned/freed so libsmb2 aborts pending PDUs synchronously and can NEVER
+                // write delayed NAS replies into freed heap memory (prevents heap UAF / SIGSEGV).
+                if state.inFlight > 0 {
+                    isHealthy = false
+                    smb2_destroy_context(ctx)
+                    self.ctx = nil
+                    self.fh = nil
+                }
+            }
+
             if !enqueueUpToWindow() {
                 return
             }
@@ -360,16 +375,152 @@ final class SMBReadHandle {
         return Data(buffer[0..<totalBytes])
     }
 
+    /// Fires multiple scattered fixed-size reads (e.g. 17 × 4 KB zero-hole completeness checks)
+    /// in a single pipelined SMB2 async poll loop (1-2 RTTs instead of 17 serial RTTs!).
+    /// Uses a single contiguous pinned slab so C pointers stay valid for the entire async poll loop.
+    func preadBatch(offsets: [UInt64], length: Int) -> [Data?] {
+        guard let ctx, let fh, length > 0, isHealthy, !offsets.isEmpty else {
+            return Array(repeating: nil, count: offsets.count)
+        }
+        let fileEnd = UInt64(max(0, fileSize))
+        let sliceLimit = min(length, Int(maxReadSize))
+        return preadBatchFlatSlab(ctx: ctx, fh: fh, offsets: offsets, fileEnd: fileEnd, sliceLimit: sliceLimit, maxInFlight: 8)
+    }
+
+    private func preadBatchFlatSlab(
+        ctx: OpaquePointer,
+        fh: OpaquePointer,
+        offsets: [UInt64],
+        fileEnd: UInt64,
+        sliceLimit: Int,
+        maxInFlight: Int
+    ) -> [Data?] {
+        var lengths: [Int] = []
+        var slabOffsets: [Int] = []
+        var totalSlabBytes = 0
+        lengths.reserveCapacity(offsets.count)
+        slabOffsets.reserveCapacity(offsets.count)
+
+        for off in offsets {
+            slabOffsets.append(totalSlabBytes)
+            if off < fileEnd {
+                let c = Int(min(UInt64(sliceLimit), fileEnd - off))
+                lengths.append(max(0, c))
+                totalSlabBytes += max(0, c)
+            } else {
+                lengths.append(0)
+            }
+        }
+        guard totalSlabBytes > 0 else {
+            return Array(repeating: nil, count: offsets.count)
+        }
+
+        let validIndices = lengths.indices.filter { lengths[$0] > 0 }
+        var slab = [UInt8](repeating: 0, count: totalSlabBytes)
+        let state = AsyncPipelineState(sliceCount: offsets.count)
+
+        slab.withUnsafeMutableBytes { rawBuf in
+            guard let basePtr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            var nextPos = 0
+
+            func enqueueWindow() -> Bool {
+                while state.inFlight < maxInFlight && nextPos < validIndices.count && state.firstError == 0 {
+                    let idx = validIndices[nextPos]
+                    nextPos += 1
+                    let count = lengths[idx]
+                    let dstPtr = basePtr.advanced(by: slabOffsets[idx])
+                    let tag = SliceCallbackBox(state: state, index: idx)
+                    let opaqueTag = Unmanaged.passRetained(tag).toOpaque()
+
+                    let rc = smb2_pread_async(
+                        ctx,
+                        fh,
+                        dstPtr,
+                        UInt32(count),
+                        offsets[idx],
+                        { _, status, _, cbData in
+                            guard let cbData else { return }
+                            let box = Unmanaged<SliceCallbackBox>.fromOpaque(cbData).takeRetainedValue()
+                            box.state.inFlight -= 1
+                            box.state.results[box.index] = status
+                            if status < 0 && box.state.firstError == 0 {
+                                box.state.firstError = status
+                            }
+                        },
+                        opaqueTag
+                    )
+                    if rc != 0 {
+                        Unmanaged<SliceCallbackBox>.fromOpaque(opaqueTag).release()
+                        isHealthy = false
+                        return false
+                    }
+                    state.inFlight += 1
+                }
+                return true
+            }
+
+            defer {
+                // CRITICAL: Abort any pending async READ PDUs synchronously while `slab` is still pinned!
+                if state.inFlight > 0 {
+                    isHealthy = false
+                    smb2_destroy_context(ctx)
+                    self.ctx = nil
+                    self.fh = nil
+                }
+            }
+
+            guard enqueueWindow() else { return }
+            while state.inFlight > 0 {
+                let fd = smb2_get_fd(ctx)
+                if fd < 0 { isHealthy = false; return }
+                var pfd = pollfd(fd: fd, events: Int16(smb2_which_events(ctx)), revents: 0)
+                let prc = Darwin.poll(&pfd, 1, 10_000)
+                if prc < 0 {
+                    if errno == EINTR { continue }
+                    isHealthy = false
+                    return
+                }
+                if prc == 0 {
+                    isHealthy = false
+                    return
+                }
+                if smb2_service(ctx, Int32(pfd.revents)) < 0 {
+                    isHealthy = false
+                    return
+                }
+                if state.firstError == 0 {
+                    if !enqueueWindow() { return }
+                }
+            }
+        }
+
+        if state.firstError < 0 {
+            isHealthy = false
+        }
+
+        return offsets.indices.map { idx in
+            let r = Int(state.results[idx])
+            guard r > 0, lengths[idx] > 0 else { return nil }
+            let start = slabOffsets[idx]
+            let end = min(start + r, start + lengths[idx])
+            return Data(slab[start..<end])
+        }
+    }
+
     func close() {
-        if let ctx, let fh {
-            smb2_close(ctx, fh)
+        guard let ctx else { return }
+        if isHealthy {
+            if let fh {
+                smb2_close(ctx, fh)
+                self.fh = nil
+            }
+            smb2_disconnect_share(ctx)
+        } else {
+            // Unhealthy/timed-out socket: skip blocking synchronous SMB2 CLOSE/DISCONNECT roundtrips
             self.fh = nil
         }
-        if let ctx {
-            smb2_disconnect_share(ctx)
-            smb2_destroy_context(ctx)
-            self.ctx = nil
-        }
+        smb2_destroy_context(ctx)
+        self.ctx = nil
     }
 
     deinit {

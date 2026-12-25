@@ -31,6 +31,44 @@
   const $ = (id) => document.getElementById(id);
   const videoEl = $('videoEl');
 
+  // Probe hardware/native HEVC (hvc1) 8-bit Main & 10-bit Main10 capability once per browser session.
+  // Allows 4K HEVC MP4 direct play & MKV lossless remux (~0% CPU) on Safari, iOS, macOS, Chrome/Edge 107+,
+  // with automatic 1-shot fallback to H.264 VideoToolbox transcode if an item uses `hev1` or an unsupported profile.
+  const browserHEVCCaps = (() => {
+    try {
+      const testVid = document.createElement('video');
+      const probe = (codec) => {
+        const canVideo = testVid.canPlayType(`video/mp4; codecs="${codec}"`);
+        if (canVideo !== 'probably' && canVideo !== 'maybe') return false;
+        if (typeof MediaSource !== 'undefined' && typeof MediaSource.isTypeSupported === 'function') {
+          return MediaSource.isTypeSupported(`video/mp4; codecs="${codec}"`);
+        }
+        return canVideo === 'probably';
+      };
+      const main8 = probe('hvc1.1.6.L153.B0');
+      const main10 = probe('hvc1.2.4.L153.B0');
+      return { main8: main8 || main10, main10 };
+    } catch {
+      return { main8: false, main10: false };
+    }
+  })();
+
+  function browserSupportsHEVCFor(item) {
+    if (!item) return false;
+    const isHDR = !!(item.hdrType && item.hdrType.length > 0);
+    return isHDR ? browserHEVCCaps.main10 : browserHEVCCaps.main8;
+  }
+
+  function itemSupportsDirectPlay(item) {
+    if (!item) return false;
+    return !!(item.directPlayable || (browserSupportsHEVCFor(item) && item.directPlayableHEVC));
+  }
+
+  function itemSupportsRemux(item) {
+    if (!item || itemSupportsDirectPlay(item)) return false;
+    return !!(item.remuxable || (browserSupportsHEVCFor(item) && item.remuxableHEVC));
+  }
+
   // --- Global Frontend Error Boundary & Toast Feedback ---
   let toastTimer = null;
   function showToast(msg, isError = false) {
@@ -897,7 +935,7 @@
       ['时长', item.formattedDuration || '-'],
       ['文件大小', item.formattedFileSize || '-'],
       ['来源媒体库', [item.sourceName, item.sourceKind].filter(Boolean).join(' · ') || '-'],
-      ['播放方式', item.directPlayable ? '原画直连' : (item.remuxable ? '无损封装直出' : 'Mac 硬件转码')],
+      ['播放方式', itemSupportsDirectPlay(item) ? '原画直连' : (itemSupportsRemux(item) ? '无损封装直出' : 'Mac 硬件转码')],
       ['观看状态', item.isWatched ? '已观看' : (item.isInProgress ? `已看 ${Math.round(item.progress * 100)}%` : '未观看')]
     ];
     $('infoGrid').innerHTML = rows.map(([k, v]) => `<div><div class="info-kv-k">${esc(k)}</div><div class="info-kv-v">${esc(v)}</div></div>`).join('');
@@ -1574,7 +1612,8 @@
       syncDocumentTitle();
     }
 
-    // Reset hover preview state for the newly opened item
+    // Reset hover preview & HEVC fallback state for the newly opened item
+    forceH264Fallback = false;
     activeHoverBucket = -1;
     displayedPreviewBucket = -1;
     $('seekbarPreview').classList.remove('loading');
@@ -1615,6 +1654,7 @@
     state.progressTimer = setInterval(() => reportProgress(false), 25000);
   }
 
+  let forceH264Fallback = false;
   let pendingDirectSeekHandler = null;
   function clearPendingDirectSeek() {
     if (pendingDirectSeekHandler) {
@@ -1627,8 +1667,8 @@
     const item = state.playingItem;
     if (!item) return;
     const q = $('qualitySelect').value;
-    const useDirect = (q === 'original' && item.directPlayable);
-    const useRemux = (q === 'original' && !useDirect && item.remuxable);
+    const allowHEVC = !forceH264Fallback && browserSupportsHEVCFor(item);
+    const useDirect = (q === 'original' && !forceH264Fallback && itemSupportsDirectPlay(item));
     state.isTranscoded = !useDirect;
     state.streamOffset = useDirect ? 0 : Math.max(0, seconds);
 
@@ -1642,6 +1682,7 @@
     videoEl.querySelectorAll('track').forEach(t => t.remove());
 
     const ptQuery = state.isPrivate ? `&pt=${encodeURIComponent(state.privateToken)}` : '';
+    const hevcQuery = allowHEVC ? '&hevc=1' : '';
     const apiPrefix = state.isPrivate ? '/api/private' : '/api';
     if (useDirect) {
       const targetSec = Math.max(0, seconds);
@@ -1662,7 +1703,7 @@
         ? `${apiPrefix}/direct/${item.id}.mp4?pt=${encodeURIComponent(state.privateToken)}`
         : `${apiPrefix}/direct/${item.id}.mp4`;
     } else {
-      videoEl.src = `${apiPrefix}/transcode/${item.id}.mp4?ss=${state.streamOffset.toFixed(1)}&q=${encodeURIComponent(q)}${ptQuery}`;
+      videoEl.src = `${apiPrefix}/transcode/${item.id}.mp4?ss=${state.streamOffset.toFixed(1)}&q=${encodeURIComponent(q)}${hevcQuery}${ptQuery}`;
     }
     videoEl.playbackRate = Number($('speedSelect').value) || 1;
     $('autoplayGate').classList.remove('show');
@@ -1901,14 +1942,27 @@
   videoEl.addEventListener('error', () => {
     // Ignore intentional reset when closing the player
     if (!state.playingItem || !videoEl.getAttribute('src') || !$('playerOverlay').classList.contains('open')) return;
+    const errCode = videoEl.error?.code;
+    // Seamless 1-shot H.264 fallback if HEVC direct play (`hev1` on Safari) or HEVC remux fails decode/src!
+    const wasUsingHEVC = !forceH264Fallback
+      && browserSupportsHEVCFor(state.playingItem)
+      && $('qualitySelect').value === 'original'
+      && (state.playingItem.directPlayableHEVC || state.playingItem.remuxableHEVC)
+      && !state.playingItem.directPlayable
+      && !state.playingItem.remuxable;
+    if (wasUsingHEVC && (errCode === 3 || errCode === 4)) {
+      forceH264Fallback = true;
+      startStreamAt(effectiveCurrentTime());
+      return;
+    }
     $('playerLoading').classList.remove('show');
     $('autoplayGate').classList.remove('show');
     let msg = '视频加载失败，请检查 Mac 服务或 NAS 是否在线';
     if (state.playingItem.isDownloading) {
       msg = '该视频尚未下载完成，请等待下载完毕后刷新重试';
-    } else if (videoEl.error?.code === 2) {
+    } else if (errCode === 2) {
       msg = '视频加载中断，请检查 Mac 服务或局域网连接';
-    } else if (videoEl.error?.code === 3 || videoEl.error?.code === 4) {
+    } else if (errCode === 3 || errCode === 4) {
       msg = '无法解析该视频文件：文件可能尚未下载完成或格式异常';
     }
     $('playerErrorMsg').textContent = msg;

@@ -110,6 +110,7 @@ final class RemoteWebServerTests: XCTestCase {
         XCTAssertEqual(server.isPreventingSleep, expectedSleepAssertion)
 
         let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
         cfg.connectionProxyDictionary = [:]
         let session = URLSession(configuration: cfg)
         defer { session.invalidateAndCancel() }
@@ -199,5 +200,172 @@ final class RemoteWebServerTests: XCTestCase {
         tc.purgePrivateTasks()
         XCTAssertTrue(tc.tasks(isPrivate: true).isEmpty)
         _ = privTaskId
+
+        // 9. Verify ETag 304 Not Modified, HEAD empty body, & Gzip compression on /api/library
+        let libETag = (libResp as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag")
+        XCTAssertNotNil(libETag, "/api/library should return an ETag header")
+        if let libETag {
+            var revalReq = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/library")!)
+            revalReq.cachePolicy = .reloadIgnoringLocalCacheData
+            revalReq.setValue("W/\(libETag)", forHTTPHeaderField: "If-None-Match")
+            let (notModData, notModResp) = try await session.data(for: revalReq)
+            XCTAssertEqual((notModResp as? HTTPURLResponse)?.statusCode, 304)
+            XCTAssertTrue(notModData.isEmpty)
+        }
+        var headReq = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/assets/app.js")!)
+        headReq.httpMethod = "HEAD"
+        let (headData, headResp) = try await session.data(for: headReq)
+        XCTAssertEqual((headResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertTrue(headData.isEmpty, "HEAD response must omit body bytes")
     }
+
+    func testGzipCompressorRFC1952RoundTripAndSizeCheck() {
+        let sample = Data(String(repeating: #"{"title":"Lumina 4K Movie","codec":"HEVC","size":123456789},"#, count: 60).utf8)
+        let gz = GzipCompressor.compress(sample)
+        XCTAssertNotNil(gz)
+        if let gz {
+            XCTAssertEqual(gz[0], 0x1F)
+            XCTAssertEqual(gz[1], 0x8B)
+            XCTAssertEqual(gz[2], 0x08)
+            XCTAssertLessThan(gz.count, sample.count / 3, "Repetitive JSON should compress >65%")
+            let restored = GzipCompressor.decompress(gz)
+            XCTAssertEqual(restored, sample)
+            // Verify non-zero startIndex Data slice safety
+            var padded = Data([0xAA, 0xBB, 0xCC])
+            padded.append(gz)
+            let sliced = padded[3...]
+            XCTAssertEqual(GzipCompressor.decompress(sliced), sample)
+        }
+        // Empty data returns nil
+        XCTAssertNil(GzipCompressor.compress(Data()))
+    }
+
+    @MainActor
+    func testHEVCDirectPlayAndRemuxSafetyGuardsDolbyVision() {
+        func makeItem(fileName: String, codec: String, audio: String, hdr: String? = nil, needsFix: Bool = false) -> MediaItem {
+            MediaItem(
+                id: UUID(), sourceId: UUID(), relativePath: fileName, fileName: fileName,
+                fileSize: 10_000_000, modifiedAt: Date(), title: "Test", secondaryTitle: nil, year: 2026,
+                mediaKind: .movie, seriesName: nil, seriesKey: nil, seasonNumber: nil, episodeNumber: nil,
+                qualityTags: [], duration: 6000, width: 3840, height: 2160,
+                videoCodec: codec, audioCodec: audio, frameRate: 24, hdrType: hdr,
+                thumbnailPath: nil, probeStatus: .done, needsTimelineFix: needsFix, playbackPosition: 0, isWatched: false,
+                lastPlayedAt: nil, addedAt: Date()
+            )
+        }
+
+        let hevcMP4 = makeItem(fileName: "Movie.mp4", codec: "HEVC", audio: "AAC")
+        XCTAssertFalse(RemoteWebServer.isBrowserDirectPlayable(item: hevcMP4, supportsHEVC: false))
+        XCTAssertTrue(RemoteWebServer.isBrowserDirectPlayable(item: hevcMP4, supportsHEVC: true))
+
+        let hevcHDR10MKV = makeItem(fileName: "Movie.mkv", codec: "HEVC", audio: "DTS", hdr: "HDR10")
+        XCTAssertFalse(RemoteWebServer.isBrowserVideoRemuxable(item: hevcHDR10MKV, supportsHEVC: false))
+        XCTAssertTrue(RemoteWebServer.isBrowserVideoRemuxable(item: hevcHDR10MKV, supportsHEVC: true))
+
+        // Dolby Vision MUST NEVER be direct-played or raw-remuxed (prevents purple/green tint in Chrome/Edge)
+        let hevcDVMP4 = makeItem(fileName: "DV.mp4", codec: "HEVC", audio: "AAC", hdr: "DV")
+        XCTAssertFalse(RemoteWebServer.isBrowserDirectPlayable(item: hevcDVMP4, supportsHEVC: true))
+        XCTAssertFalse(RemoteWebServer.isBrowserVideoRemuxable(item: hevcDVMP4, supportsHEVC: true))
+
+        // Annex-B TS HEVC must not raw-remux (prevents broken empty_moov fMP4)
+        let hevcTS = makeItem(fileName: "Broadcast.ts", codec: "HEVC", audio: "AC3")
+        XCTAssertFalse(RemoteWebServer.isBrowserVideoRemuxable(item: hevcTS, supportsHEVC: true))
+
+        // Timeline-broken files must NEVER bypass transcode
+        let brokenHEVC = makeItem(fileName: "Broken.mp4", codec: "HEVC", audio: "AAC", needsFix: true)
+        XCTAssertFalse(RemoteWebServer.isBrowserDirectPlayable(item: brokenHEVC, supportsHEVC: true))
+        XCTAssertFalse(RemoteWebServer.isBrowserVideoRemuxable(item: brokenHEVC, supportsHEVC: true))
+    }
+
+    func testReadAheadPipelineOrderingAndThreadSafeSingleReleaseOnCancel() {
+        // 1. Complete streaming verifies exact byte ordering and single clean release
+        let totalBytes = 100_000
+        let sourceData = Data((0..<totalBytes).map { UInt8($0 & 0xFF) })
+        let releaseCount = AtomicCounter()
+        let releaseHealthy = AtomicFlag()
+        let activeReaders = AtomicCounter()
+        let concurrentReadDetected = AtomicFlag()
+
+        let doneExp = expectation(description: "Complete read-ahead stream")
+        let deliveryQueue = DispatchQueue(label: "test.readahead.delivery")
+        let pipeline = ReadAheadPipeline(
+            startOffset: 0,
+            endInclusive: UInt64(totalBytes - 1),
+            firstChunkSize: 8_192,
+            steadyChunkSize: 16_384,
+            deliveryQueue: deliveryQueue,
+            readChunk: { offset, length in
+                if activeReaders.increment() > 1 { concurrentReadDetected.set() }
+                defer { activeReaders.decrement() }
+                let s = Int(offset)
+                let e = min(totalBytes, s + length)
+                return sourceData.subdata(in: s..<e)
+            },
+            onRelease: { healthy in
+                releaseCount.increment()
+                if healthy { releaseHealthy.set() }
+            }
+        )
+
+        var received = Data()
+        func pullNext() {
+            pipeline.nextChunk { chunk in
+                if let chunk {
+                    received.append(chunk)
+                    pullNext()
+                } else {
+                    doneExp.fulfill()
+                }
+            }
+        }
+        pullNext()
+        wait(for: [doneExp], timeout: 5.0)
+        XCTAssertEqual(received, sourceData)
+        XCTAssertTrue(pipeline.didFinishCleanly)
+        XCTAssertEqual(releaseCount.value, 1, "Handle must be released strictly once")
+        XCTAssertTrue(releaseHealthy.isSet)
+        XCTAssertFalse(concurrentReadDetected.isSet, "readChunk must never execute concurrently")
+
+        // 2. Mid-stream cancellation waits for in-flight read and releases strictly once
+        let cancelReleaseExp = expectation(description: "Single release on mid-read cancel")
+        let cancelReleaseCount = AtomicCounter()
+        let cancelOverlap = AtomicFlag()
+        let cancelActive = AtomicCounter()
+
+        let slowPipeline = ReadAheadPipeline(
+            startOffset: 0,
+            endInclusive: 1_000_000,
+            firstChunkSize: 4_096,
+            steadyChunkSize: 4_096,
+            deliveryQueue: deliveryQueue,
+            readChunk: { _, length in
+                if cancelActive.increment() > 1 { cancelOverlap.set() }
+                Thread.sleep(forTimeInterval: 0.04)
+                cancelActive.decrement()
+                return Data(repeating: 0xAB, count: length)
+            },
+            onRelease: { _ in
+                if cancelActive.value > 0 { cancelOverlap.set() }
+                if cancelReleaseCount.increment() == 1 {
+                    cancelReleaseExp.fulfill()
+                }
+            }
+        )
+        // Cancel immediately while first read is sleeping in-flight
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.01) {
+            slowPipeline.cancel()
+            slowPipeline.cancel() // Idempotent double-cancel
+        }
+        wait(for: [cancelReleaseExp], timeout: 3.0)
+        XCTAssertEqual(cancelReleaseCount.value, 1)
+        XCTAssertFalse(cancelOverlap.isSet, "onRelease must NEVER overlap an in-flight readChunk")
+    }
+}
+
+private final class AtomicCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _val = 0
+    var value: Int { lock.lock(); defer { lock.unlock() }; return _val }
+    @discardableResult func increment() -> Int { lock.lock(); defer { lock.unlock() }; _val += 1; return _val }
+    @discardableResult func decrement() -> Int { lock.lock(); defer { lock.unlock() }; _val -= 1; return _val }
 }

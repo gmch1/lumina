@@ -1,4 +1,5 @@
 import Foundation
+import Compression
 
 /// Shared executable discovery for bundled/Homebrew FFmpeg & FFprobe.
 enum FFmpegLocator {
@@ -109,5 +110,121 @@ enum TimeFormatHelper {
         let m = (total % 3600) / 60
         let s = total % 60
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+    }
+}
+
+/// Zero-dependency RFC 1952 GZIP compressor/decompressor powered by Apple's `Compression` framework.
+/// Uses `COMPRESSION_ZLIB` (raw RFC 1951 deflate) wrapped with a standard 10-byte GZIP header + IEEE CRC32/ISIZE trailer.
+enum GzipCompressor {
+    private static let crc32Table: [UInt32] = {
+        (0..<256).map { i -> UInt32 in
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1)
+            }
+            return c
+        }
+    }()
+
+    static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        data.withUnsafeBytes { raw in
+            for b in raw {
+                let idx = Int((crc ^ UInt32(b)) & 0xFF)
+                crc = crc32Table[idx] ^ (crc >> 8)
+            }
+        }
+        return crc ^ 0xFFFFFFFF
+    }
+
+    /// Compresses `data` into RFC 1952 GZIP bytes. Returns `nil` if input is empty or compression doesn't shrink payload.
+    static func compress(_ data: Data) -> Data? {
+        guard !data.isEmpty else { return nil }
+        let dstCap = max(64, data.count + 64)
+        var dst = [UInt8](repeating: 0, count: dstCap)
+        let compressedSize: Int = data.withUnsafeBytes { srcRaw in
+            guard let srcBase = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+            return compression_encode_buffer(
+                &dst,
+                dstCap,
+                srcBase,
+                data.count,
+                nil,
+                COMPRESSION_ZLIB
+            )
+        }
+        guard compressedSize > 0 else { return nil }
+
+        // Standard RFC 1952 GZIP wrapper: 10-byte header + raw deflate + 4-byte CRC32 + 4-byte ISIZE
+        let totalOut = 10 + compressedSize + 8
+        guard totalOut < data.count else { return nil }
+
+        var out = Data(capacity: totalOut)
+        out.append(contentsOf: [0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03])
+        out.append(dst, count: compressedSize)
+
+        var crc = crc32(data).littleEndian
+        var isize = UInt32(truncatingIfNeeded: data.count).littleEndian
+        withUnsafeBytes(of: &crc) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: &isize) { out.append(contentsOf: $0) }
+        return out
+    }
+
+    /// Decompresses RFC 1952 GZIP bytes (slice-safe for non-zero `Data.startIndex`, including 0-byte members).
+    static func decompress(_ data: Data, maxOutputBytes: Int = 32 * 1024 * 1024) -> Data? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 18, bytes[0] == 0x1F, bytes[1] == 0x8B, bytes[2] == 0x08 else { return nil }
+        let flags = bytes[3]
+        var offset = 10
+        if (flags & 0x04) != 0 { // FEXTRA
+            guard offset + 2 <= bytes.count else { return nil }
+            let xlen = Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+            offset += 2 + xlen
+        }
+        if (flags & 0x08) != 0 { // FNAME
+            while offset < bytes.count && bytes[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if (flags & 0x10) != 0 { // FCOMMENT
+            while offset < bytes.count && bytes[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if (flags & 0x02) != 0 { // FHCRC
+            offset += 2
+        }
+        guard offset <= bytes.count - 8 else { return nil }
+
+        let trailerStart = bytes.count - 8
+        let expectedCRC = UInt32(bytes[trailerStart])
+            | (UInt32(bytes[trailerStart + 1]) << 8)
+            | (UInt32(bytes[trailerStart + 2]) << 16)
+            | (UInt32(bytes[trailerStart + 3]) << 24)
+        let expectedISize = UInt32(bytes[trailerStart + 4])
+            | (UInt32(bytes[trailerStart + 5]) << 8)
+            | (UInt32(bytes[trailerStart + 6]) << 16)
+            | (UInt32(bytes[trailerStart + 7]) << 24)
+
+        let payloadCount = trailerStart - offset
+        guard payloadCount > 0 else { return nil }
+        let initialCap = min(maxOutputBytes, max(Int(expectedISize) + 64, payloadCount * 4))
+        var dst = [UInt8](repeating: 0, count: max(64, initialCap))
+        let decodedSize: Int = bytes.withUnsafeBytes { srcRaw in
+            guard let base = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+            return compression_decode_buffer(
+                &dst,
+                dst.count,
+                base.advanced(by: offset),
+                payloadCount,
+                nil,
+                COMPRESSION_ZLIB
+            )
+        }
+        guard decodedSize >= 0 else { return nil }
+        if decodedSize == 0 && expectedISize != 0 { return nil }
+        let result = Data(dst[0..<decodedSize])
+        guard crc32(result) == expectedCRC, UInt32(truncatingIfNeeded: result.count) == expectedISize else {
+            return nil
+        }
+        return result
     }
 }

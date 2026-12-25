@@ -135,11 +135,19 @@ final class RemoteWebServer: ObservableObject {
     private var webPrivateDatabase: DatabaseManager?
     private var cachedNormalSnapshot: (version: Int64, snap: NormalLibrarySnapshot)?
     private var cachedPrivateSnapshot: (version: Int64, snap: NormalLibrarySnapshot)?
-    private var cachedNormalLibraryJSON: (version: Int64, data: Data)?
-    private var cachedPrivateLibraryJSON: (version: Int64, token: String, data: Data)?
+    private var cachedNormalLibraryJSON: (version: Int64, data: Data, gzip: Data?)?
+    private var cachedPrivateLibraryJSON: (version: Int64, token: String, data: Data, gzip: Data?)?
+
+    /// Active HTTP/1.1 Keep-Alive connection sessions (fixed-length responses only; detached for streaming).
+    nonisolated private let httpSessionRegistry = HTTPConnectionSessionRegistry()
+    /// Deduplicates concurrent headless probe runs per source ID.
+    private var activeHeadlessProbeSourceIds: Set<UUID> = []
 
     nonisolated private static let cssETag: String = makeStaticETag(RemoteWebUI.appCSSData)
     nonisolated private static let jsETag: String = makeStaticETag(RemoteWebUI.appJSData)
+    nonisolated private static let cssGzipData: Data? = GzipCompressor.compress(RemoteWebUI.appCSSData)
+    nonisolated private static let jsGzipData: Data? = GzipCompressor.compress(RemoteWebUI.appJSData)
+    nonisolated private static let htmlGzipData: Data? = GzipCompressor.compress(RemoteWebUI.indexHTMLData)
 
     nonisolated private static func makeStaticETag(_ data: Data) -> String {
         var hash: UInt64 = 14695981039346656037
@@ -214,8 +222,10 @@ final class RemoteWebServer: ObservableObject {
         refreshAddresses()
 
         do {
-            // Strictly IPv4-only TCP listener on 0.0.0.0:<port> (no IPv6)
-            let params = NWParameters.tcp
+            // Strictly IPv4-only TCP listener on 0.0.0.0:<port> (no IPv6) with TCP_NODELAY for low-latency LAN headers
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
             if let ipOptions = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
                 ipOptions.version = .v4
             }
@@ -273,6 +283,7 @@ final class RemoteWebServer: ObservableObject {
         listener?.cancel()
         listener = nil
         isRunning = false
+        httpSessionRegistry.cancelAll()
         syncSleepAssertion()
         revokeAllPrivateSessions()
         transcoderRegistry.terminateAll()
@@ -295,7 +306,8 @@ final class RemoteWebServer: ObservableObject {
         // Terminate all active normal & private ffmpeg transcoders immediately
         transcoderRegistry.terminateAll()
         privateTranscoderRegistry.terminateAll()
-        // Pause listener cleanly while sleeping (user preference stays intact for wake resume)
+        // Close all active Keep-Alive sockets and pause listener cleanly while sleeping
+        httpSessionRegistry.cancelAll()
         listener?.cancel()
         listener = nil
         isRunning = false
@@ -338,6 +350,7 @@ final class RemoteWebServer: ObservableObject {
         webPrivateDatabase?.close()
         webPrivateDatabase = nil
         if !(library?.isPrivateMode ?? false) {
+            SMBStreamingServer.shared.purgePrivateTargets()
             PrivateSpaceManager.shared.lock()
         }
     }
@@ -380,21 +393,52 @@ final class RemoteWebServer: ObservableObject {
         }
     }
 
-    // MARK: - HTTP Connection Handling
+    // MARK: - HTTP Connection Handling (HTTP/1.1 Keep-Alive for Fixed-Length Responses)
 
     nonisolated private func handleIncomingConnection(_ connection: NWConnection) {
         let connQueue = DispatchQueue(label: "com.lumina.remote.http.\(UUID().uuidString.prefix(6))", qos: .userInitiated)
+        let session = HTTPConnectionSession(connection: connection, queue: connQueue)
+        httpSessionRegistry.register(session, for: connection)
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            if case .cancelled = state {
+                if let connection {
+                    self?.httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
+                    connection.stateUpdateHandler = nil
+                }
+            } else if case .failed = state {
+                if let connection {
+                    self?.httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
+                    connection.stateUpdateHandler = nil
+                }
+            }
+        }
         connection.start(queue: connQueue)
+        armIdleTimeout(session: session)
         receiveHTTPRequest(connection: connection, buffer: Data(), queue: connQueue)
     }
 
+    nonisolated private func armIdleTimeout(session: HTTPConnectionSession) {
+        session.scheduleIdleTimeout(seconds: 15) { [weak self, weak session] in
+            guard let session else { return }
+            let conn = session.connection
+            self?.httpSessionRegistry.remove(for: conn)
+            conn.cancel()
+        }
+    }
+
     nonisolated private func receiveHTTPRequest(connection: NWConnection, buffer: Data, queue: DispatchQueue) {
+        // Fast path: handle already-buffered pipelined request without waiting for another socket read
+        if let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) {
+            processBufferedHTTPRequest(connection: connection, accumulated: buffer, headerEnd: headerEnd, isComplete: false, queue: queue)
+            return
+        }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 32768) { [weak self] data, _, isComplete, error in
             guard let self else {
                 connection.cancel()
                 return
             }
             if error != nil {
+                self.httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
                 connection.cancel()
                 return
             }
@@ -402,31 +446,89 @@ final class RemoteWebServer: ObservableObject {
             if let data { acc.append(data) }
 
             if let headerEnd = acc.range(of: Data("\r\n\r\n".utf8)) {
-                let headerData = acc.subdata(in: 0..<headerEnd.lowerBound)
-                guard let headerText = String(data: headerData, encoding: .utf8) else {
-                    self.sendPlain(connection, status: "400 Bad Request", body: "Bad Request")
-                    return
-                }
-                let bodyStart = headerEnd.upperBound
-                let contentLength = self.parseContentLength(headerText)
-                let currentBody = acc.subdata(in: bodyStart..<acc.count)
-                if contentLength > 0 && currentBody.count < contentLength && !isComplete {
-                    self.receiveRemainingBody(
-                        connection: connection,
-                        headerText: headerText,
-                        body: currentBody,
-                        expectedLength: min(contentLength, 256 * 1024),
-                        queue: queue
-                    )
-                } else {
-                    self.dispatchHTTPRequest(headerText: headerText, body: currentBody, connection: connection, queue: queue)
-                }
+                self.processBufferedHTTPRequest(connection: connection, accumulated: acc, headerEnd: headerEnd, isComplete: isComplete, queue: queue)
             } else if isComplete || acc.count > 65536 {
+                self.httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
                 connection.cancel()
             } else {
                 self.receiveHTTPRequest(connection: connection, buffer: acc, queue: queue)
             }
         }
+    }
+
+    nonisolated private func processBufferedHTTPRequest(
+        connection: NWConnection,
+        accumulated acc: Data,
+        headerEnd: Range<Data.Index>,
+        isComplete: Bool,
+        queue: DispatchQueue
+    ) {
+        let headerData = acc.subdata(in: 0..<headerEnd.lowerBound)
+        guard let headerText = String(data: headerData, encoding: .utf8) else {
+            httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
+            sendPlain(connection, status: "400 Bad Request", body: "Bad Request")
+            return
+        }
+        // Strict HTTP/1.1 framing checks prevent Keep-Alive desync / request smuggling
+        if parseHeader(headerText, name: "transfer-encoding") != nil {
+            httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
+            sendPlain(connection, status: "501 Not Implemented", body: "Transfer-Encoding not supported")
+            return
+        }
+        let contentLength: Int
+        switch parseStrictContentLength(headerText) {
+        case .absent:
+            contentLength = 0
+        case .valid(let len):
+            if len > 256 * 1024 {
+                httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
+                sendPlain(connection, status: "413 Payload Too Large", body: "Payload Too Large")
+                return
+            }
+            contentLength = len
+        case .invalid:
+            httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
+            sendPlain(connection, status: "400 Bad Request", body: "Invalid Content-Length")
+            return
+        }
+
+        let bodyStart = headerEnd.upperBound
+        let availableBody = acc.count - bodyStart
+        if contentLength > 0 && availableBody < contentLength {
+            if isComplete {
+                // Client closed before sending full body — abort cleanly without dispatching partial payload
+                httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
+                connection.cancel()
+                return
+            }
+            let currentBody = acc.subdata(in: bodyStart..<acc.count)
+            receiveRemainingBody(
+                connection: connection,
+                headerText: headerText,
+                body: currentBody,
+                expectedLength: contentLength,
+                queue: queue
+            )
+            return
+        }
+        let bodyEnd = bodyStart + contentLength
+        let currentBody = contentLength > 0 ? acc.subdata(in: bodyStart..<bodyEnd) : Data()
+        let trailing = bodyEnd < acc.count ? acc.subdata(in: bodyEnd..<acc.count) : Data()
+        configureSessionForRequest(connection: connection, headerText: headerText, trailing: trailing)
+        dispatchHTTPRequest(headerText: headerText, body: currentBody, connection: connection, queue: queue)
+    }
+
+    nonisolated private func configureSessionForRequest(connection: NWConnection, headerText: String, trailing: Data) {
+        guard let session = httpSessionRegistry.lookup(for: connection) else { return }
+        session.cancelIdleTimer()
+        let firstLine = headerText.components(separatedBy: "\r\n").first ?? ""
+        let parts = firstLine.split(separator: " ")
+        let isHead = parts.first.map { $0.uppercased() == "HEAD" } ?? false
+        let isHTTP11 = parts.count >= 3 && parts[2].uppercased() == "HTTP/1.1"
+        let connHeader = parseHeader(headerText, name: "connection")?.lowercased() ?? ""
+        let wantsClose = connHeader.contains("close")
+        let acceptsGzip = parseHeader(headerText, name: "accept-encoding")?.lowercased().contains("gzip") ?? false
+        session.beginRequest(keepAlive: isHTTP11 && !wantsClose, acceptsGzip: acceptsGzip, isHead: isHead, trailingBuffer: trailing)
     }
 
     nonisolated private func receiveRemainingBody(
@@ -442,29 +544,63 @@ final class RemoteWebServer: ObservableObject {
                 return
             }
             if error != nil {
+                self.httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
                 connection.cancel()
                 return
             }
             var acc = body
             if let data { acc.append(data) }
-            if acc.count >= expectedLength || isComplete {
-                self.dispatchHTTPRequest(headerText: headerText, body: acc, connection: connection, queue: queue)
+            if acc.count >= expectedLength {
+                let actualBody = acc.count > expectedLength ? acc.subdata(in: 0..<expectedLength) : acc
+                let trailing = acc.count > expectedLength ? acc.subdata(in: expectedLength..<acc.count) : Data()
+                self.configureSessionForRequest(connection: connection, headerText: headerText, trailing: trailing)
+                self.dispatchHTTPRequest(headerText: headerText, body: actualBody, connection: connection, queue: queue)
+            } else if isComplete {
+                // Truncated request body on client EOF: drop socket cleanly
+                self.httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
+                connection.cancel()
             } else {
                 self.receiveRemainingBody(connection: connection, headerText: headerText, body: acc, expectedLength: expectedLength, queue: queue)
             }
         }
     }
 
-    nonisolated private func parseContentLength(_ headerText: String) -> Int {
+    private enum ContentLengthParseResult {
+        case absent
+        case valid(Int)
+        case invalid
+    }
+
+    nonisolated private func parseStrictContentLength(_ headerText: String) -> ContentLengthParseResult {
+        var found: Int?
         for line in headerText.components(separatedBy: "\r\n").dropFirst() {
             if let colon = line.firstIndex(of: ":") {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 if key == "content-length" {
-                    return Int(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)) ?? 0
+                    let raw = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    guard !raw.isEmpty, raw.allSatisfy(\.isASCII), raw.allSatisfy(\.isNumber), let val = Int(raw), val >= 0 else {
+                        return .invalid
+                    }
+                    if let prev = found, prev != val { return .invalid }
+                    found = val
                 }
             }
         }
-        return 0
+        return found.map { .valid($0) } ?? .absent
+    }
+
+    nonisolated private static func etagMatches(ifNoneMatch: String?, etag: String) -> Bool {
+        guard let ifNoneMatch, !ifNoneMatch.isEmpty else { return false }
+        let trimmed = ifNoneMatch.trimmingCharacters(in: .whitespaces)
+        if trimmed == "*" { return true }
+        for part in trimmed.split(separator: ",") {
+            var candidate = part.trimmingCharacters(in: .whitespaces)
+            if candidate.hasPrefix("W/") {
+                candidate = String(candidate.dropFirst(2))
+            }
+            if candidate == etag { return true }
+        }
+        return false
     }
 
     nonisolated private func parseHeader(_ headerText: String, name: String) -> String? {
@@ -501,40 +637,46 @@ final class RemoteWebServer: ObservableObject {
         let queryItems = comps?.queryItems ?? []
 
         if method == "OPTIONS" {
-            let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Range, X-Lumina-Private-Token\r\nConnection: close\r\n\r\n"
-            connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            // RFC 9110 §8.6: 204 No Content must not include Content-Length
+            let session = httpSessionRegistry.lookup(for: connection)
+            let keepAlive = session?.shouldKeepAlive ?? false
+            var resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Range, X-Lumina-Private-Token\r\n"
+            resp += keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n\r\n" : "Connection: close\r\n\r\n"
+            connection.send(content: Data(resp.utf8), completion: .contentProcessed { [weak self] error in
+                self?.finishFixedLengthResponse(connection, session: keepAlive ? session : nil, error: error)
+            })
             return
         }
 
         let ifNoneMatch = parseHeader(headerText, name: "if-none-match")
 
-        // Static Web UI Assets (/assets/app.css, /assets/app.js) with ETag / 304 Not Modified
-        if method == "GET" && path == "/assets/app.css" {
-            if ifNoneMatch == Self.cssETag {
+        // Static Web UI Assets (/assets/app.css, /assets/app.js) with ETag / 304 Not Modified + pre-compressed GZIP
+        if (method == "GET" || method == "HEAD") && path == "/assets/app.css" {
+            if Self.etagMatches(ifNoneMatch: ifNoneMatch, etag: Self.cssETag) {
                 sendNotModified(connection, etag: Self.cssETag, cacheControl: "no-cache")
             } else {
-                sendData(connection, status: "200 OK", contentType: "text/css; charset=utf-8", data: RemoteWebUI.appCSSData, extraHeaders: "Cache-Control: no-cache\r\nETag: \(Self.cssETag)\r\n")
+                sendData(connection, status: "200 OK", contentType: "text/css; charset=utf-8", data: RemoteWebUI.appCSSData, extraHeaders: "Cache-Control: no-cache\r\nETag: \(Self.cssETag)\r\n", precompressedGzip: Self.cssGzipData)
             }
             return
         }
-        if method == "GET" && path == "/assets/app.js" {
-            if ifNoneMatch == Self.jsETag {
+        if (method == "GET" || method == "HEAD") && path == "/assets/app.js" {
+            if Self.etagMatches(ifNoneMatch: ifNoneMatch, etag: Self.jsETag) {
                 sendNotModified(connection, etag: Self.jsETag, cacheControl: "no-cache")
             } else {
-                sendData(connection, status: "200 OK", contentType: "application/javascript; charset=utf-8", data: RemoteWebUI.appJSData, extraHeaders: "Cache-Control: no-cache\r\nETag: \(Self.jsETag)\r\n")
+                sendData(connection, status: "200 OK", contentType: "application/javascript; charset=utf-8", data: RemoteWebUI.appJSData, extraHeaders: "Cache-Control: no-cache\r\nETag: \(Self.jsETag)\r\n", precompressedGzip: Self.jsGzipData)
             }
             return
         }
-        if method == "GET" && (path == "/" || path == "/index.html") {
-            sendData(connection, status: "200 OK", contentType: "text/html; charset=utf-8", data: RemoteWebUI.indexHTMLData, extraHeaders: "Cache-Control: no-cache\r\n")
+        if (method == "GET" || method == "HEAD") && (path == "/" || path == "/index.html") {
+            sendData(connection, status: "200 OK", contentType: "text/html; charset=utf-8", data: RemoteWebUI.indexHTMLData, extraHeaders: "Cache-Control: no-cache\r\n", precompressedGzip: Self.htmlGzipData)
             return
         }
 
         let segments = path.split(separator: "/").map(String.init)
         guard segments.first == "api" else {
             // Fallback SPA routing (/watch/:id, /series/:id, /private/..., etc.)
-            if method == "GET" {
-                sendData(connection, status: "200 OK", contentType: "text/html; charset=utf-8", data: RemoteWebUI.indexHTMLData, extraHeaders: "Cache-Control: no-cache\r\n")
+            if method == "GET" || method == "HEAD" {
+                sendData(connection, status: "200 OK", contentType: "text/html; charset=utf-8", data: RemoteWebUI.indexHTMLData, extraHeaders: "Cache-Control: no-cache\r\n", precompressedGzip: Self.htmlGzipData)
             } else {
                 sendPlain(connection, status: "404 Not Found", body: "Not Found")
             }
@@ -857,28 +999,32 @@ final class RemoteWebServer: ObservableObject {
         let isPriv = context.isPrivate
 
         if method == "GET" && segments == ["library"] {
-            let etag = "\"lib-v4-\(isPriv ? "p" : "n")-\(snap.dataVersion)\""
-            if !isPriv && ifNoneMatch == etag {
+            let etag = "\"lib-v5-\(isPriv ? "p" : "n")-\(snap.dataVersion)\""
+            if !isPriv && Self.etagMatches(ifNoneMatch: ifNoneMatch, etag: etag) {
                 sendNotModified(connection, etag: etag, cacheControl: "no-cache")
                 return
             }
             let data: Data
+            let gzipData: Data?
             if !isPriv, let cached = cachedNormalLibraryJSON, cached.version == snap.dataVersion {
                 data = cached.data
+                gzipData = cached.gzip
             } else if isPriv, let tok = context.privateToken, let cached = cachedPrivateLibraryJSON,
                       cached.version == snap.dataVersion && cached.token == tok {
                 data = cached.data
+                gzipData = cached.gzip
             } else {
                 let payload = buildLibraryPayload(snap: snap, privateToken: context.privateToken)
                 data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{}".utf8)
+                gzipData = GzipCompressor.compress(data)
                 if isPriv, let tok = context.privateToken {
-                    cachedPrivateLibraryJSON = (snap.dataVersion, tok, data)
+                    cachedPrivateLibraryJSON = (snap.dataVersion, tok, data, gzipData)
                 } else if !isPriv {
-                    cachedNormalLibraryJSON = (snap.dataVersion, data)
+                    cachedNormalLibraryJSON = (snap.dataVersion, data, gzipData)
                 }
             }
             let hdrs = isPriv ? "Cache-Control: no-store, private\r\n" : "Cache-Control: no-cache\r\nETag: \(etag)\r\n"
-            sendData(connection, status: "200 OK", contentType: "application/json; charset=utf-8", data: data, extraHeaders: hdrs)
+            sendData(connection, status: "200 OK", contentType: "application/json; charset=utf-8", data: data, extraHeaders: hdrs, precompressedGzip: gzipData)
             return
         }
 
@@ -1276,9 +1422,12 @@ final class RemoteWebServer: ObservableObject {
             if method == "GET", let previewInput = bridgeInputString(for: item, source: src, isPrivate: isPriv) {
                 SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: previewInput, duration: item.duration, isPrivate: isPriv)
             }
+            // Streaming responses always use dedicated Connection: close sockets (never Keep-Alive reuse)
+            httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
             queue.async { [weak self] in
-                if case .smb(let cfg) = access {
-                    // Reuse SMBStreamingServer's idle SMB2 handle pool & Head/Tail RAM edge cache!
+                switch access {
+                case .smb(let cfg):
+                    // Reuse SMBStreamingServer's idle SMB2 handle pool, Head/Tail RAM edge cache, and double-buffered read-ahead!
                     SMBStreamingServer.shared.serveSMBDirectRange(
                         method: method,
                         config: cfg,
@@ -1290,6 +1439,33 @@ final class RemoteWebServer: ObservableObject {
                         queue: queue
                     )
                     return
+                case .webdav(let cfg):
+                    SMBStreamingServer.shared.serveWebDAVDirectRange(
+                        method: method,
+                        config: cfg,
+                        relativePath: relPath,
+                        knownFileSize: knownSize,
+                        fileName: fileName,
+                        isPrivate: isPriv,
+                        rangeHeader: rangeHeader,
+                        connection: connection,
+                        queue: queue
+                    )
+                    return
+                case .nfs(let cfg):
+                    SMBStreamingServer.shared.serveNFSDirectRange(
+                        method: method,
+                        config: cfg,
+                        relativePath: relPath,
+                        fileName: fileName,
+                        isPrivate: isPriv,
+                        rangeHeader: rangeHeader,
+                        connection: connection,
+                        queue: queue
+                    )
+                    return
+                default:
+                    break
                 }
                 self?.serveDirectRange(
                     method: method,
@@ -1316,7 +1492,9 @@ final class RemoteWebServer: ObservableObject {
             }
             let startSec = max(0, Double(queryItems.first(where: { $0.name == "ss" })?.value ?? "0") ?? 0)
             let qualityParam = queryItems.first(where: { $0.name == "q" })?.value ?? "original"
-            let canRemuxVideo = (qualityParam == "original") && Self.isBrowserVideoRemuxable(item: item)
+            let clientSupportsHEVC = (queryItems.first(where: { $0.name == "hevc" })?.value == "1")
+            let canRemuxVideo = (qualityParam == "original") && Self.isBrowserVideoRemuxable(item: item, supportsHEVC: clientSupportsHEVC)
+            let isHEVCRemux = canRemuxVideo && Self.isHEVCVideoCodec(item.videoCodec)
             let (maxH, bitrateKbps): (Int, Int) = {
                 switch qualityParam {
                 case "original", "auto":
@@ -1335,12 +1513,15 @@ final class RemoteWebServer: ObservableObject {
             if method == "GET" {
                 SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: inputSource, duration: item.duration, isPrivate: isPriv)
             }
+            // Live fMP4 transcode streams have no Content-Length and always close on completion/cancel
+            httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
             queue.async { [weak self] in
                 self?.serveBrowserTranscodeFMP4(
                     method: method,
                     inputArg: inputSource,
                     isHTTPInput: isHTTPInput,
                     remuxVideoCopy: canRemuxVideo,
+                    isHEVCRemux: isHEVCRemux,
                     sourceHeight: srcHeight,
                     sourceFPS: srcFPS,
                     maxHeight: maxH,
@@ -1687,65 +1868,115 @@ final class RemoteWebServer: ObservableObject {
     }
 
     private func probePendingHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool) async {
-        let pending = db.fetchAllItems().filter { $0.sourceId == source.id && $0.probeStatus == .pending }
+        guard !activeHeadlessProbeSourceIds.contains(source.id) else { return }
+        activeHeadlessProbeSourceIds.insert(source.id)
+        defer { activeHeadlessProbeSourceIds.remove(source.id) }
+
+        let sourceId = source.id
+        let pending: [MediaItem] = await Task.detached(priority: .utility) {
+            db.fetchAllItems().filter { $0.sourceId == sourceId && $0.probeStatus == .pending }
+        }.value
         guard !pending.isEmpty else { return }
         let access = buildRemoteAccess(for: source, isPrivate: isPriv)
-        var cancelled = false
+        let workItems: [(MediaItem, String)] = pending.compactMap { item in
+            guard let input = bridgeInputString(for: item, source: source, isPrivate: isPriv) else { return nil }
+            return (item, input)
+        }
+        guard !workItems.isEmpty else { return }
+
+        let cancelled = AtomicFlag()
         let taskId = BackgroundTaskCenter.shared.registerTask(
             kind: .probe,
             title: "解析「\(source.name)」",
             isPrivate: isPriv,
             status: .running,
-            totalUnits: pending.count,
-            detail: "待处理 \(pending.count) 项"
+            totalUnits: workItems.count,
+            detail: "待处理 \(workItems.count) 项"
         ) {
-            cancelled = true
+            cancelled.set()
         }
+
+        let maxConcurrency = PowerStateMonitor.canRunBackgroundWorkNow ? 3 : 1
         var done = 0
         var failed = 0
-        for item in pending {
-            if cancelled || (isPriv && !PrivateSpaceManager.shared.isUnlocked) { break }
-            guard let input = bridgeInputString(for: item, source: source, isPrivate: isPriv) else { continue }
-            let result: MediaProbeResult? = await Task.detached(priority: .utility) {
-                if item.mediaKind == .photo {
-                    let pr = access.flatMap { PhotoProbeService.probe(access: $0, relativePath: item.relativePath, itemId: item.id, isPrivate: isPriv) }
-                        ?? PhotoProbeService.probeLocal(path: input, itemId: item.id, isPrivate: isPriv)
-                    guard let pr else { return nil }
-                    return MediaProbeResult(
-                        duration: 0, width: pr.width, height: pr.height, videoCodec: "PHOTO",
-                        audioCodec: nil, frameRate: nil, hdrType: nil, thumbnailPath: pr.thumbnailPath,
-                        needsTimelineFix: false, timelineIssue: nil, capturedAt: pr.capturedAt, cameraModel: pr.cameraModel
-                    )
+        let blockingQueue = DispatchQueue(label: "com.lumina.headless.probe", qos: .utility, attributes: .concurrent)
+
+        await withTaskGroup(of: (MediaItem, MediaProbeResult?).self) { group in
+            var nextIdx = 0
+
+            func enqueueNext() {
+                guard nextIdx < workItems.count, !cancelled.isSet, (!isPriv || PrivateSpaceManager.shared.isUnlocked) else { return }
+                let (item, input) = workItems[nextIdx]
+                nextIdx += 1
+                group.addTask(priority: .utility) {
+                    // Run blocking ffmpeg/SMB I/O on GCD utility queue so Swift's cooperative pool is never starved
+                    let res: MediaProbeResult? = await withCheckedContinuation { cont in
+                        blockingQueue.async {
+                            if cancelled.isSet || (isPriv && !PrivateSpaceManager.shared.isUnlocked) {
+                                cont.resume(returning: nil)
+                                return
+                            }
+                            if item.mediaKind == .photo {
+                                let pr = access.flatMap { PhotoProbeService.probe(access: $0, relativePath: item.relativePath, itemId: item.id, isPrivate: isPriv) }
+                                    ?? PhotoProbeService.probeLocal(path: input, itemId: item.id, isPrivate: isPriv)
+                                guard let pr else { cont.resume(returning: nil); return }
+                                cont.resume(returning: MediaProbeResult(
+                                    duration: 0, width: pr.width, height: pr.height, videoCodec: "PHOTO",
+                                    audioCodec: nil, frameRate: nil, hdrType: nil, thumbnailPath: pr.thumbnailPath,
+                                    needsTimelineFix: false, timelineIssue: nil, capturedAt: pr.capturedAt, cameraModel: pr.cameraModel
+                                ))
+                                return
+                            }
+                            let remoteInfo: (RemoteSourceAccess, String, Int64)? = access.map { ($0, item.relativePath, item.fileSize) }
+                            let r = MediaProbeService.probeAndThumbnail(
+                                input: input, itemId: item.id, fileName: item.fileName,
+                                remoteAccess: remoteInfo, isPrivate: isPriv
+                            )
+                            cont.resume(returning: r)
+                        }
+                    }
+                    return (item, res)
                 }
-                let remoteInfo: (RemoteSourceAccess, String, Int64)? = access.map { ($0, item.relativePath, item.fileSize) }
-                return MediaProbeService.probeAndThumbnail(
-                    input: input, itemId: item.id, fileName: item.fileName,
-                    remoteAccess: remoteInfo, isPrivate: isPriv
-                )
-            }.value
-            done += 1
-            if let result {
-                db.updateProbeResult(
-                    itemId: item.id, duration: result.duration, width: result.width, height: result.height,
-                    videoCodec: result.videoCodec, audioCodec: result.audioCodec, frameRate: result.frameRate,
-                    hdrType: result.hdrType, thumbnailPath: result.thumbnailPath,
-                    status: result.isIncompleteDownload ? .downloading : .done,
-                    needsTimelineFix: result.needsTimelineFix, timelineIssue: result.timelineIssue,
-                    capturedAt: result.capturedAt, cameraModel: result.cameraModel
-                )
-                invalidateSnapshotCache(isPrivate: isPriv)
-            } else {
-                failed += 1
             }
-            BackgroundTaskCenter.shared.updateTask(
-                id: taskId, isPrivate: isPriv, completedUnits: done, totalUnits: pending.count, failedUnits: failed, detail: item.title
-            )
+
+            for _ in 0..<min(maxConcurrency, workItems.count) {
+                enqueueNext()
+            }
+
+            for await (item, result) in group {
+                let dbStillValid = !isPriv || (PrivateSpaceManager.shared.isUnlocked && self.webPrivateDatabase === db)
+                if cancelled.isSet || !dbStillValid {
+                    group.cancelAll()
+                    break
+                }
+                done += 1
+                if let result {
+                    await Task.detached(priority: .utility) {
+                        db.updateProbeResult(
+                            itemId: item.id, duration: result.duration, width: result.width, height: result.height,
+                            videoCodec: result.videoCodec, audioCodec: result.audioCodec, frameRate: result.frameRate,
+                            hdrType: result.hdrType, thumbnailPath: result.thumbnailPath,
+                            status: result.isIncompleteDownload ? .downloading : .done,
+                            needsTimelineFix: result.needsTimelineFix, timelineIssue: result.timelineIssue,
+                            capturedAt: result.capturedAt, cameraModel: result.cameraModel
+                        )
+                    }.value
+                    invalidateSnapshotCache(isPrivate: isPriv)
+                } else {
+                    failed += 1
+                }
+                BackgroundTaskCenter.shared.updateTask(
+                    id: taskId, isPrivate: isPriv, completedUnits: done, totalUnits: workItems.count, failedUnits: failed, detail: item.title
+                )
+                enqueueNext()
+            }
         }
+
         BackgroundTaskCenter.shared.finishTask(
             id: taskId,
             isPrivate: isPriv,
-            status: cancelled ? .cancelled : .completed,
-            detail: cancelled ? "已取消" : "已处理 \(done) 项"
+            status: cancelled.isSet ? .cancelled : .completed,
+            detail: cancelled.isSet ? "已取消" : "已处理 \(done) 项"
         )
     }
 
@@ -1763,8 +1994,10 @@ final class RemoteWebServer: ObservableObject {
 
         func serializeItem(_ item: MediaItem) -> [String: Any] {
             let src = sourceMap[item.sourceId]
-            let directPlayable = Self.isBrowserDirectPlayable(item: item)
-            let remuxable = !directPlayable && Self.isBrowserVideoRemuxable(item: item)
+            let directPlayable = Self.isBrowserDirectPlayable(item: item, supportsHEVC: false)
+            let remuxable = !directPlayable && Self.isBrowserVideoRemuxable(item: item, supportsHEVC: false)
+            let directPlayableHEVC = Self.isBrowserDirectPlayable(item: item, supportsHEVC: true)
+            let remuxableHEVC = !directPlayableHEVC && Self.isBrowserVideoRemuxable(item: item, supportsHEVC: true)
             var dict: [String: Any] = [
                 "id": item.id.uuidString,
                 "sourceId": item.sourceId.uuidString,
@@ -1791,6 +2024,8 @@ final class RemoteWebServer: ObservableObject {
                 "resolutionBadge": item.resolutionBadge ?? "",
                 "directPlayable": directPlayable,
                 "remuxable": remuxable,
+                "directPlayableHEVC": directPlayableHEVC,
+                "remuxableHEVC": remuxableHEVC,
                 "needsTimelineFix": item.needsTimelineFix,
                 "modifiedAt": item.modifiedAt.timeIntervalSince1970
             ]
@@ -1863,24 +2098,40 @@ final class RemoteWebServer: ObservableObject {
         return root
     }
 
-    static func isBrowserDirectPlayable(item: MediaItem) -> Bool {
+    static func isHEVCVideoCodec(_ codec: String?) -> Bool {
+        let vc = (codec ?? "").uppercased()
+        return vc == "HEVC" || vc == "H.265" || vc == "H265" || vc == "X265"
+    }
+
+    static func isDolbyVision(_ hdrType: String?) -> Bool {
+        let hdr = (hdrType ?? "").uppercased()
+        return hdr == "DV" || hdr.contains("DOLBY")
+    }
+
+    static func isBrowserDirectPlayable(item: MediaItem, supportsHEVC: Bool = false) -> Bool {
         if item.needsTimelineFix { return false }
         let ext = URL(fileURLWithPath: item.fileName).pathExtension.lowercased()
         guard ext == "mp4" || ext == "m4v" || ext == "webm" else { return false }
         let vc = (item.videoCodec ?? "").uppercased()
         let ac = (item.audioCodec ?? "").uppercased()
-        let videoOK = vc == "H.264" || vc == "AVC" || vc == "VP9" || vc == "AV1"
+        let hevcOK = supportsHEVC && ext != "webm" && isHEVCVideoCodec(vc) && !isDolbyVision(item.hdrType)
+        let videoOK = vc == "H.264" || vc == "AVC" || vc == "VP9" || vc == "AV1" || hevcOK
         let audioOK = ac.isEmpty || ac == "AAC" || ac == "OPUS" || ac == "MP3"
         return videoOK && audioOK
     }
 
     /// True when video stream can be copied losslessly (`-c:v copy`, ~0% CPU) into Fragmented MP4 while transcoding only incompatible audio (DTS/EAC3/AC3 -> AAC).
-    static func isBrowserVideoRemuxable(item: MediaItem) -> Bool {
+    /// Supports both H.264 and non-Dolby-Vision HEVC (`-tag:v hvc1`) when the client browser advertises native HEVC decoding.
+    static func isBrowserVideoRemuxable(item: MediaItem, supportsHEVC: Bool = false) -> Bool {
         if item.needsTimelineFix { return false }
+        let ext = URL(fileURLWithPath: item.fileName).pathExtension.lowercased()
         let vc = (item.videoCodec ?? "").uppercased()
         let isH264 = (vc == "H.264" || vc == "AVC")
+        // Restrict HEVC lossless copy to containers with clean out-of-band extradata (avoid Annex-B TS/AVI glitches)
+        let cleanHEVCContainer = (ext == "mkv" || ext == "mp4" || ext == "m4v" || ext == "mov")
+        let isSafeHEVC = supportsHEVC && cleanHEVCContainer && isHEVCVideoCodec(vc) && !isDolbyVision(item.hdrType)
         let normalFPS = (item.frameRate ?? 30) <= 65
-        return isH264 && normalFPS
+        return (isH264 || isSafeHEVC) && normalFPS
     }
 
     // MARK: - Direct Range Streaming (Local / SMB / WebDAV / FTP / NFS)
@@ -1985,6 +2236,7 @@ final class RemoteWebServer: ObservableObject {
         inputArg: String,
         isHTTPInput: Bool,
         remuxVideoCopy: Bool,
+        isHEVCRemux: Bool = false,
         sourceHeight: Int,
         sourceFPS: Double,
         maxHeight: Int,
@@ -2025,10 +2277,14 @@ final class RemoteWebServer: ObservableObject {
 
         if remuxVideoCopy {
             // Lossless video remux (-c:v copy): 100% original picture quality, <1% CPU!
+            // Safari & Chrome strictly require `hvc1` sample entry tag (not `hev1`) for HEVC fMP4 playback.
             args += [
                 "-c:v", "copy",
                 "-avoid_negative_ts", "make_zero"
             ]
+            if isHEVCRemux {
+                args += ["-tag:v", "hvc1"]
+            }
         } else {
             // Skip redundant CPU software scaling when source resolution & FPS already fit target tier!
             var vfParts: [String] = []
@@ -2206,7 +2462,29 @@ final class RemoteWebServer: ObservableObject {
         return name
     }
 
-    // MARK: - HTTP Response Helpers
+    // MARK: - HTTP Response Helpers (Keep-Alive + GZIP Compression)
+
+    nonisolated private static func isCompressibleContentType(_ contentType: String) -> Bool {
+        let lower = contentType.lowercased()
+        return lower.hasPrefix("application/json")
+            || lower.hasPrefix("text/html")
+            || lower.hasPrefix("text/css")
+            || lower.hasPrefix("application/javascript")
+            || lower.hasPrefix("text/vtt")
+    }
+
+    nonisolated private func finishFixedLengthResponse(_ connection: NWConnection, session: HTTPConnectionSession?, error: NWError?) {
+        guard error == nil, let session, session.completeRequestAndCheckKeepAlive() else {
+            httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
+            connection.cancel()
+            return
+        }
+        let nextBuffer = session.takeTrailingBuffer()
+        armIdleTimeout(session: session)
+        session.queue.async { [weak self] in
+            self?.receiveHTTPRequest(connection: connection, buffer: nextBuffer, queue: session.queue)
+        }
+    }
 
     nonisolated private func sendJSON(_ connection: NWConnection, status: String, payload: Any) {
         let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{}".utf8)
@@ -2218,9 +2496,12 @@ final class RemoteWebServer: ObservableObject {
     }
 
     nonisolated private func sendNotModified(_ connection: NWConnection, etag: String, cacheControl: String) {
-        let resp = "HTTP/1.1 304 Not Modified\r\nETag: \(etag)\r\nCache-Control: \(cacheControl)\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
-        connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in
-            connection.cancel()
+        let session = httpSessionRegistry.lookup(for: connection)
+        let keepAlive = session?.shouldKeepAlive ?? false
+        var resp = "HTTP/1.1 304 Not Modified\r\nETag: \(etag)\r\nCache-Control: \(cacheControl)\r\nVary: Accept-Encoding\r\nAccess-Control-Allow-Origin: *\r\n"
+        resp += keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n\r\n" : "Connection: close\r\n\r\n"
+        connection.send(content: Data(resp.utf8), completion: .contentProcessed { [weak self] error in
+            self?.finishFixedLengthResponse(connection, session: keepAlive ? session : nil, error: error)
         })
     }
 
@@ -2229,18 +2510,39 @@ final class RemoteWebServer: ObservableObject {
         status: String,
         contentType: String,
         data: Data,
-        extraHeaders: String = ""
+        extraHeaders: String = "",
+        precompressedGzip: Data? = nil
     ) {
+        let session = httpSessionRegistry.lookup(for: connection)
+        let keepAlive = session?.shouldKeepAlive ?? false
+        let acceptsGzip = session?.acceptsGzip ?? false
+        let isHead = session?.isHead ?? false
+
+        var bodyToSend = data
+        var encodingHeader = ""
+        if acceptsGzip && data.count >= 1024 && Self.isCompressibleContentType(contentType) {
+            if let pre = precompressedGzip {
+                bodyToSend = pre
+                encodingHeader = "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+            } else if let gz = GzipCompressor.compress(data) {
+                bodyToSend = gz
+                encodingHeader = "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+            }
+        }
+
         var header = "HTTP/1.1 \(status)\r\n"
         header += "Content-Type: \(contentType)\r\n"
-        header += "Content-Length: \(data.count)\r\n"
+        header += "Content-Length: \(bodyToSend.count)\r\n"
         header += "Access-Control-Allow-Origin: *\r\n"
+        header += encodingHeader
         header += extraHeaders
-        header += "Connection: close\r\n\r\n"
+        header += keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n\r\n" : "Connection: close\r\n\r\n"
         var full = Data(header.utf8)
-        full.append(data)
-        connection.send(content: full, completion: .contentProcessed { _ in
-            connection.cancel()
+        if !isHead {
+            full.append(bodyToSend)
+        }
+        connection.send(content: full, completion: .contentProcessed { [weak self] error in
+            self?.finishFixedLengthResponse(connection, session: keepAlive ? session : nil, error: error)
         })
     }
 
@@ -2259,6 +2561,129 @@ private final class RemoteReaderBox: @unchecked Sendable {
 }
 
 private typealias RemoteFlag = AtomicFlag
+
+/// Tracks per-socket HTTP/1.1 Keep-Alive state, idle timeout, and pipelined trailing bytes.
+private final class HTTPConnectionSession: @unchecked Sendable {
+    let connection: NWConnection
+    let queue: DispatchQueue
+
+    private let lock = NSLock()
+    private var _keepAlive = false
+    private var _acceptsGzip = false
+    private var _isHead = false
+    private var _requestsHandled = 0
+    private var _trailingBuffer = Data()
+    private var _idleWorkItem: DispatchWorkItem?
+    private static let maxRequestsPerConnection = 100
+
+    init(connection: NWConnection, queue: DispatchQueue) {
+        self.connection = connection
+        self.queue = queue
+    }
+
+    var shouldKeepAlive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        // Request #100 (`_requestsHandled == 99`) must advertise `Connection: close` so client & server agree
+        return _keepAlive && (_requestsHandled + 1) < Self.maxRequestsPerConnection
+    }
+
+    var acceptsGzip: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _acceptsGzip
+    }
+
+    var isHead: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isHead
+    }
+
+    func beginRequest(keepAlive: Bool, acceptsGzip: Bool, isHead: Bool, trailingBuffer: Data) {
+        lock.lock()
+        _keepAlive = keepAlive
+        _acceptsGzip = acceptsGzip
+        _isHead = isHead
+        _trailingBuffer = trailingBuffer
+        lock.unlock()
+    }
+
+    func completeRequestAndCheckKeepAlive() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        _requestsHandled += 1
+        return _keepAlive && _requestsHandled < Self.maxRequestsPerConnection
+    }
+
+    func takeTrailingBuffer() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        let buf = _trailingBuffer
+        _trailingBuffer = Data()
+        return buf
+    }
+
+    func scheduleIdleTimeout(seconds: Double, onTimeout: @escaping () -> Void) {
+        lock.lock()
+        _idleWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.clearIdleWorkItem()
+            onTimeout()
+        }
+        _idleWorkItem = work
+        lock.unlock()
+        queue.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    private func clearIdleWorkItem() {
+        lock.lock()
+        _idleWorkItem = nil
+        lock.unlock()
+    }
+
+    func cancelIdleTimer() {
+        lock.lock()
+        _idleWorkItem?.cancel()
+        _idleWorkItem = nil
+        lock.unlock()
+    }
+}
+
+private final class HTTPConnectionSessionRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [ObjectIdentifier: HTTPConnectionSession] = [:]
+
+    func register(_ session: HTTPConnectionSession, for connection: NWConnection) {
+        lock.lock()
+        sessions[ObjectIdentifier(connection)] = session
+        lock.unlock()
+    }
+
+    func lookup(for connection: NWConnection) -> HTTPConnectionSession? {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions[ObjectIdentifier(connection)]
+    }
+
+    @discardableResult
+    func remove(for connection: NWConnection) -> HTTPConnectionSession? {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions.removeValue(forKey: ObjectIdentifier(connection))
+    }
+
+    func cancelAll() {
+        lock.lock()
+        let active = Array(sessions.values)
+        sessions.removeAll()
+        lock.unlock()
+        for session in active {
+            session.cancelIdleTimer()
+            session.connection.cancel()
+        }
+    }
+}
 
 private final class RemoteProcessRegistry: @unchecked Sendable {
     private let lock = NSLock()

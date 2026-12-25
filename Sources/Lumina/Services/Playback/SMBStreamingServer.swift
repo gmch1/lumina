@@ -140,16 +140,18 @@ final class SMBStreamingServer {
     private let smbPoolMaxTotal = 10
     private let smbPoolIdleTTL: TimeInterval = 25
 
-    /// RAM-only MKV/MP4 Head (256 KB) + Tail (2 MB) metadata edge cache.
+    /// RAM-only MKV/MP4 Head (256 KB) + Tail (2 MB) metadata edge cache with 5-min TTL & size validation.
     /// Serves repeated MKV EBML headers / Cues seek tables and MP4 moov atoms in ~0.05ms with ZERO Wi-Fi roundtrips!
     private final class FileEdgeCacheEntry {
         let fileSize: Int64
+        let cachedAt: Date
         var headData: Data?        // [0 ..< headData.count]
         var tailOffset: Int64 = 0
         var tailData: Data?        // [tailOffset ..< tailOffset + tailData.count]
 
-        init(fileSize: Int64) {
+        init(fileSize: Int64, cachedAt: Date = Date()) {
             self.fileSize = fileSize
+            self.cachedAt = cachedAt
         }
     }
     private let normalEdgeCache = NSCache<NSString, FileEdgeCacheEntry>()
@@ -157,6 +159,7 @@ final class SMBStreamingServer {
     private let edgeCacheLock = NSLock()
     private static let edgeHeadSize: Int = 256 * 1024        // 256 KB
     private static let edgeTailSize: Int64 = 2 * 1024 * 1024 // 2 MB
+    private static let edgeCacheTTL: TimeInterval = 300      // 5 min TTL to prevent stale replaced files
 
     private var listener: NWListener?
     private let sessionToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -173,7 +176,9 @@ final class SMBStreamingServer {
     func startIfNeeded() {
         guard listener == nil else { return }
         do {
-            let params = NWParameters.tcp
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
             params.allowLocalEndpointReuse = true
             params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
 
@@ -305,11 +310,24 @@ final class SMBStreamingServer {
         }
     }
 
-    private func cachedEdgeSlice(key: String, isPrivate: Bool, start: Int64, endInclusive: Int64) -> (fileSize: Int64, data: Data)? {
+    private func validEdgeEntryLocked(cache: NSCache<NSString, FileEdgeCacheEntry>, key: String, expectedFileSize: Int64? = nil) -> FileEdgeCacheEntry? {
+        guard let entry = cache.object(forKey: key as NSString) else { return nil }
+        if Date().timeIntervalSince(entry.cachedAt) > Self.edgeCacheTTL {
+            cache.removeObject(forKey: key as NSString)
+            return nil
+        }
+        if let expected = expectedFileSize, expected > 0, entry.fileSize != expected {
+            cache.removeObject(forKey: key as NSString)
+            return nil
+        }
+        return entry
+    }
+
+    private func cachedEdgeSlice(key: String, isPrivate: Bool, start: Int64, endInclusive: Int64, expectedFileSize: Int64? = nil) -> (fileSize: Int64, data: Data)? {
         let cache = isPrivate ? privateEdgeCache : normalEdgeCache
         edgeCacheLock.lock()
         defer { edgeCacheLock.unlock() }
-        guard let entry = cache.object(forKey: key as NSString) else { return nil }
+        guard let entry = validEdgeEntryLocked(cache: cache, key: key, expectedFileSize: expectedFileSize) else { return nil }
         let reqLen = endInclusive - start + 1
         // 1. Check Head slice [0 ..< headData.count] — supports BOTH exact range and open-ended `bytes=0-` prefix!
         if let head = entry.headData, start >= 0, start < Int64(head.count) {
@@ -331,11 +349,11 @@ final class SMBStreamingServer {
         return nil
     }
 
-    private func lookupCachedFileSize(key: String, isPrivate: Bool) -> Int64? {
+    private func lookupCachedFileSize(key: String, isPrivate: Bool, expectedFileSize: Int64? = nil) -> Int64? {
         let cache = isPrivate ? privateEdgeCache : normalEdgeCache
         edgeCacheLock.lock()
         defer { edgeCacheLock.unlock() }
-        return cache.object(forKey: key as NSString)?.fileSize
+        return validEdgeEntryLocked(cache: cache, key: key, expectedFileSize: expectedFileSize)?.fileSize
     }
 
     private func populateEdgeCacheIfNeeded(
@@ -344,15 +362,32 @@ final class SMBStreamingServer {
         handle: SMBReadHandle,
         requestedStart: Int64
     ) {
-        let totalSize = handle.fileSize
+        populateGenericEdgeCacheIfNeeded(
+            key: key,
+            isPrivate: isPrivate,
+            totalSize: handle.fileSize,
+            requestedStart: requestedStart
+        ) { off, len in
+            try? handle.pread(offset: off, length: len)
+        }
+    }
+
+    private func populateGenericEdgeCacheIfNeeded(
+        key: String,
+        isPrivate: Bool,
+        totalSize: Int64,
+        requestedStart: Int64,
+        readSlice: (UInt64, Int) -> Data?
+    ) {
         guard totalSize > 0 else { return }
         let cache = isPrivate ? privateEdgeCache : normalEdgeCache
 
         edgeCacheLock.lock()
-        let existing = cache.object(forKey: key as NSString)
+        let existing = validEdgeEntryLocked(cache: cache, key: key, expectedFileSize: totalSize)
         let needHead = (requestedStart < Int64(Self.edgeHeadSize)) && (existing?.headData == nil)
-        let tailStart = max(0, totalSize - Self.edgeTailSize)
-        let needTail = (requestedStart >= tailStart) && (existing?.tailData == nil)
+        // Avoid double-reading small files (<= edgeHeadSize) into both headData and tailData!
+        let tailStart = max(Int64(Self.edgeHeadSize), totalSize - Self.edgeTailSize)
+        let needTail = (totalSize > Int64(Self.edgeHeadSize)) && (requestedStart >= tailStart) && (existing?.tailData == nil)
         edgeCacheLock.unlock()
 
         guard needHead || needTail else { return }
@@ -361,15 +396,15 @@ final class SMBStreamingServer {
         var newTail: Data?
         if needHead {
             let len = Int(min(Int64(Self.edgeHeadSize), totalSize))
-            newHead = try? handle.pread(offset: 0, length: len)
+            newHead = readSlice(0, len)
         }
         if needTail {
             let len = Int(totalSize - tailStart)
-            newTail = try? handle.pread(offset: UInt64(tailStart), length: len)
+            newTail = readSlice(UInt64(tailStart), len)
         }
 
         edgeCacheLock.lock()
-        let entry = cache.object(forKey: key as NSString) ?? FileEdgeCacheEntry(fileSize: totalSize)
+        let entry = validEdgeEntryLocked(cache: cache, key: key, expectedFileSize: totalSize) ?? FileEdgeCacheEntry(fileSize: totalSize)
         if let newHead, !newHead.isEmpty { entry.headData = newHead }
         if let newTail, !newTail.isEmpty {
             entry.tailOffset = tailStart
@@ -670,6 +705,7 @@ final class SMBStreamingServer {
                 relativePath: relativePath,
                 knownFileSize: fileSize,
                 fileName: target.fileName,
+                isPrivate: target.isPrivate,
                 rangeHeader: rangeHeader,
                 connection: connection,
                 queue: queue
@@ -691,6 +727,7 @@ final class SMBStreamingServer {
                 config: config,
                 relativePath: relativePath,
                 fileName: target.fileName,
+                isPrivate: target.isPrivate,
                 rangeHeader: rangeHeader,
                 connection: connection,
                 queue: queue
@@ -722,6 +759,54 @@ final class SMBStreamingServer {
         queue: DispatchQueue
     ) {
         serveSMBDirectStream(
+            method: method,
+            config: config,
+            relativePath: relativePath,
+            fileName: fileName,
+            isPrivate: isPrivate,
+            rangeHeader: rangeHeader,
+            connection: connection,
+            queue: queue
+        )
+    }
+
+    /// Public entry point so `RemoteWebServer` Direct Play reuses the Head/Tail RAM edge cache
+    /// on WebDAV & NFS too (0.05ms MKV Cues / MP4 moov hits over LAN).
+    func serveWebDAVDirectRange(
+        method: String,
+        config: WebDAVConfig,
+        relativePath: String,
+        knownFileSize: Int64,
+        fileName: String,
+        isPrivate: Bool,
+        rangeHeader: String?,
+        connection: NWConnection,
+        queue: DispatchQueue
+    ) {
+        serveWebDAVDirectStream(
+            method: method,
+            config: config,
+            relativePath: relativePath,
+            knownFileSize: knownFileSize,
+            fileName: fileName,
+            isPrivate: isPrivate,
+            rangeHeader: rangeHeader,
+            connection: connection,
+            queue: queue
+        )
+    }
+
+    func serveNFSDirectRange(
+        method: String,
+        config: NFSConfig,
+        relativePath: String,
+        fileName: String,
+        isPrivate: Bool,
+        rangeHeader: String?,
+        connection: NWConnection,
+        queue: DispatchQueue
+    ) {
+        serveNFSDirectStream(
             method: method,
             config: config,
             relativePath: relativePath,
@@ -775,15 +860,25 @@ final class SMBStreamingServer {
                 // Open-ended prefix hit (e.g. `Range: bytes=0-` MKV header probe): deliver first 256 KB in 0.05ms from RAM,
                 // and ONLY check out an SMB handle if the client actually stays connected past the header!
                 let cancelled = ManagedFlag()
+                let cancelCallbackLock = NSLock()
+                var onCancelExtra: (() -> Void)?
+                let triggerCancel: () -> Void = {
+                    cancelled.set()
+                    cancelCallbackLock.lock()
+                    let cb = onCancelExtra
+                    onCancelExtra = nil
+                    cancelCallbackLock.unlock()
+                    cb?()
+                }
                 connection.stateUpdateHandler = { state in
                     switch state {
-                    case .cancelled, .failed: cancelled.set()
+                    case .cancelled, .failed: triggerCancel()
                     default: break
                     }
                 }
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
                     if isComplete || error != nil {
-                        cancelled.set()
+                        triggerCancel()
                         connection.cancel()
                     }
                 }
@@ -799,7 +894,7 @@ final class SMBStreamingServer {
                         }
                         do {
                             let lease = try self.checkoutSMBHandle(config: config, relativePath: relativePath, isPrivate: isPrivate)
-                            self.streamSMBLoop(
+                            self.startSMBPipelinedStreaming(
                                 connection: connection,
                                 handle: lease.handle,
                                 config: config,
@@ -808,9 +903,20 @@ final class SMBStreamingServer {
                                 isPrivate: isPrivate,
                                 canRetryStaleHandle: lease.reused,
                                 isFirstChunk: false,
-                                offset: UInt64(nextOffset),
+                                startOffset: UInt64(nextOffset),
                                 endInclusive: UInt64(end),
                                 cancelled: cancelled,
+                                registerReceiveHook: false,
+                                attachCancelHook: { hook in
+                                    cancelCallbackLock.lock()
+                                    if cancelled.isSet {
+                                        cancelCallbackLock.unlock()
+                                        hook()
+                                    } else {
+                                        onCancelExtra = hook
+                                        cancelCallbackLock.unlock()
+                                    }
+                                },
                                 queue: queue
                             )
                         } catch {
@@ -824,7 +930,8 @@ final class SMBStreamingServer {
 
         do {
             let lease = try checkoutSMBHandle(config: config, relativePath: relativePath, isPrivate: isPrivate)
-            let handle = lease.handle
+            var handle = lease.handle
+            var canRetryStale = lease.reused
             let totalSize = handle.fileSize
             guard totalSize > 0 else {
                 releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: false)
@@ -860,7 +967,14 @@ final class SMBStreamingServer {
 
             // Populate head/tail edge cache if this request touches MKV header or Cues tail!
             populateEdgeCacheIfNeeded(key: poolKey, isPrivate: isPrivate, handle: handle, requestedStart: start)
-            if let hit = cachedEdgeSlice(key: poolKey, isPrivate: isPrivate, start: start, endInclusive: end),
+            // If the reused pooled handle died during edge-cache prefetch, transparently reopen BEFORE sending headers!
+            if !handle.isHealthy && canRetryStale {
+                handle.close()
+                handle = try SMBReadHandle(config: config, relativePath: relativePath)
+                canRetryStale = false
+                populateEdgeCacheIfNeeded(key: poolKey, isPrivate: isPrivate, handle: handle, requestedStart: start)
+            }
+            if let hit = cachedEdgeSlice(key: poolKey, isPrivate: isPrivate, start: start, endInclusive: end, expectedFileSize: totalSize),
                start + Int64(hit.data.count) > end {
                 releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: handle.isHealthy)
                 var resp = Data(header.utf8)
@@ -870,44 +984,67 @@ final class SMBStreamingServer {
             }
 
             let cancelled = ManagedFlag()
+            let cancelCallbackLock = NSLock()
+            var onCancelExtra: (() -> Void)?
+            let triggerCancel: () -> Void = {
+                cancelled.set()
+                cancelCallbackLock.lock()
+                let cb = onCancelExtra
+                onCancelExtra = nil
+                cancelCallbackLock.unlock()
+                cb?()
+            }
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .cancelled, .failed:
-                    cancelled.set()
+                    triggerCancel()
                 default:
                     break
                 }
             }
             connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
                 if isComplete || error != nil {
-                    cancelled.set()
+                    triggerCancel()
                     connection.cancel()
                 }
             }
 
+            let activeHandle = handle
+            let retryStale = canRetryStale
             connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
                 guard let self else {
-                    handle.close()
+                    activeHandle.close()
                     connection.cancel()
                     return
                 }
                 if error != nil || cancelled.isSet {
-                    self.releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: handle.isHealthy)
+                    self.releaseSMBHandle(activeHandle, key: poolKey, isPrivate: isPrivate, healthy: activeHandle.isHealthy)
                     connection.cancel()
                     return
                 }
-                self.streamSMBLoop(
+                self.startSMBPipelinedStreaming(
                     connection: connection,
-                    handle: handle,
+                    handle: activeHandle,
                     config: config,
                     relativePath: relativePath,
                     poolKey: poolKey,
                     isPrivate: isPrivate,
-                    canRetryStaleHandle: lease.reused,
+                    canRetryStaleHandle: retryStale,
                     isFirstChunk: true,
-                    offset: UInt64(start),
+                    startOffset: UInt64(start),
                     endInclusive: UInt64(end),
                     cancelled: cancelled,
+                    registerReceiveHook: false,
+                    attachCancelHook: { hook in
+                        cancelCallbackLock.lock()
+                        if cancelled.isSet {
+                            cancelCallbackLock.unlock()
+                            hook()
+                        } else {
+                            onCancelExtra = hook
+                            cancelCallbackLock.unlock()
+                        }
+                    },
                     queue: queue
                 )
             })
@@ -918,7 +1055,10 @@ final class SMBStreamingServer {
         }
     }
 
-    private func streamSMBLoop(
+    /// Launches a thread-safe double-buffered SMB2 read-ahead pipeline:
+    /// while chunk N (4 MB) is being transmitted over TCP/Wi-Fi, chunk N+1 (4 MB) is pre-fetched
+    /// concurrently from the NAS on a dedicated serial I/O queue that exclusively owns `SMBReadHandle`.
+    private func startSMBPipelinedStreaming(
         connection: NWConnection,
         handle: SMBReadHandle,
         config: SMBConfig,
@@ -927,76 +1067,126 @@ final class SMBStreamingServer {
         isPrivate: Bool,
         canRetryStaleHandle: Bool,
         isFirstChunk: Bool,
-        offset: UInt64,
+        startOffset: UInt64,
         endInclusive: UInt64,
         cancelled: ManagedFlag,
+        registerReceiveHook: Bool = true,
+        attachCancelHook: ((@escaping () -> Void) -> Void)? = nil,
         queue: DispatchQueue
     ) {
-        if cancelled.isSet || offset > endInclusive {
-            releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: handle.isHealthy)
-            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
-                connection.cancel()
-            })
-            return
-        }
-
-        // First chunk: 256 KB for instant probe/TTFB; steady state: 4 MB saturating 4x multi-credit async SMB2 pipelining!
-        let chunkSize: UInt64 = isFirstChunk ? (256 * 1024) : (4 * 1024 * 1024)
-        let remaining = endInclusive - offset + 1
-        let toRead = Int(min(chunkSize, remaining))
-
         var activeHandle = handle
-        let chunk: Data
-        do {
-            chunk = try activeHandle.pread(offset: offset, length: toRead)
-        } catch {
-            activeHandle.close()
-            if canRetryStaleHandle && !cancelled.isSet,
-               let fresh = try? SMBReadHandle(config: config, relativePath: relativePath),
-               let retried = try? fresh.pread(offset: offset, length: toRead) {
-                activeHandle = fresh
-                chunk = retried
-            } else {
-                connection.cancel()
-                return
+        var allowStaleRetry = canRetryStaleHandle
+
+        let pipeline = ReadAheadPipeline(
+            startOffset: startOffset,
+            endInclusive: endInclusive,
+            firstChunkSize: isFirstChunk ? (256 * 1024) : (4 * 1024 * 1024),
+            steadyChunkSize: 4 * 1024 * 1024,
+            deliveryQueue: queue,
+            readChunk: { offset, length in
+                do {
+                    let data = try activeHandle.pread(offset: offset, length: length)
+                    allowStaleRetry = false
+                    return data
+                } catch {
+                    activeHandle.close()
+                    if allowStaleRetry,
+                       let fresh = try? SMBReadHandle(config: config, relativePath: relativePath),
+                       let retried = try? fresh.pread(offset: offset, length: length) {
+                        activeHandle = fresh
+                        allowStaleRetry = false
+                        return retried
+                    }
+                    throw error
+                }
+            },
+            onRelease: { [weak self] healthy in
+                if let self {
+                    self.releaseSMBHandle(activeHandle, key: poolKey, isPrivate: isPrivate, healthy: healthy && activeHandle.isHealthy)
+                } else {
+                    activeHandle.close()
+                }
+            }
+        )
+
+        if let attachCancelHook {
+            attachCancelHook { pipeline.cancel() }
+        } else {
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .cancelled, .failed:
+                    cancelled.set()
+                    pipeline.cancel()
+                default:
+                    break
+                }
+            }
+            if registerReceiveHook {
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+                    if isComplete || error != nil {
+                        cancelled.set()
+                        pipeline.cancel()
+                        connection.cancel()
+                    }
+                }
             }
         }
 
-        if chunk.isEmpty || cancelled.isSet {
-            releaseSMBHandle(activeHandle, key: poolKey, isPrivate: isPrivate, healthy: !chunk.isEmpty && activeHandle.isHealthy)
+        if cancelled.isSet {
+            pipeline.cancel()
             connection.cancel()
             return
         }
-        recordTransferredBytes(chunk.count)
-        let nextOffset = offset + UInt64(chunk.count)
-        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+
+        drainPipelineLoop(connection: connection, pipeline: pipeline, cancelled: cancelled)
+    }
+
+    private func drainPipelineLoop(
+        connection: NWConnection,
+        pipeline: ReadAheadPipeline,
+        cancelled: ManagedFlag
+    ) {
+        if cancelled.isSet {
+            pipeline.cancel()
+            connection.cancel()
+            return
+        }
+        pipeline.nextChunk { [weak self] chunk in
             guard let self else {
-                activeHandle.close()
+                pipeline.cancel()
                 connection.cancel()
                 return
             }
-            if error != nil || cancelled.isSet {
-                self.releaseSMBHandle(activeHandle, key: poolKey, isPrivate: isPrivate, healthy: activeHandle.isHealthy)
+            if cancelled.isSet {
+                pipeline.cancel()
                 connection.cancel()
                 return
             }
-            queue.async {
-                self.streamSMBLoop(
-                    connection: connection,
-                    handle: activeHandle,
-                    config: config,
-                    relativePath: relativePath,
-                    poolKey: poolKey,
-                    isPrivate: isPrivate,
-                    canRetryStaleHandle: false,
-                    isFirstChunk: false,
-                    offset: nextOffset,
-                    endInclusive: endInclusive,
-                    cancelled: cancelled,
-                    queue: queue
-                )
+            guard let chunk, !chunk.isEmpty else {
+                if pipeline.didFinishCleanly {
+                    connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
+                        connection.cancel()
+                    })
+                } else {
+                    connection.cancel()
+                }
+                return
             }
-        })
+            self.recordTransferredBytes(chunk.count)
+            connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+                guard let self else {
+                    pipeline.cancel()
+                    connection.cancel()
+                    return
+                }
+                if error != nil || cancelled.isSet {
+                    pipeline.cancel()
+                    connection.cancel()
+                    return
+                }
+                self.drainPipelineLoop(connection: connection, pipeline: pipeline, cancelled: cancelled)
+            })
+        }
     }
 
     // MARK: - Unified Chunked Range Streaming (WebDAV / NFS / Local)
@@ -1120,7 +1310,7 @@ final class SMBStreamingServer {
         })
     }
 
-    // MARK: - Direct WebDAV Range Streaming
+    // MARK: - Direct WebDAV Range Streaming (with Head/Tail RAM Edge Cache)
 
     private func serveWebDAVDirectStream(
         method: String,
@@ -1128,16 +1318,54 @@ final class SMBStreamingServer {
         relativePath: String,
         knownFileSize: Int64,
         fileName: String,
+        isPrivate: Bool,
         rangeHeader: String?,
         connection: NWConnection,
         queue: DispatchQueue
     ) {
+        let edgeKey = "\(isPrivate ? "p" : "n")|dav|\(config.host):\(config.port)/\(config.subpath)/\(relativePath)"
+        if tryServeEdgeCachedRange(
+            edgeKey: edgeKey,
+            isPrivate: isPrivate,
+            expectedFileSize: knownFileSize > 0 ? knownFileSize : nil,
+            method: method,
+            fileName: fileName,
+            rangeHeader: rangeHeader,
+            connection: connection,
+            queue: queue,
+            openContinuation: {
+                guard let h = try? WebDAVReadHandle(config: config, relativePath: relativePath, knownFileSize: knownFileSize > 0 ? knownFileSize : nil) else {
+                    return nil
+                }
+                return (readChunk: { off, len in try? h.pread(offset: off, length: len) }, onClose: { h.close() })
+            }
+        ) {
+            return
+        }
         do {
             let handle = try WebDAVReadHandle(
                 config: config,
                 relativePath: relativePath,
                 knownFileSize: knownFileSize > 0 ? knownFileSize : nil
             )
+            if method != "HEAD", let (start, end, isPartial) = HTTPMediaHelper.parseByteRange(rangeHeader, totalSize: handle.fileSize) {
+                populateGenericEdgeCacheIfNeeded(key: edgeKey, isPrivate: isPrivate, totalSize: handle.fileSize, requestedStart: start) { off, len in
+                    try? handle.pread(offset: off, length: len)
+                }
+                if let hit = cachedEdgeSlice(key: edgeKey, isPrivate: isPrivate, start: start, endInclusive: end, expectedFileSize: handle.fileSize),
+                   start + Int64(hit.data.count) > end {
+                    handle.close()
+                    let contentLength = end - start + 1
+                    var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+                    header += "Content-Type: \(HTTPMediaHelper.videoMimeType(for: fileName))\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
+                    if isPartial { header += "Content-Range: bytes \(start)-\(end)/\(hit.fileSize)\r\n" }
+                    header += "Connection: close\r\n\r\n"
+                    var resp = Data(header.utf8)
+                    resp.append(hit.data)
+                    connection.send(content: resp, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+                    return
+                }
+            }
             serveChunkedRangeStream(
                 method: method,
                 fileName: fileName,
@@ -1254,19 +1482,55 @@ final class SMBStreamingServer {
         }
     }
 
-    // MARK: - Direct NFS Range Streaming
+    // MARK: - Direct NFS Range Streaming (with Head/Tail RAM Edge Cache)
 
     private func serveNFSDirectStream(
         method: String,
         config: NFSConfig,
         relativePath: String,
         fileName: String,
+        isPrivate: Bool,
         rangeHeader: String?,
         connection: NWConnection,
         queue: DispatchQueue
     ) {
+        let edgeKey = "\(isPrivate ? "p" : "n")|nfs|\(config.host):\(config.port)/\(config.exportPath)/\(config.subpath)/\(relativePath)"
+        if tryServeEdgeCachedRange(
+            edgeKey: edgeKey,
+            isPrivate: isPrivate,
+            expectedFileSize: nil,
+            method: method,
+            fileName: fileName,
+            rangeHeader: rangeHeader,
+            connection: connection,
+            queue: queue,
+            openContinuation: {
+                guard let h = try? NFSReadHandle(config: config, relativePath: relativePath) else { return nil }
+                return (readChunk: { off, len in try? h.pread(offset: off, length: len) }, onClose: { h.close() })
+            }
+        ) {
+            return
+        }
         do {
             let handle = try NFSReadHandle(config: config, relativePath: relativePath)
+            if method != "HEAD", let (start, end, isPartial) = HTTPMediaHelper.parseByteRange(rangeHeader, totalSize: handle.fileSize) {
+                populateGenericEdgeCacheIfNeeded(key: edgeKey, isPrivate: isPrivate, totalSize: handle.fileSize, requestedStart: start) { off, len in
+                    try? handle.pread(offset: off, length: len)
+                }
+                if let hit = cachedEdgeSlice(key: edgeKey, isPrivate: isPrivate, start: start, endInclusive: end, expectedFileSize: handle.fileSize),
+                   start + Int64(hit.data.count) > end {
+                    handle.close()
+                    let contentLength = end - start + 1
+                    var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+                    header += "Content-Type: \(HTTPMediaHelper.videoMimeType(for: fileName))\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
+                    if isPartial { header += "Content-Range: bytes \(start)-\(end)/\(hit.fileSize)\r\n" }
+                    header += "Connection: close\r\n\r\n"
+                    var resp = Data(header.utf8)
+                    resp.append(hit.data)
+                    connection.send(content: resp, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+                    return
+                }
+            }
             serveChunkedRangeStream(
                 method: method,
                 fileName: fileName,
@@ -1283,6 +1547,103 @@ final class SMBStreamingServer {
             fflush(stdout)
             sendError(connection, status: "502 Bad Gateway")
         }
+    }
+
+    /// Serves a Range or HEAD request from the RAM Head/Tail edge cache for WebDAV/NFS when cached.
+    private func tryServeEdgeCachedRange(
+        edgeKey: String,
+        isPrivate: Bool,
+        expectedFileSize: Int64?,
+        method: String,
+        fileName: String,
+        rangeHeader: String?,
+        connection: NWConnection,
+        queue: DispatchQueue,
+        openContinuation: @escaping () -> (readChunk: (UInt64, Int) -> Data?, onClose: () -> Void)?
+    ) -> Bool {
+        guard let cachedSize = lookupCachedFileSize(key: edgeKey, isPrivate: isPrivate, expectedFileSize: expectedFileSize),
+              let (start, end, isPartial) = HTTPMediaHelper.parseByteRange(rangeHeader, totalSize: cachedSize) else {
+            return false
+        }
+        let mime = HTTPMediaHelper.videoMimeType(for: fileName)
+        let contentLength = end - start + 1
+        var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+        header += "Content-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
+        if isPartial { header += "Content-Range: bytes \(start)-\(end)/\(cachedSize)\r\n" }
+        header += "Connection: close\r\n\r\n"
+
+        if method == "HEAD" {
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            return true
+        }
+        guard let hit = cachedEdgeSlice(key: edgeKey, isPrivate: isPrivate, start: start, endInclusive: end, expectedFileSize: expectedFileSize) else {
+            return false
+        }
+        var resp = Data(header.utf8)
+        resp.append(hit.data)
+        let nextOffset = start + Int64(hit.data.count)
+        if nextOffset > end {
+            connection.send(content: resp, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+            return true
+        }
+
+        let cancelled = AtomicFlag()
+        let cancelCallbackLock = NSLock()
+        var onCancelExtra: (() -> Void)?
+        let triggerCancel: () -> Void = {
+            cancelled.set()
+            cancelCallbackLock.lock()
+            let cb = onCancelExtra
+            onCancelExtra = nil
+            cancelCallbackLock.unlock()
+            cb?()
+        }
+        connection.stateUpdateHandler = { state in
+            if case .cancelled = state { triggerCancel() }
+            if case .failed = state { triggerCancel() }
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+            if isComplete || error != nil {
+                triggerCancel()
+                connection.cancel()
+            }
+        }
+        connection.send(content: resp, completion: .contentProcessed { [weak self] error in
+            guard let self, error == nil, !cancelled.isSet else {
+                connection.cancel()
+                return
+            }
+            queue.async {
+                guard !cancelled.isSet, let cont = openContinuation() else {
+                    connection.cancel()
+                    return
+                }
+                let closed = AtomicFlag()
+                let closeOnce: () -> Void = {
+                    if closed.claimOnce() { cont.onClose() }
+                }
+                cancelCallbackLock.lock()
+                if cancelled.isSet {
+                    cancelCallbackLock.unlock()
+                    closeOnce()
+                    connection.cancel()
+                    return
+                }
+                onCancelExtra = closeOnce
+                cancelCallbackLock.unlock()
+                self.streamChunkedLoop(
+                    connection: connection,
+                    offset: UInt64(nextOffset),
+                    endInclusive: UInt64(end),
+                    chunkSize: 1024 * 1024,
+                    cancelled: cancelled,
+                    closeOnce: closeOnce,
+                    readChunk: cont.readChunk,
+                    queue: queue
+                )
+            }
+        })
+        return true
     }
 
     // MARK: - Direct Local File Range Streaming
@@ -1582,3 +1943,225 @@ final class SMBStreamingServer {
 }
 
 private typealias ManagedFlag = AtomicFlag
+
+/// Single-slot double-buffered read-ahead pipeline for high-throughput LAN streaming.
+/// - Exclusively runs all `readChunk` and `onRelease` calls on its private serial `ioQueue` so non-thread-safe
+///   C handles (such as `libsmb2`'s `smb2_context`) are NEVER accessed concurrently or freed mid-read.
+/// - Overlaps NAS read of chunk N+1 (up to 4 MB) with TCP/Wi-Fi transmission of chunk N, strictly capped
+///   at 1 buffered chunk in RAM per active stream.
+final class ReadAheadPipeline: @unchecked Sendable {
+    private let endInclusive: UInt64
+    private let firstChunkSize: UInt64
+    private let steadyChunkSize: UInt64
+    private let deliveryQueue: DispatchQueue
+    private let ioQueue: DispatchQueue
+    private let readChunk: (UInt64, Int) throws -> Data
+    private let onRelease: (Bool) -> Void
+
+    // Exclusively mutated on `ioQueue`
+    private var currentOffset: UInt64
+    private var isFirstRead = true
+    private var handleReleased = false
+    private var handleHealthy = true
+
+    // Guarded by `stateLock` (never held during I/O or callbacks)
+    private let stateLock = NSLock()
+    private var bufferedChunk: Data?
+    private var waiter: ((Data?) -> Void)?
+    private var isFetching = false
+    private var eofReached = false
+    private var didFail = false
+    private var cancelled = false
+
+    var didFinishCleanly: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return eofReached && !didFail && !cancelled
+    }
+
+    init(
+        startOffset: UInt64,
+        endInclusive: UInt64,
+        firstChunkSize: UInt64,
+        steadyChunkSize: UInt64,
+        deliveryQueue: DispatchQueue,
+        readChunk: @escaping (UInt64, Int) throws -> Data,
+        onRelease: @escaping (Bool) -> Void
+    ) {
+        self.currentOffset = startOffset
+        self.endInclusive = endInclusive
+        self.firstChunkSize = max(1, firstChunkSize)
+        self.steadyChunkSize = max(1, steadyChunkSize)
+        self.deliveryQueue = deliveryQueue
+        self.ioQueue = DispatchQueue(label: "com.lumina.readahead.\(UUID().uuidString.prefix(6))", qos: .userInitiated)
+        self.readChunk = readChunk
+        self.onRelease = onRelease
+
+        schedulePrefetchIfNeeded()
+    }
+
+    func nextChunk(completion: @escaping (Data?) -> Void) {
+        stateLock.lock()
+        if cancelled {
+            stateLock.unlock()
+            deliveryQueue.async { completion(nil) }
+            return
+        }
+        if let ready = bufferedChunk {
+            bufferedChunk = nil
+            let shouldPrefetchMore = !eofReached && !didFail && !isFetching
+            if shouldPrefetchMore { isFetching = true }
+            stateLock.unlock()
+
+            if shouldPrefetchMore {
+                ioQueue.async { self.performReadOnIOQueue() }
+            }
+            deliveryQueue.async { completion(ready) }
+            return
+        }
+        if eofReached || didFail {
+            stateLock.unlock()
+            deliveryQueue.async { completion(nil) }
+            return
+        }
+        waiter = completion
+        let shouldStart = !isFetching
+        if shouldStart { isFetching = true }
+        stateLock.unlock()
+
+        if shouldStart {
+            ioQueue.async { self.performReadOnIOQueue() }
+        }
+    }
+
+    func cancel() {
+        stateLock.lock()
+        if cancelled {
+            stateLock.unlock()
+            return
+        }
+        cancelled = true
+        bufferedChunk = nil
+        let pendingWaiter = waiter
+        waiter = nil
+        stateLock.unlock()
+
+        if let pendingWaiter {
+            deliveryQueue.async { pendingWaiter(nil) }
+        }
+        ioQueue.async {
+            self.releaseHandleOnIOQueueOnce()
+        }
+    }
+
+    private func schedulePrefetchIfNeeded() {
+        stateLock.lock()
+        guard !cancelled && !eofReached && !didFail && !isFetching && bufferedChunk == nil else {
+            stateLock.unlock()
+            return
+        }
+        isFetching = true
+        stateLock.unlock()
+        ioQueue.async { self.performReadOnIOQueue() }
+    }
+
+    private func performReadOnIOQueue() {
+        stateLock.lock()
+        let isCancelled = cancelled
+        stateLock.unlock()
+        if isCancelled {
+            finishOnIOQueue(eof: false, failed: false, healthy: true)
+            return
+        }
+
+        if currentOffset > endInclusive {
+            finishOnIOQueue(eof: true, failed: false, healthy: true)
+            return
+        }
+
+        let targetSize = isFirstRead ? firstChunkSize : steadyChunkSize
+        let remaining = endInclusive - currentOffset + 1
+        let toRead = Int(min(targetSize, remaining))
+
+        let chunk: Data
+        do {
+            chunk = try readChunk(currentOffset, toRead)
+        } catch {
+            finishOnIOQueue(eof: false, failed: true, healthy: false)
+            return
+        }
+
+        if chunk.isEmpty {
+            // Premature EOF before `endInclusive`: mark as failed (not clean EOF) so truncated streams abort cleanly!
+            finishOnIOQueue(eof: false, failed: true, healthy: false)
+            return
+        }
+
+        isFirstRead = false
+        currentOffset += UInt64(chunk.count)
+        let reachedEndAfterChunk = currentOffset > endInclusive
+
+        stateLock.lock()
+        isFetching = false
+        if cancelled {
+            let w = waiter
+            waiter = nil
+            stateLock.unlock()
+            releaseHandleOnIOQueueOnce()
+            if let w { deliveryQueue.async { w(nil) } }
+            return
+        }
+        if reachedEndAfterChunk {
+            eofReached = true
+        }
+        if let w = waiter {
+            waiter = nil
+            let shouldImmediatelyPrefetchNext = !reachedEndAfterChunk
+            if shouldImmediatelyPrefetchNext { isFetching = true }
+            stateLock.unlock()
+
+            if reachedEndAfterChunk {
+                releaseHandleOnIOQueueOnce()
+            }
+            deliveryQueue.async { w(chunk) }
+            if shouldImmediatelyPrefetchNext {
+                ioQueue.async { self.performReadOnIOQueue() }
+            }
+        } else {
+            bufferedChunk = chunk
+            stateLock.unlock()
+            if reachedEndAfterChunk {
+                releaseHandleOnIOQueueOnce()
+            }
+        }
+    }
+
+    private func finishOnIOQueue(eof: Bool, failed: Bool, healthy: Bool) {
+        if !healthy { handleHealthy = false }
+        stateLock.lock()
+        isFetching = false
+        if eof { eofReached = true }
+        if failed { didFail = true }
+        let w = waiter
+        waiter = nil
+        stateLock.unlock()
+
+        releaseHandleOnIOQueueOnce()
+        if let w {
+            deliveryQueue.async { w(nil) }
+        }
+    }
+
+    private func releaseHandleOnIOQueueOnce() {
+        guard !handleReleased else { return }
+        handleReleased = true
+        onRelease(handleHealthy)
+    }
+
+    deinit {
+        if !handleReleased {
+            handleReleased = true
+            onRelease(false)
+        }
+    }
+}
