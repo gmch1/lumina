@@ -19,9 +19,20 @@ final class SeekThumbnailService: @unchecked Sendable {
     private let backgroundQueue = DispatchQueue(label: "com.lumina.seek.thumbnails.bg", qos: .background)
 
     private let lock = NSLock()
-    /// Up to 3 concurrent interactive processes per itemKey so smooth scrubbing displays frames along the way.
+    private struct PooledAVSession {
+        let session: PersistentAVPreviewSession
+        var lastUsedAt: Date
+    }
+    /// Persistent in-process `CLibAV` preview sessions keyed by `itemKey` (LRU capped at 6 + 18s idle auto-teardown).
+    private var avSessionsByItem: [String: PooledAVSession] = [:]
+    private let maxAVSessions = 6
+    /// Tracks the latest interactive hover bucket per `itemKey` so stale queued decodes skip immediately.
+    private var latestInteractiveBucketByItem: [String: Int] = [:]
+    /// Track cached bucket timestamps per `itemKey` for O(1) nearest-neighbor 0ms fallback previews.
+    private var cachedBucketsByItem: [String: Set<Int>] = [:]
+    /// Up to 3 concurrent interactive fallback ffmpeg processes per itemKey.
     private var activeInteractiveProcsByItem: [String: [Process]] = [:]
-    /// Separate single background pre-warm process per itemKey (NEVER evicts interactive hover processes!).
+    /// Separate single background fallback process per itemKey.
     private var activeBackgroundProcByItem: [String: Process] = [:]
     /// Deduplicates identical `(cacheKey)` requests.
     private var inFlightWaiters: [String: [CheckedContinuation<Data?, Never>]] = [:]
@@ -32,6 +43,60 @@ final class SeekThumbnailService: @unchecked Sendable {
 
     private static var ffmpegPath: String { FFmpegLocator.ffmpegPath }
 
+    /// Tags loopback `SMBStreamingServer` URLs with `?preview=1` so the bridge serves lightweight
+    /// 128 KB on-demand reads instead of pinning a 4 MB speculative ReadAheadPipeline per hover.
+    static func previewTaggedInput(_ input: String) -> String {
+        guard input.hasPrefix("http://127.0.0.1:"),
+              var comps = URLComponents(string: input) else { return input }
+        var items = comps.queryItems ?? []
+        if items.contains(where: { $0.name == "preview" && $0.value == "1" }) {
+            return input
+        }
+        items.append(URLQueryItem(name: "preview", value: "1"))
+        comps.queryItems = items
+        return comps.string ?? input
+    }
+
+    private func sessionFor(itemKey: String, input: String) -> PersistentAVPreviewSession {
+        let tagged = Self.previewTaggedInput(input)
+        let now = Date()
+        var toClose: [PersistentAVPreviewSession] = []
+
+        lock.lock()
+        if var existing = avSessionsByItem[itemKey], existing.session.inputURL == tagged {
+            existing.lastUsedAt = now
+            avSessionsByItem[itemKey] = existing
+            let s = existing.session
+            lock.unlock()
+            return s
+        }
+        if let old = avSessionsByItem.removeValue(forKey: itemKey) {
+            toClose.append(old.session)
+        }
+        let fresh = PersistentAVPreviewSession(inputURL: tagged, maxWidth: 240, jpegQuality: 0.68, idleTimeout: 18.0)
+        avSessionsByItem[itemKey] = PooledAVSession(session: fresh, lastUsedAt: now)
+        while avSessionsByItem.count > maxAVSessions {
+            if let oldest = avSessionsByItem.min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt }) {
+                toClose.append(oldest.value.session)
+                avSessionsByItem.removeValue(forKey: oldest.key)
+            } else {
+                break
+            }
+        }
+        lock.unlock()
+        for old in toClose { old.close() }
+        return fresh
+    }
+
+    private func storeCachedJPEG(_ jpeg: Data, itemId: UUID, itemKey: String, bucket: Int, isPrivate: Bool) {
+        let cKey = cacheKey(itemId: itemId, bucket: bucket, isPrivate: isPrivate)
+        let cache = isPrivate ? privateCache : normalCache
+        cache.setObject(jpeg as NSData, forKey: cKey as NSString, cost: jpeg.count)
+        lock.lock()
+        cachedBucketsByItem[itemKey, default: []].insert(bucket)
+        lock.unlock()
+    }
+
     private init() {
         normalCache.totalCostLimit = 32 * 1024 * 1024   // 32 MB RAM cap (~4,000+ preview frames)
         privateCache.totalCostLimit = 16 * 1024 * 1024  // 16 MB RAM cap, wiped on lock
@@ -39,8 +104,10 @@ final class SeekThumbnailService: @unchecked Sendable {
 
     /// Bucket interval scales with duration: 5s for short clips (<10m), 10s for standard movies/episodes.
     static func quantizedBucket(seconds: Double, duration: Double) -> Int {
-        let step = (duration > 0 && duration < 600) ? 5 : 10
-        let clamped = max(0, duration > 1 ? min(seconds, duration - 1) : seconds)
+        let safeSec = seconds.isFinite ? min(max(0, seconds), 86_400 * 7) : 0
+        let safeDur = duration.isFinite ? min(max(0, duration), 86_400 * 7) : 0
+        let step = (safeDur > 0 && safeDur < 600) ? 5 : 10
+        let clamped = max(0, safeDur > 1 ? min(safeSec, safeDur - 1) : safeSec)
         return (Int(clamped) / step) * step
     }
 
@@ -55,8 +122,14 @@ final class SeekThumbnailService: @unchecked Sendable {
         let idSet = Set(itemIds.map { prefix + $0.uuidString })
         lock.lock()
         var toTerminate: [Process] = []
+        var sessionsToClose: [PersistentAVPreviewSession] = []
         for key in idSet {
             prewarmTokens.removeValue(forKey: key)
+            cachedBucketsByItem.removeValue(forKey: key)
+            latestInteractiveBucketByItem.removeValue(forKey: key)
+            if let sess = avSessionsByItem.removeValue(forKey: key) {
+                sessionsToClose.append(sess.session)
+            }
             if let procs = activeInteractiveProcsByItem.removeValue(forKey: key) {
                 toTerminate.append(contentsOf: procs)
             }
@@ -65,6 +138,7 @@ final class SeekThumbnailService: @unchecked Sendable {
             }
         }
         lock.unlock()
+        for s in sessionsToClose { s.close() }
         for p in toTerminate where p.isRunning { p.terminate() }
     }
 
@@ -72,6 +146,13 @@ final class SeekThumbnailService: @unchecked Sendable {
         privateCache.removeAllObjects()
         lock.lock()
         var toTerminate: [Process] = []
+        var sessionsToClose: [PersistentAVPreviewSession] = []
+        for (k, sess) in avSessionsByItem where k.hasPrefix("prv:") {
+            sessionsToClose.append(sess.session)
+            avSessionsByItem.removeValue(forKey: k)
+        }
+        cachedBucketsByItem = cachedBucketsByItem.filter { !$0.key.hasPrefix("prv:") }
+        latestInteractiveBucketByItem = latestInteractiveBucketByItem.filter { !$0.key.hasPrefix("prv:") }
         for (k, procs) in activeInteractiveProcsByItem where k.hasPrefix("prv:") {
             toTerminate.append(contentsOf: procs)
             activeInteractiveProcsByItem.removeValue(forKey: k)
@@ -82,6 +163,7 @@ final class SeekThumbnailService: @unchecked Sendable {
         }
         prewarmTokens = prewarmTokens.filter { !$0.key.hasPrefix("prv:") }
         lock.unlock()
+        for s in sessionsToClose { s.close() }
         for p in toTerminate where p.isRunning { p.terminate() }
     }
 
@@ -89,7 +171,10 @@ final class SeekThumbnailService: @unchecked Sendable {
         let itemKey = (isPrivate ? "prv:" : "pub:") + itemId.uuidString
         lock.lock()
         prewarmTokens.removeValue(forKey: itemKey)
+        latestInteractiveBucketByItem.removeValue(forKey: itemKey)
+        let sess = avSessionsByItem.removeValue(forKey: itemKey)?.session
         lock.unlock()
+        sess?.close()
     }
 
     func activeExtractionCount() -> Int {
@@ -99,7 +184,7 @@ final class SeekThumbnailService: @unchecked Sendable {
             acc + list.filter(\.isRunning).count
         }
         let bg = activeBackgroundProcByItem.values.filter(\.isRunning).count
-        return interactive + bg
+        return interactive + bg + activeInteractiveCount
     }
 
     func trimMemoryCache(isPrivate: Bool) {
@@ -108,6 +193,17 @@ final class SeekThumbnailService: @unchecked Sendable {
         } else {
             normalCache.removeAllObjects()
         }
+        let prefix = isPrivate ? "prv:" : "pub:"
+        lock.lock()
+        var sessionsToClose: [PersistentAVPreviewSession] = []
+        for (k, s) in avSessionsByItem where k.hasPrefix(prefix) {
+            sessionsToClose.append(s.session)
+            avSessionsByItem.removeValue(forKey: k)
+        }
+        cachedBucketsByItem = cachedBucketsByItem.filter { !$0.key.hasPrefix(prefix) }
+        latestInteractiveBucketByItem = latestInteractiveBucketByItem.filter { !$0.key.hasPrefix(prefix) }
+        lock.unlock()
+        for s in sessionsToClose { s.close() }
     }
 
     /// Cancels all background timeline pre-warming (e.g. when MacBook switches to battery or Low Power Mode).
@@ -124,6 +220,9 @@ final class SeekThumbnailService: @unchecked Sendable {
     func suspendAllActivity() {
         lock.lock()
         prewarmTokens.removeAll()
+        let sessionsToClose = avSessionsByItem.values.map(\.session)
+        avSessionsByItem.removeAll()
+        latestInteractiveBucketByItem.removeAll()
         var toTerminate: [Process] = Array(activeBackgroundProcByItem.values)
         activeBackgroundProcByItem.removeAll()
         for procs in activeInteractiveProcsByItem.values {
@@ -131,6 +230,7 @@ final class SeekThumbnailService: @unchecked Sendable {
         }
         activeInteractiveProcsByItem.removeAll()
         lock.unlock()
+        for s in sessionsToClose { s.close() }
         for p in toTerminate where p.isRunning { p.terminate() }
     }
 
@@ -140,8 +240,46 @@ final class SeekThumbnailService: @unchecked Sendable {
         return cache.object(forKey: key as NSString) as Data?
     }
 
-    /// Gently pre-warms 12 evenly-spaced timeline keyframes in RAM at `.background` QoS.
-    /// Automatically skipped on MacBook battery power / Low Power Mode to save energy and avoid heat.
+    /// Returns the nearest cached preview frame within `maxDeltaSeconds` (0ms RAM hit) so scrubbing
+    /// shows an immediate contextual frame while the exact bucket extracts (~40ms).
+    /// Prunes stale bucket indices if `NSCache` evicted them under memory pressure.
+    func nearestCachedJPEG(itemId: UUID, seconds: Double, maxDeltaSeconds: Int = 90, isPrivate: Bool) -> (data: Data, bucket: Int)? {
+        guard seconds.isFinite else { return nil }
+        let safeSec = min(max(0, seconds), 86_400 * 7)
+        let itemKey = (isPrivate ? "prv:" : "pub:") + itemId.uuidString
+        lock.lock()
+        let buckets = cachedBucketsByItem[itemKey]
+        lock.unlock()
+        guard let buckets, !buckets.isEmpty else { return nil }
+        let target = Int(safeSec)
+        let candidates = buckets
+            .map { (bucket: $0, dist: abs($0 - target)) }
+            .filter { $0.dist <= maxDeltaSeconds }
+            .sorted { $0.dist < $1.dist }
+
+        var evicted: [Int] = []
+        var found: (Data, Int)?
+        for cand in candidates {
+            if let data = cachedJPEG(itemId: itemId, bucketSeconds: cand.bucket, isPrivate: isPrivate) {
+                found = (data, cand.bucket)
+                break
+            } else {
+                evicted.append(cand.bucket)
+            }
+        }
+        if !evicted.isEmpty {
+            lock.lock()
+            if var set = cachedBucketsByItem[itemKey] {
+                for b in evicted { set.remove(b) }
+                cachedBucketsByItem[itemKey] = set
+            }
+            lock.unlock()
+        }
+        return found
+    }
+
+    /// Pre-warms up to 48 evenly-spaced timeline keyframes in RAM using the persistent in-process
+    /// `CLibAV` session (~4–5 MB total sparse keyframe reads over LAN, finishes in ~1–2s on AC power).
     func prewarmTimeline(itemId: UUID, input: String, duration: Double, isPrivate: Bool) {
         guard duration >= 30, PowerStateMonitor.canRunBackgroundWorkNow else { return }
         let itemKey = (isPrivate ? "prv:" : "pub:") + itemId.uuidString
@@ -149,26 +287,32 @@ final class SeekThumbnailService: @unchecked Sendable {
 
         lock.lock()
         if prewarmTokens[itemKey] != nil {
-            // Already pre-warming or pre-warmed for this playback session
             lock.unlock()
             return
         }
         prewarmTokens[itemKey] = runToken
         lock.unlock()
 
-        // 12 evenly distributed timestamps (4% .. 92%) quantized to exact hover buckets
-        let sampleCount = 12
+        // 48 evenly distributed timestamps (2% .. 97%) quantized to exact hover buckets
+        let sampleCount = duration >= 600 ? 48 : 24
         var buckets: [Int] = []
         for idx in 0..<sampleCount {
-            let ratio = 0.04 + (0.88 * Double(idx) / Double(sampleCount - 1))
+            let ratio = 0.02 + (0.95 * Double(idx) / Double(max(1, sampleCount - 1)))
             let b = Self.quantizedBucket(seconds: duration * ratio, duration: duration)
             if !buckets.contains(b) { buckets.append(b) }
         }
 
-        backgroundQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+        backgroundQueue.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             guard let self else { return }
+            defer {
+                self.lock.lock()
+                if self.prewarmTokens[itemKey] == runToken {
+                    self.prewarmTokens.removeValue(forKey: itemKey)
+                }
+                self.lock.unlock()
+            }
+            let session = self.sessionFor(itemKey: itemKey, input: input)
             for b in buckets {
-                // Stop if cancelled / player closed / private locked
                 self.lock.lock()
                 let stillValid = (self.prewarmTokens[itemKey] == runToken)
                 self.lock.unlock()
@@ -176,14 +320,14 @@ final class SeekThumbnailService: @unchecked Sendable {
 
                 // Yield cleanly while user is actively hovering (interactive hover always has strict priority!)
                 var waited = 0
-                while waited < 20 {
+                while waited < 25 {
                     self.lock.lock()
                     let busy = self.activeInteractiveCount > 0
                     let valid = (self.prewarmTokens[itemKey] == runToken)
                     self.lock.unlock()
                     if !valid { break }
                     if !busy { break }
-                    Thread.sleep(forTimeInterval: 0.25)
+                    Thread.sleep(forTimeInterval: 0.15)
                     waited += 1
                 }
                 self.lock.lock()
@@ -195,21 +339,12 @@ final class SeekThumbnailService: @unchecked Sendable {
                     continue
                 }
 
-                let cKey = self.cacheKey(itemId: itemId, bucket: b, isPrivate: isPrivate)
-                if let jpeg = self.extractFrameSync(
-                    itemKey: itemKey,
-                    input: input,
-                    bucket: b,
-                    isInteractive: false,
-                    maxConcurrentForItem: 1,
-                    timeoutSeconds: 6.0
-                ) {
-                    let cache = isPrivate ? self.privateCache : self.normalCache
-                    cache.setObject(jpeg as NSData, forKey: cKey as NSString, cost: jpeg.count)
+                if let jpeg = session.extractFrameSync(at: Double(b)) {
+                    self.storeCachedJPEG(jpeg, itemId: itemId, itemKey: itemKey, bucket: b, isPrivate: isPrivate)
                 }
 
-                // Gentle pacing so NAS & CPU stay 100% focused on smooth video playback
-                Thread.sleep(forTimeInterval: 0.25)
+                // Light pacing (25ms) so NAS & CPU stay 100% focused on smooth video playback
+                Thread.sleep(forTimeInterval: 0.025)
             }
         }
     }
@@ -243,6 +378,9 @@ final class SeekThumbnailService: @unchecked Sendable {
             }
             inFlightWaiters[cKey] = [cont]
             activeInteractiveCount += 1
+            if cancelPrevious {
+                latestInteractiveBucketByItem[itemKey] = bucket
+            }
             lock.unlock()
 
             interactiveQueue.async { [weak self] in
@@ -256,22 +394,41 @@ final class SeekThumbnailService: @unchecked Sendable {
                     self.lock.unlock()
                 }
 
+                // Skip decoding if mouse has already moved far past this bucket while waiting on queue
+                let isSuperseded: Bool = {
+                    guard cancelPrevious else { return false }
+                    self.lock.lock()
+                    defer { self.lock.unlock() }
+                    if let latest = self.latestInteractiveBucketByItem[itemKey], latest != bucket {
+                        return true
+                    }
+                    return false
+                }()
+
                 let result: Data?
                 if let hit = self.cachedJPEG(itemId: itemId, bucketSeconds: bucket, isPrivate: isPrivate) {
                     result = hit
-                } else if let jpeg = self.extractFrameSync(
-                    itemKey: itemKey,
-                    input: input,
-                    bucket: bucket,
-                    isInteractive: true,
-                    maxConcurrentForItem: cancelPrevious ? 3 : 4,
-                    timeoutSeconds: 8.0
-                ) {
-                    let cache = isPrivate ? self.privateCache : self.normalCache
-                    cache.setObject(jpeg as NSData, forKey: cKey as NSString, cost: jpeg.count)
-                    result = jpeg
-                } else {
+                } else if isSuperseded {
                     result = nil
+                } else {
+                    // Primary fast path: persistent in-process CLibAV session (~30–80ms, zero fork/exec!)
+                    let session = self.sessionFor(itemKey: itemKey, input: input)
+                    if let fastJPEG = session.extractFrameSync(at: Double(bucket)) {
+                        self.storeCachedJPEG(fastJPEG, itemId: itemId, itemKey: itemKey, bucket: bucket, isPrivate: isPrivate)
+                        result = fastJPEG
+                    } else if let fallbackJPEG = self.extractFrameSync(
+                        itemKey: itemKey,
+                        input: Self.previewTaggedInput(input),
+                        bucket: bucket,
+                        isInteractive: true,
+                        maxConcurrentForItem: cancelPrevious ? 3 : 4,
+                        timeoutSeconds: 8.0
+                    ) {
+                        self.storeCachedJPEG(fallbackJPEG, itemId: itemId, itemKey: itemKey, bucket: bucket, isPrivate: isPrivate)
+                        result = fallbackJPEG
+                    } else {
+                        result = nil
+                    }
                 }
 
                 self.lock.lock()

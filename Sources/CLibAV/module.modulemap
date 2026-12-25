@@ -1,0 +1,4 @@
+module CLibAV [system] {
+    header "shim.h"
+    export *
+}

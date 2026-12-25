@@ -176,9 +176,10 @@ struct PhotoLightboxView: View {
             fullImage = nil
         }
         let access = library.remoteAccess(for: src)
+        let isPriv = library.isPrivateMode
 
         let loaded = await Task.detached(priority: .userInitiated) {
-            guard let data = PhotoProbeService.loadFullPhotoData(item: item, access: access) else {
+            guard let data = PhotoProbeService.loadFullPhotoData(item: item, access: access, isPrivate: isPriv) else {
                 return nil as NSImage?
             }
             return NSImage(data: data)

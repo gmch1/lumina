@@ -239,14 +239,15 @@ enum MediaProbeService {
     static func quickCheckTimelineFix(
         input: String,
         fileName: String,
-        remoteAccess: (RemoteSourceAccess, String, Int64)?
+        remoteAccess: (RemoteSourceAccess, String, Int64)?,
+        isPrivate: Bool = false
     ) -> (needsFix: Bool, issue: String?) {
         guard MP4TimelineInspector.isCandidateExtension(fileName) else {
             return (false, nil)
         }
         let boxResult: MP4TimelineInspectResult
         if let (access, relPath, knownSize) = remoteAccess,
-           let reader = access.makeByteReader(relativePath: relPath, knownFileSize: knownSize > 0 ? knownSize : nil) {
+           let reader = access.makeByteReader(relativePath: relPath, knownFileSize: knownSize > 0 ? knownSize : nil, isPrivate: isPrivate) {
             boxResult = MP4TimelineInspector.inspect(reader: reader)
         } else if !input.hasPrefix("http://") && !input.hasPrefix("https://") {
             boxResult = MP4TimelineInspector.inspectLocal(path: input)
@@ -299,10 +300,11 @@ enum MediaProbeService {
     ) -> MediaProbeResult? {
         // Fast pre-check (~10-15ms): detect qBittorrent temp files & sparse/preallocated BT zero holes before spawning ffprobe/ffmpeg
         var precheckReader: RandomAccessByteReader?
+        var precheckFileSize: Int64 = -1
         if !fileName.isEmpty {
             let samples: Int
             if let (access, relPath, knownSize) = remoteAccess {
-                precheckReader = access.makeByteReader(relativePath: relPath, knownFileSize: knownSize > 0 ? knownSize : nil)
+                precheckReader = access.makeByteReader(relativePath: relPath, knownFileSize: knownSize > 0 ? knownSize : nil, isPrivate: isPrivate)
                 switch access {
                 case .webdav, .ftp: samples = 9
                 default: samples = 17
@@ -313,14 +315,21 @@ enum MediaProbeService {
             } else {
                 samples = 17
             }
+            if let r = precheckReader { precheckFileSize = r.totalSize }
             if DownloadCompletenessDetector.hasTempDownloadExtension(fileName)
                 || (precheckReader.map { DownloadCompletenessDetector.isIncompleteVideo(reader: $0, fileName: fileName, sampleCount: samples) } ?? false) {
+                precheckReader = nil
                 return MediaProbeResult(
                     duration: 0, width: 0, height: 0,
                     videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
                     thumbnailPath: nil, needsTimelineFix: false, timelineIssue: nil,
                     capturedAt: nil, cameraModel: nil, isIncompleteDownload: true
                 )
+            }
+            // Don't pin NAS handles open across `ffprobe` for non-MP4 files or unhealthy readers!
+            let effectiveNameForReuse = fileName.isEmpty ? input : fileName
+            if !MP4TimelineInspector.isCandidateExtension(effectiveNameForReuse) || precheckReader?.isHealthy == false {
+                precheckReader = nil
             }
         }
 
@@ -337,9 +346,10 @@ enum MediaProbeService {
             ],
             timeout: 25
         ) else {
+            precheckReader = nil
             // If ffprobe couldn't even parse container headers on a readable file, treat it as incomplete/downloading
             // rather than leaving it unbadged & falsely playable.
-            if let reader = precheckReader, reader.totalSize >= 0 {
+            if precheckFileSize >= 0 {
                 return MediaProbeResult(
                     duration: 0, width: 0, height: 0,
                     videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
@@ -376,14 +386,20 @@ enum MediaProbeService {
         var timelineIssue: String? = nil
         let effectiveName = fileName.isEmpty ? input : fileName
         if hasBFrames && MP4TimelineInspector.isCandidateExtension(effectiveName) {
-            let boxResult: MP4TimelineInspectResult
-            if let (access, relPath, knownSize) = remoteAccess,
-               let reader = access.makeByteReader(relativePath: relPath, knownFileSize: knownSize > 0 ? knownSize : nil) {
+            var boxResult: MP4TimelineInspectResult = .notMP4
+            // Reuse healthy `precheckReader` to avoid a redundant SMB/WebDAV/NFS handshake; if it died while
+            // ffprobe ran (returns `.notMP4` or becomes unhealthy), transparently reopen a fresh reader once!
+            if let existingReader = precheckReader, existingReader.isHealthy {
+                boxResult = MP4TimelineInspector.inspect(reader: existingReader)
+                if boxResult == .notMP4, let (access, relPath, knownSize) = remoteAccess,
+                   let freshReader = access.makeByteReader(relativePath: relPath, knownFileSize: knownSize > 0 ? knownSize : nil, isPrivate: isPrivate) {
+                    boxResult = MP4TimelineInspector.inspect(reader: freshReader)
+                }
+            } else if let (access, relPath, knownSize) = remoteAccess,
+               let reader = access.makeByteReader(relativePath: relPath, knownFileSize: knownSize > 0 ? knownSize : nil, isPrivate: isPrivate) {
                 boxResult = MP4TimelineInspector.inspect(reader: reader)
             } else if !input.hasPrefix("http://") && !input.hasPrefix("https://") {
                 boxResult = MP4TimelineInspector.inspectLocal(path: input)
-            } else {
-                boxResult = .notMP4
             }
             switch boxResult {
             case .missingCTTS:
@@ -396,6 +412,8 @@ enum MediaProbeService {
                 break
             }
         }
+        // Release reader immediately so NAS sockets are not pinned during cover thumbnail extraction
+        precheckReader = nil
 
         // Parse QuickTime / MP4 creation_time for home video timeline sorting
         var capturedAt: Date?
@@ -446,20 +464,41 @@ enum MediaProbeService {
         var bestJPEG: Data?
         var bestScore: Double = -Double.infinity
 
-        for ts in timestamps {
-            let tsStr = String(format: "%.2f", ts)
-            // Fast keyframe seek (-ss before -i uses HTTP Range on SMB bridge)
-            guard let jpeg = runProcess(
-                executable: ffmpegPath,
-                arguments: [
+        // Fast primary path: in-process CLibAV single-session extraction across all 1–3 timestamps
+        // (zero fork/exec process spawns, reuses parsed MKV Cues / MP4 moov index!)
+        let previewInput = SeekThumbnailService.previewTaggedInput(input)
+        let fastCandidates = FastAVCoverExtractor.extractCandidateFrames(
+            inputURL: previewInput,
+            timestamps: timestamps,
+            maxWidth: 720,
+            jpegQuality: 0.82
+        ) { jpeg in
+            let score = scoreFrameQuality(jpegData: jpeg)
+            if score > bestScore {
+                bestScore = score
+                bestJPEG = jpeg
+            }
+            return score >= 42
+        }
+
+        // Automatic fallback to external ffmpeg CLI only if in-process CLibAV returned no usable frame
+        if fastCandidates.isEmpty {
+            for ts in timestamps {
+                let tsStr = String(format: "%.2f", ts)
+                var args: [String] = [
                     "-nostdin",
                     "-hide_banner", "-loglevel", "error",
                     "-probesize", "1000000",
                     "-analyzeduration", "500000",
                     "-skip_frame", "nokey",
                     "-ss", tsStr,
-                    "-noaccurate_seek",
-                    "-i", input,
+                    "-noaccurate_seek"
+                ]
+                if previewInput.hasPrefix("http://") {
+                    args += ["-multiple_requests", "0"]
+                }
+                args += [
+                    "-i", previewInput,
                     "-map", "0:v:0",
                     "-an", "-sn", "-dn",
                     "-threads", "2",
@@ -469,20 +508,20 @@ enum MediaProbeService {
                     "-f", "image2pipe",
                     "-vcodec", "mjpeg",
                     "pipe:1"
-                ],
-                timeout: 15
-            ), jpeg.count > 1024 else {
-                continue
-            }
+                ]
+                guard let jpeg = runProcess(executable: ffmpegPath, arguments: args, timeout: 15),
+                      jpeg.count > 1024 else {
+                    continue
+                }
 
-            let score = scoreFrameQuality(jpegData: jpeg)
-            if score > bestScore {
-                bestScore = score
-                bestJPEG = jpeg
-            }
-            // Early accept if we already got a crisp, well-lit frame (saves NAS reads!)
-            if score >= 42 {
-                break
+                let score = scoreFrameQuality(jpegData: jpeg)
+                if score > bestScore {
+                    bestScore = score
+                    bestJPEG = jpeg
+                }
+                if score >= 42 {
+                    break
+                }
             }
         }
 

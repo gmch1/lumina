@@ -193,7 +193,7 @@ enum RemoteSourceAccess: Sendable {
         }
     }
 
-    func readSmallFile(relativePath: String, maxBytes: Int = 20 * 1024 * 1024) throws -> Data {
+    func readSmallFile(relativePath: String, maxBytes: Int = 20 * 1024 * 1024, isPrivate: Bool = false) throws -> Data {
         switch self {
         case .local(let rootPath):
             let url = URL(fileURLWithPath: rootPath).appendingPathComponent(relativePath)
@@ -202,7 +202,7 @@ enum RemoteSourceAccess: Sendable {
         case .smb(let cfg):
             return try SMBClient.readSmallFile(cfg, relativePath: relativePath, maxBytes: maxBytes)
         case .webdav(let cfg):
-            return try WebDAVClient.readSmallFile(cfg, relativePath: relativePath, maxBytes: maxBytes)
+            return try WebDAVClient.readSmallFile(cfg, relativePath: relativePath, maxBytes: maxBytes, isPrivate: isPrivate)
         case .ftp(let cfg):
             return try FTPClient.readSmallFile(cfg, relativePath: relativePath, maxBytes: maxBytes)
         case .nfs(let cfg):
@@ -210,7 +210,7 @@ enum RemoteSourceAccess: Sendable {
         }
     }
 
-    func makeByteReader(relativePath: String, knownFileSize: Int64? = nil) -> RandomAccessByteReader? {
+    func makeByteReader(relativePath: String, knownFileSize: Int64? = nil, isPrivate: Bool = false) -> RandomAccessByteReader? {
         switch self {
         case .local(let rootPath):
             let path = URL(fileURLWithPath: rootPath).appendingPathComponent(relativePath).path
@@ -218,7 +218,7 @@ enum RemoteSourceAccess: Sendable {
         case .smb(let cfg):
             return SMBFileByteReader(config: cfg, relativePath: relativePath)
         case .webdav(let cfg):
-            return WebDAVFileByteReader(config: cfg, relativePath: relativePath, knownFileSize: knownFileSize)
+            return WebDAVFileByteReader(config: cfg, relativePath: relativePath, knownFileSize: knownFileSize, isPrivate: isPrivate)
         case .ftp(let cfg):
             return FTPFileByteReader(config: cfg, relativePath: relativePath, knownFileSize: knownFileSize)
         case .nfs(let cfg):

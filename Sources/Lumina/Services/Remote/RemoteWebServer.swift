@@ -1239,7 +1239,8 @@ final class RemoteWebServer: ObservableObject {
                 sendPlain(connection, status: "404 Not Found", body: "Not found")
                 return
             }
-            let t = max(0, Double(queryItems.first(where: { $0.name == "t" })?.value ?? "0") ?? 0)
+            let rawT = Double(queryItems.first(where: { $0.name == "t" })?.value ?? "0") ?? 0
+            let t = rawT.isFinite ? min(max(0, rawT), 86_400 * 7) : 0
             let dur = item.duration
             let cacheHdr = context.previewCacheHeader
             Task { [weak self] in
@@ -1260,22 +1261,63 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        if method == "GET" && segments.count == 2 && segments[0] == "thumb" {
+        if (method == "GET" || method == "HEAD") && segments.count == 2 && segments[0] == "thumb" {
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.item(id: itemId),
-                  let thumbPath = item.thumbnailPath,
-                  let raw = try? Data(contentsOf: URL(fileURLWithPath: thumbPath)) else {
+                  let thumbPath = item.thumbnailPath else {
                 sendPlain(connection, status: "404 Not Found", body: "Not found")
                 return
             }
-            let jpegData: Data? = (isPriv && thumbPath.hasSuffix(".enc"))
-                ? PrivateSpaceManager.shared.decryptData(raw)
-                : raw
-            guard let jpegData else {
+            let cacheHdr = context.mediaCacheHeader
+            // 0ms RAM hit: zero SSD reads, zero repeated AES-GCM decryptions!
+            if let hit = WebThumbnailByteCache.shared.entry(forPath: thumbPath, isPrivate: isPriv) {
+                if !isPriv && Self.etagMatches(ifNoneMatch: ifNoneMatch, etag: hit.etag) {
+                    sendNotModified(connection, etag: hit.etag, cacheControl: "public, max-age=86400")
+                    return
+                }
+                let hdrs = isPriv ? cacheHdr : "\(cacheHdr)ETag: \(hit.etag)\r\n"
+                sendData(connection, status: "200 OK", contentType: "image/jpeg", data: hit.data, extraHeaders: hdrs)
+                return
+            }
+            // Offload disk I/O + Private Space AES-GCM decryption off @MainActor!
+            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if isPriv && privateGen == nil {
                 sendPlain(connection, status: "401 Unauthorized", body: "Locked")
                 return
             }
-            sendData(connection, status: "200 OK", contentType: "image/jpeg", data: jpegData, extraHeaders: context.mediaCacheHeader)
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                guard let raw = try? Data(contentsOf: URL(fileURLWithPath: thumbPath)) else {
+                    self.sendPlain(connection, status: "404 Not Found", body: "Not found")
+                    return
+                }
+                let jpegData: Data? = (isPriv && thumbPath.hasSuffix(".enc"))
+                    ? PrivateSpaceManager.shared.decryptData(raw)
+                    : raw
+                guard let jpegData else {
+                    self.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                    return
+                }
+                if isPriv {
+                    // Atomically verify Private Space was NOT locked mid-decrypt so plaintext never re-enters RAM or LAN!
+                    guard let gen = privateGen, PrivateSpaceManager.shared.isSessionValid(generation: gen) else {
+                        self.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                        return
+                    }
+                }
+                let entry = WebThumbnailByteCache.shared.store(jpegData, forPath: thumbPath, isPrivate: isPriv)
+                if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                    WebThumbnailByteCache.shared.clear(isPrivate: true)
+                    self.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                    return
+                }
+                if !isPriv && Self.etagMatches(ifNoneMatch: ifNoneMatch, etag: entry.etag) {
+                    self.sendNotModified(connection, etag: entry.etag, cacheControl: "public, max-age=86400")
+                    return
+                }
+                let hdrs = isPriv ? cacheHdr : "\(cacheHdr)ETag: \(entry.etag)\r\n"
+                self.sendData(connection, status: "200 OK", contentType: "image/jpeg", data: entry.data, extraHeaders: hdrs)
+            }
             return
         }
 
@@ -1291,7 +1333,7 @@ final class RemoteWebServer: ObservableObject {
             let cacheHdr = context.mediaCacheHeader
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self else { return }
-                if let data = PhotoProbeService.loadFullPhotoData(item: item, access: access) {
+                if let data = PhotoProbeService.loadFullPhotoData(item: item, access: access, isPrivate: isPriv) {
                     self.sendData(connection, status: "200 OK", contentType: mime, data: data, extraHeaders: cacheHdr)
                 } else {
                     self.sendPlain(connection, status: "404 Not Found", body: "Failed to read photo")
@@ -1473,6 +1515,7 @@ final class RemoteWebServer: ObservableObject {
                     relativePath: relPath,
                     knownSize: knownSize,
                     fileName: fileName,
+                    isPrivate: isPriv,
                     rangeHeader: rangeHeader,
                     connection: connection,
                     queue: queue
@@ -1846,6 +1889,12 @@ final class RemoteWebServer: ObservableObject {
     private func scanAndProbeHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool, forceRefresh: Bool = false) async {
         if forceRefresh {
             db.resetProbeCache(sourceId: source.id)
+            WebThumbnailByteCache.shared.clear(isPrivate: isPriv)
+            if isPriv {
+                PrivateThumbnailCache.shared.clear()
+            } else {
+                ThumbnailMemoryCache.shared.clear()
+            }
             invalidateSnapshotCache(isPrivate: isPriv)
         }
         guard let access = buildRemoteAccess(for: source, isPrivate: isPriv) else { return }
@@ -1961,6 +2010,13 @@ final class RemoteWebServer: ObservableObject {
                             capturedAt: result.capturedAt, cameraModel: result.cameraModel
                         )
                     }.value
+                    if let tp = result.thumbnailPath {
+                        if isPriv {
+                            PrivateThumbnailCache.shared.remove(forPath: tp)
+                        } else {
+                            ThumbnailMemoryCache.shared.remove(for: tp)
+                        }
+                    }
                     invalidateSnapshotCache(isPrivate: isPriv)
                 } else {
                     failed += 1
@@ -2142,11 +2198,12 @@ final class RemoteWebServer: ObservableObject {
         relativePath: String,
         knownSize: Int64,
         fileName: String,
+        isPrivate: Bool = false,
         rangeHeader: String?,
         connection: NWConnection,
         queue: DispatchQueue
     ) {
-        guard let reader = access.makeByteReader(relativePath: relativePath, knownFileSize: knownSize > 0 ? knownSize : nil),
+        guard let reader = access.makeByteReader(relativePath: relativePath, knownFileSize: knownSize > 0 ? knownSize : nil, isPrivate: isPrivate),
               reader.totalSize > 0 else {
             sendPlain(connection, status: "502 Bad Gateway", body: "Cannot open media stream")
             return
@@ -2254,10 +2311,13 @@ final class RemoteWebServer: ObservableObject {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.ffmpegPath)
+        // Keep safe 2M/1M probe budget for 4K/remux (protects multi-track UHD audio),
+        // tighten 1080p re-encode to 1M/500k; always flush fMP4 fragments immediately.
+        let useLargeProbe = remuxVideoCopy || sourceHeight >= 2000
         var args: [String] = [
             "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-probesize", "2000000",
-            "-analyzeduration", "1000000",
+            "-probesize", useLargeProbe ? "2000000" : "1000000",
+            "-analyzeduration", useLargeProbe ? "1000000" : "500000",
             "-fflags", "+genpts+discardcorrupt",
             // Burst first 12s at full speed for instant playback start, then pace at 1.6x so transcode
             // doesn't run far ahead and bloat browser memory!
@@ -2300,7 +2360,7 @@ final class RemoteWebServer: ObservableObject {
             args += [
                 "-c:v", "h264_videotoolbox",
                 "-realtime", "1",
-                "-g", "48",
+                "-g", "24",
                 "-keyint_min", "24",
                 "-profile:v", "high",
                 "-pix_fmt", "yuv420p",
@@ -2314,6 +2374,7 @@ final class RemoteWebServer: ObservableObject {
             "-c:a", "aac",
             "-ac", "2",
             "-b:a", "192k",
+            "-flush_packets", "1",
             "-movflags", "frag_keyframe+empty_moov+default_base_moof",
             "-f", "mp4",
             "pipe:1"

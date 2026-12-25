@@ -279,6 +279,7 @@ final class MPVPlayerController: ObservableObject {
     private var pendingStartPosition: Double = 0
     private var pendingSubtitles: [URL] = []
     private var pendingResumeAfterLoad: Double = 0
+    private var appliedPreloadStart = false
     private var activeURL: String?
     private var activeSubtitles: [URL] = []
     private var hasAutoRetriedSoftware = false
@@ -594,7 +595,14 @@ final class MPVPlayerController: ObservableObject {
             setProperty("demuxer-max-bytes", bufferPreset.rawValue)
             setProperty("demuxer-max-back-bytes", "128MiB")
         }
-        setProperty("start", "0")
+        // Use pre-load `start` on Stage-1 direct-play resume when safely before EOF (skips buffering t=0 opening!),
+        // while Stage-2 fallback retries cleanly from `start = 0` + post-load seek via `pendingResumeAfterLoad`.
+        let usePreloadStart = !isTranscodedStream
+            && !hasAutoRetriedSoftware
+            && startPosition > 3
+            && (knownTotalDuration <= 0 || startPosition < knownTotalDuration - 5)
+        appliedPreloadStart = usePreloadStart
+        setProperty("start", usePreloadStart ? String(format: "%.2f", startPosition) : "0")
         runCommand(["loadfile", url, "replace"])
         setFlagProperty("pause", false)
 
@@ -845,12 +853,15 @@ final class MPVPlayerController: ObservableObject {
 
             case MPV_EVENT_FILE_LOADED:
                 refreshTrackList()
-                // Perform reliable post-load resume seek instead of pre-load `start` option
+                // Only issue post-load seek if pre-load `start` was not applied (avoids double-seek & preserves fallback resume)
                 if pendingResumeAfterLoad > 3 {
                     let resumeTarget = pendingResumeAfterLoad
                     pendingResumeAfterLoad = 0
-                    runCommand(["seek", String(format: "%.2f", resumeTarget), "absolute"])
+                    if !appliedPreloadStart {
+                        runCommand(["seek", String(format: "%.2f", resumeTarget), "absolute+keyframes"])
+                    }
                 }
+                appliedPreloadStart = false
                 DispatchQueue.main.async {
                     self.isBuffering = false
                 }

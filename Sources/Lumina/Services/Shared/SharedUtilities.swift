@@ -228,3 +228,52 @@ enum GzipCompressor {
         return result
     }
 }
+
+/// Bounded in-memory JPEG byte + ETag cache for `/api/thumb/:id` so LAN browsers & phones load
+/// poster walls at 0ms RAM speed with zero SSD reads and zero repeated Private Space AES-GCM decryptions.
+final class WebThumbnailByteCache: @unchecked Sendable {
+    static let shared = WebThumbnailByteCache()
+
+    final class Entry {
+        let data: Data
+        let etag: String
+        init(data: Data, etag: String) {
+            self.data = data
+            self.etag = etag
+        }
+    }
+
+    private let normalCache = NSCache<NSString, Entry>()
+    private let privateCache = NSCache<NSString, Entry>()
+
+    private init() {
+        normalCache.totalCostLimit = 48 * 1024 * 1024   // 48 MB (~2,500+ cover JPEGs)
+        privateCache.totalCostLimit = 24 * 1024 * 1024  // 24 MB, wiped immediately on lock
+    }
+
+    func entry(forPath path: String, isPrivate: Bool) -> Entry? {
+        (isPrivate ? privateCache : normalCache).object(forKey: path as NSString)
+    }
+
+    func store(_ data: Data, forPath path: String, isPrivate: Bool) -> Entry {
+        var hash: UInt64 = 14695981039346656037
+        data.withUnsafeBytes { raw in
+            for b in raw {
+                hash ^= UInt64(b)
+                hash &*= 1099511628211
+            }
+        }
+        let etag = "\"t-\(String(hash, radix: 16))-\(data.count)\""
+        let entry = Entry(data: data, etag: etag)
+        (isPrivate ? privateCache : normalCache).setObject(entry, forKey: path as NSString, cost: max(1, data.count))
+        return entry
+    }
+
+    func remove(forPath path: String, isPrivate: Bool) {
+        (isPrivate ? privateCache : normalCache).removeObject(forKey: path as NSString)
+    }
+
+    func clear(isPrivate: Bool) {
+        (isPrivate ? privateCache : normalCache).removeAllObjects()
+    }
+}

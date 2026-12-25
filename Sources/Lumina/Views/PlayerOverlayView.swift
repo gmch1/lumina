@@ -346,7 +346,18 @@ struct PlayerOverlayView: View {
                 player.pause()
             }
         }
-        .onChange(of: item.id) { _, _ in
+        .onChange(of: item.id) { oldId, _ in
+            SeekThumbnailService.shared.stopPrewarm(itemId: oldId, isPrivate: library.isPrivateMode)
+            debouncedSeekWorkItem?.cancel()
+            debouncedSeekWorkItem = nil
+            pendingDebouncedSeekTarget = nil
+            hoverPreviewWorkItem?.cancel()
+            hoverPreviewWorkItem = nil
+            hoverPreviewImage = nil
+            hoverPreviewBucket = -1
+            hoverRequestedBucket = -1
+            seekBlurPreviewImage = nil
+
             selectedQuality = item.needsTimelineFix ? .timelineFix : .original
             cancelUpNext()
             upNextDismissed = false
@@ -769,7 +780,7 @@ struct PlayerOverlayView: View {
                                 let finalRatio = min(max(val.location.x / max(1, geo.size.width), 0), 1)
                                 isDraggingScrubber = false
                                 if player.duration > 0 {
-                                    seekPlayback(to: finalRatio * player.duration)
+                                    seekPlayback(to: finalRatio * player.duration, immediate: true)
                                 }
                                 revealHUD()
                             }
@@ -951,11 +962,13 @@ struct PlayerOverlayView: View {
                 let remoteInfo: (RemoteSourceAccess, String, Int64)? = library.source(for: currentItem)
                     .flatMap { library.remoteAccess(for: $0) }
                     .map { ($0, currentItem.relativePath, currentItem.fileSize) }
+                let isPriv = library.isPrivateMode
                 let check = await Task.detached(priority: .userInitiated) {
                     MediaProbeService.quickCheckTimelineFix(
                         input: inputStr,
                         fileName: currentItem.fileName,
-                        remoteAccess: remoteInfo
+                        remoteAccess: remoteInfo,
+                        isPrivate: isPriv
                     )
                 }.value
                 if check.needsFix {
@@ -996,6 +1009,8 @@ struct PlayerOverlayView: View {
             startSeconds: startPos,
             preferSoftwareEncoder: preferSW
         ) else {
+            player.isBuffering = false
+            seekBlurPreviewImage = nil
             player.errorMessage = "找不到该视频的来源路径，请确认媒体库或磁盘已连接"
             return
         }
@@ -1027,12 +1042,21 @@ struct PlayerOverlayView: View {
         if bucket == hoverPreviewBucket && hoverPreviewImage != nil { return }
 
         let isPriv = library.isPrivateMode
-        // Instant 0ms hit from RAM cache
+        // Instant 0ms hit from RAM cache (exact bucket, or nearest prewarmed frame as 0ms placeholder)
         if let cached = SeekThumbnailService.shared.cachedJPEG(itemId: item.id, bucketSeconds: bucket, isPrivate: isPriv),
            let img = NSImage(data: cached) {
             hoverPreviewBucket = bucket
             hoverPreviewImage = img
             return
+        }
+        if let nearest = SeekThumbnailService.shared.nearestCachedJPEG(itemId: item.id, seconds: seconds, maxDeltaSeconds: 90, isPrivate: isPriv),
+           let img = NSImage(data: nearest.data) {
+            let currentDist = hoverPreviewBucket >= 0 ? abs(hoverPreviewBucket - bucket) : Int.max
+            let nearestDist = abs(nearest.bucket - bucket)
+            if hoverPreviewImage == nil || nearestDist < currentDist {
+                hoverPreviewBucket = nearest.bucket
+                hoverPreviewImage = img
+            }
         }
 
         guard let inputStr = library.mediaInputString(for: item, quality: .original) else { return }
@@ -1048,8 +1072,7 @@ struct PlayerOverlayView: View {
                     isPrivate: isPriv
                 ), let img = NSImage(data: data) {
                     await MainActor.run {
-                        // Accept frames during scrubbing (don't drop live updates while sweeping),
-                        // only ignore if an exact newer bucket already arrived.
+                        guard self.item.id == itemId else { return }
                         if hoverPreviewBucket != hoverRequestedBucket || bucket == hoverRequestedBucket {
                             hoverPreviewBucket = bucket
                             hoverPreviewImage = img
@@ -1059,18 +1082,18 @@ struct PlayerOverlayView: View {
             }
         }
 
-        // Leading + trailing throttle (220ms): smoothly updates thumbnails WHILE sweeping instead of resetting forever!
+        // Fast leading + trailing throttle (90ms) backed by in-process CLibAV (~30–60ms per frame)
         hoverPreviewWorkItem?.cancel()
-        if Date().timeIntervalSince(lastHoverDispatchAt) >= 0.22 {
+        if Date().timeIntervalSince(lastHoverDispatchAt) >= 0.09 {
             dispatchFetch()
         } else {
             let work = DispatchWorkItem { dispatchFetch() }
             hoverPreviewWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.07, execute: work)
         }
     }
 
-    private func seekPlayback(to targetSeconds: Double) {
+    private func seekPlayback(to targetSeconds: Double, immediate: Bool = false) {
         let clamped = max(0, player.duration > 0 ? min(targetSeconds, player.duration) : targetSeconds)
         if selectedQuality.isTranscoded {
             // 1. Inside RAM cache window -> 0ms in-place seek without restarting ffmpeg or writing to disk!
@@ -1081,15 +1104,15 @@ struct PlayerOverlayView: View {
                 player.seek(to: clamped)
                 return
             }
-            // 2. Outside RAM cache window -> show soft-blurred keyframe preview immediately ("blur -> sharp")
-            //    and coalesce rapid keyboard taps before restarting ffmpeg cleanly!
-            pendingDebouncedSeekTarget = clamped
+            // 2. Outside RAM cache window -> show soft-blurred keyframe preview immediately ("blur -> sharp").
+            //    Click / drag-release fires immediately (0ms); rapid keyboard taps debounce (260ms).
             player.currentTime = clamped
 
             let dur = player.duration > 1 ? player.duration : item.duration
             let isPriv = library.isPrivateMode
             let bucket = SeekThumbnailService.quantizedBucket(seconds: clamped, duration: dur)
-            if let cached = SeekThumbnailService.shared.cachedJPEG(itemId: item.id, bucketSeconds: bucket, isPrivate: isPriv),
+            if let cached = SeekThumbnailService.shared.cachedJPEG(itemId: item.id, bucketSeconds: bucket, isPrivate: isPriv)
+                ?? SeekThumbnailService.shared.nearestCachedJPEG(itemId: item.id, seconds: clamped, maxDeltaSeconds: 90, isPrivate: isPriv)?.data,
                let img = NSImage(data: cached) {
                 seekBlurPreviewImage = img
             } else if let inputStr = library.mediaInputString(for: item, quality: .original) {
@@ -1101,21 +1124,33 @@ struct PlayerOverlayView: View {
                         seconds: clamped,
                         duration: dur,
                         isPrivate: isPriv
-                    ), let img = NSImage(data: data), pendingDebouncedSeekTarget != nil || player.isBuffering {
-                        await MainActor.run { seekBlurPreviewImage = img }
+                    ), let img = NSImage(data: data) {
+                        await MainActor.run {
+                            guard self.item.id == itemId, (pendingDebouncedSeekTarget != nil || player.isBuffering) else { return }
+                            seekBlurPreviewImage = img
+                        }
                     }
                 }
             }
 
             debouncedSeekWorkItem?.cancel()
-            let work = DispatchWorkItem { [self] in
-                if let target = pendingDebouncedSeekTarget {
-                    pendingDebouncedSeekTarget = nil
-                    reloadStream(at: target, quality: selectedQuality)
+            if immediate {
+                pendingDebouncedSeekTarget = nil
+                // Flip isBuffering synchronously on MainActor before reloadStream so blur backdrop never flashes off!
+                player.isBuffering = true
+                reloadStream(at: clamped, quality: selectedQuality)
+            } else {
+                pendingDebouncedSeekTarget = clamped
+                let work = DispatchWorkItem { [self] in
+                    if let target = pendingDebouncedSeekTarget {
+                        pendingDebouncedSeekTarget = nil
+                        player.isBuffering = true
+                        reloadStream(at: target, quality: selectedQuality)
+                    }
                 }
+                debouncedSeekWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.26, execute: work)
             }
-            debouncedSeekWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.26, execute: work)
         } else {
             player.seek(to: clamped)
         }
@@ -1124,7 +1159,7 @@ struct PlayerOverlayView: View {
     private func seekRelativePlayback(_ delta: Double) {
         if selectedQuality.isTranscoded {
             let base = pendingDebouncedSeekTarget ?? player.currentTime
-            seekPlayback(to: base + delta)
+            seekPlayback(to: base + delta, immediate: false)
         } else {
             player.seekRelative(delta)
         }

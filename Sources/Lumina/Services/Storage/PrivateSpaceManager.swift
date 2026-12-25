@@ -46,8 +46,14 @@ final class PrivateThumbnailCache {
         cache.setObject(image, forKey: path as NSString)
     }
 
+    func remove(forPath path: String) {
+        cache.removeObject(forKey: path as NSString)
+        WebThumbnailByteCache.shared.remove(forPath: path, isPrivate: true)
+    }
+
     func clear() {
         cache.removeAllObjects()
+        WebThumbnailByteCache.shared.clear(isPrivate: true)
     }
 }
 
@@ -71,6 +77,22 @@ final class PrivateSpaceManager: ObservableObject {
 
     private let lockObj = NSRecursiveLock()
     private var masterKey: SymmetricKey?
+    /// Monotonically incremented on every lock / reset so in-flight background decrypts never re-populate RAM caches after lock.
+    private var sessionGeneration: UInt64 = 0
+
+    /// Returns the active private session generation iff currently unlocked (thread-safe, synchronous).
+    func currentSessionGeneration() -> UInt64? {
+        lockObj.lock()
+        defer { lockObj.unlock() }
+        return masterKey != nil ? sessionGeneration : nil
+    }
+
+    /// Atomically verifies the Private Space is still unlocked on the exact same session generation.
+    func isSessionValid(generation: UInt64) -> Bool {
+        lockObj.lock()
+        defer { lockObj.unlock() }
+        return masterKey != nil && sessionGeneration == generation
+    }
 
     let privateRootDirectory: URL
     let privateThumbnailsDirectory: URL
@@ -236,6 +258,7 @@ final class PrivateSpaceManager: ObservableObject {
     /// Immediately locks the Private Space, destroys RAM key material, clears thumbnail cache, and shreds temp subtitles.
     func lock() {
         lockObj.lock()
+        sessionGeneration &+= 1
         masterKey = nil
         shredTempSubtitlesUnsafe()
         lockObj.unlock()
@@ -244,12 +267,14 @@ final class PrivateSpaceManager: ObservableObject {
         SeekThumbnailService.shared.purgePrivateCache()
         SubtitleService.purgePrivateCache()
         SMBStreamingServer.shared.purgePrivateTargets()
+        NFSClient.clearVersionCache()
         publishState(configured: FileManager.default.fileExists(atPath: headerURL.path), unlocked: false)
     }
 
     /// Permanently erases `.private/` (used when user forgets PIN and confirms reset). Does NOT touch normal library.
     func resetAndEraseSpace() {
         lockObj.lock()
+        sessionGeneration &+= 1
         masterKey = nil
         try? FileManager.default.removeItem(at: privateRootDirectory)
         lockObj.unlock()
@@ -258,6 +283,7 @@ final class PrivateSpaceManager: ObservableObject {
         SeekThumbnailService.shared.purgePrivateCache()
         SubtitleService.purgePrivateCache()
         SMBStreamingServer.shared.purgePrivateTargets()
+        NFSClient.clearVersionCache()
         publishState(configured: false, unlocked: false)
     }
 
@@ -336,6 +362,7 @@ final class PrivateSpaceManager: ObservableObject {
     }
 
     func loadDecryptedThumbnail(at path: String) -> NSImage? {
+        guard let gen = currentSessionGeneration() else { return nil }
         if let cached = PrivateThumbnailCache.shared.image(forPath: path) {
             return cached
         }
@@ -344,8 +371,14 @@ final class PrivateSpaceManager: ObservableObject {
               let img = NSImage(data: plain) else {
             return nil
         }
-        PrivateThumbnailCache.shared.store(img, forPath: path)
-        return img
+        // Re-verify session generation atomically under lock so a concurrent `lock()` cannot be re-populated!
+        lockObj.lock()
+        let stillValid = (masterKey != nil && sessionGeneration == gen)
+        if stillValid {
+            PrivateThumbnailCache.shared.store(img, forPath: path)
+        }
+        lockObj.unlock()
+        return stillValid ? img : nil
     }
 
     // MARK: - Isolated Private Credential Vault

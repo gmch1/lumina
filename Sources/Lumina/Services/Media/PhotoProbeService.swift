@@ -32,7 +32,7 @@ enum PhotoProbeService {
             let full = URL(fileURLWithPath: rootPath).appendingPathComponent(relativePath).path
             return probeLocal(path: full, itemId: itemId, isPrivate: isPrivate)
         default:
-            guard let data = try? access.readSmallFile(relativePath: relativePath, maxBytes: 40 * 1024 * 1024),
+            guard let data = try? access.readSmallFile(relativePath: relativePath, maxBytes: 40 * 1024 * 1024, isPrivate: isPrivate),
                   let source = CGImageSourceCreateWithData(data as CFData, nil) else {
                 return nil
             }
@@ -40,9 +40,9 @@ enum PhotoProbeService {
         }
     }
 
-    static func loadFullPhotoData(item: MediaItem, access: RemoteSourceAccess?) -> Data? {
+    static func loadFullPhotoData(item: MediaItem, access: RemoteSourceAccess?, isPrivate: Bool = false) -> Data? {
         guard let access else { return nil }
-        return try? access.readSmallFile(relativePath: item.relativePath, maxBytes: 50 * 1024 * 1024)
+        return try? access.readSmallFile(relativePath: item.relativePath, maxBytes: 50 * 1024 * 1024, isPrivate: isPrivate)
     }
 
     private static func extract(from source: CGImageSource, itemId: UUID, isPrivate: Bool) -> PhotoProbeResult? {

@@ -29,6 +29,7 @@ final class LibraryManager: ObservableObject {
     private var queuedScanRequests: [(source: MediaSource, kind: LuminaTaskRecord.Kind, taskId: UUID, isPrivate: Bool)] = []
     private var activeSecurityScopedURLs: [UUID: URL] = [:]
     private var privateDatabase: DatabaseManager?
+    private var prewarmTask: Task<Void, Never>?
 
     var activeDatabase: DatabaseManager {
         if isPrivateMode, let privateDatabase {
@@ -59,6 +60,7 @@ final class LibraryManager: ObservableObject {
     func enterPrivateMode() {
         guard PrivateSpaceManager.shared.isUnlocked else { return }
         probeTask?.cancel()
+        prewarmTask?.cancel()
         statusBanner = nil
         errorBanner = nil
 
@@ -80,6 +82,7 @@ final class LibraryManager: ObservableObject {
 
     func exitPrivateMode() {
         probeTask?.cancel()
+        prewarmTask?.cancel()
         scanQueueTask?.cancel()
         queuedScanRequests.removeAll { $0.isPrivate }
         BackgroundTaskCenter.shared.purgePrivateTasks()
@@ -107,6 +110,7 @@ final class LibraryManager: ObservableObject {
 
     func resetPrivateSpaceCompletely() {
         probeTask?.cancel()
+        prewarmTask?.cancel()
         scanQueueTask?.cancel()
         queuedScanRequests.removeAll { $0.isPrivate }
         BackgroundTaskCenter.shared.purgePrivateTasks()
@@ -126,6 +130,45 @@ final class LibraryManager: ObservableObject {
         sources = activeDatabase.fetchSources()
         items = activeDatabase.fetchAllItems()
         rebuildDerivedShelves()
+        prewarmInitialThumbnails()
+    }
+
+    /// Asynchronously pre-decodes the first screen's thumbnails into RAM on launch / space switch
+    /// so the home shelf renders with zero flicker (~15ms off MainActor).
+    private func prewarmInitialThumbnails() {
+        prewarmTask?.cancel()
+        let isPriv = isPrivateMode
+        let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+        if isPriv && privateGen == nil { return }
+
+        var paths: [String] = []
+        var seen: Set<String> = []
+        func appendPath(_ p: String?) {
+            guard let p, !p.isEmpty, !seen.contains(p), paths.count < 24 else { return }
+            seen.insert(p)
+            paths.append(p)
+        }
+        appendPath(heroItem?.thumbnailPath)
+        for item in continueWatchingItems.prefix(8) { appendPath(item.thumbnailPath) }
+        for item in recentlyAddedItems.prefix(16) { appendPath(item.thumbnailPath) }
+        for item in movieItems.prefix(8) { appendPath(item.thumbnailPath) }
+        guard !paths.isEmpty else { return }
+
+        prewarmTask = Task.detached(priority: .utility) {
+            for path in paths {
+                if Task.isCancelled { break }
+                if isPriv || path.hasSuffix(".enc") {
+                    guard let gen = privateGen, PrivateSpaceManager.shared.isSessionValid(generation: gen) else { break }
+                    if PrivateThumbnailCache.shared.image(forPath: path) != nil { continue }
+                    _ = PrivateSpaceManager.shared.loadDecryptedThumbnail(at: path)
+                } else {
+                    if ThumbnailMemoryCache.shared.image(for: path) != nil { continue }
+                    if let img = NSImage(contentsOfFile: path) {
+                        ThumbnailMemoryCache.shared.store(img, for: path)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Cached Derived Shelves (Rebuilt only on data change, O(1) reads in SwiftUI)
@@ -873,6 +916,14 @@ final class LibraryManager: ObservableObject {
                             capturedAt: result.capturedAt,
                             cameraModel: result.cameraModel
                         )
+                        // Evict old cached thumbnail bytes/image in case deterministic `<id>.jpg` was overwritten
+                        if let tp = result.thumbnailPath {
+                            if capturedPrivate {
+                                PrivateThumbnailCache.shared.remove(forPath: tp)
+                            } else {
+                                ThumbnailMemoryCache.shared.remove(for: tp)
+                            }
+                        }
                         // O(1) in-place update instead of O(N) full SQLite reload + AES decryption!
                         if let idx = self.items.firstIndex(where: { $0.id == item.id }) {
                             self.items[idx].duration = result.duration

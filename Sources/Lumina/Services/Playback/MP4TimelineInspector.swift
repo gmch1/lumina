@@ -11,6 +11,7 @@ protocol RandomAccessByteReader {
     var totalSize: Int64 { get }
     var allocatedSize: Int64? { get }
     var isSparseFile: Bool { get }
+    var isHealthy: Bool { get }
     func read(at offset: Int64, count: Int) -> Data?
     func readBatch(offsets: [Int64], count: Int) -> [Data?]
 }
@@ -18,6 +19,7 @@ protocol RandomAccessByteReader {
 extension RandomAccessByteReader {
     var allocatedSize: Int64? { nil }
     var isSparseFile: Bool { false }
+    var isHealthy: Bool { true }
     func readBatch(offsets: [Int64], count: Int) -> [Data?] {
         offsets.map { read(at: $0, count: count) }
     }
@@ -69,6 +71,7 @@ final class SMBFileByteReader: RandomAccessByteReader {
 
     var totalSize: Int64 { handle.fileSize }
     var isSparseFile: Bool { handle.isSparseAttribute }
+    var isHealthy: Bool { handle.isHealthy }
     var allocatedSize: Int64? {
         if !didQueryAllocatedSize {
             didQueryAllocatedSize = true

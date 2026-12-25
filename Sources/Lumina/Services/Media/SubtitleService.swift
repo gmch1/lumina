@@ -208,7 +208,7 @@ enum SubtitleService {
         if let access {
             for entry in findRemoteSubtitleCandidates(item: item, access: access) {
                 if seenNames.contains(entry.name.lowercased()) { continue }
-                if let raw = try? access.readSmallFile(relativePath: entry.relativePath) {
+                if let raw = try? access.readSmallFile(relativePath: entry.relativePath, isPrivate: isPrivate) {
                     let utf8 = normalizeToUTF8(raw)
                     let ext = URL(fileURLWithPath: entry.name).pathExtension.lowercased()
                     tracks.append(CachedMemorySubtitle(fileName: entry.name, ext: ext, utf8Data: utf8))
@@ -264,7 +264,7 @@ enum SubtitleService {
                 if !results.contains(cached) { results.append(cached) }
                 continue
             }
-            if let raw = try? access.readSmallFile(relativePath: entry.relativePath) {
+            if let raw = try? access.readSmallFile(relativePath: entry.relativePath, isPrivate: isPrivate) {
                 let normalized = normalizeToUTF8(raw)
                 if (try? normalized.write(to: cached, options: .atomic)) != nil, !results.contains(cached) {
                     results.append(cached)
@@ -348,9 +348,9 @@ enum SubtitleService {
         return String(format: "%016llx", hash)
     }
 
-    static func computeMovieHash(item: MediaItem, access: RemoteSourceAccess?) -> String? {
+    static func computeMovieHash(item: MediaItem, access: RemoteSourceAccess?, isPrivate: Bool = false) -> String? {
         guard let access,
-              let reader = access.makeByteReader(relativePath: item.relativePath, knownFileSize: item.fileSize > 0 ? item.fileSize : nil) else {
+              let reader = access.makeByteReader(relativePath: item.relativePath, knownFileSize: item.fileSize > 0 ? item.fileSize : nil, isPrivate: isPrivate) else {
             return nil
         }
         return computeOpenSubtitlesHash(reader: reader)

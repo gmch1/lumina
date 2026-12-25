@@ -205,8 +205,9 @@ struct SubtitleSearchSheet: View {
                 isComputingHash = true
                 let access = library.remoteAccess(for: src)
                 let targetItem = item
+                let isPriv = library.isPrivateMode
                 computedHash = await Task.detached(priority: .userInitiated) {
-                    SubtitleService.computeMovieHash(item: targetItem, access: access)
+                    SubtitleService.computeMovieHash(item: targetItem, access: access, isPrivate: isPriv)
                 }.value
                 movieHash = computedHash
                 isComputingHash = false

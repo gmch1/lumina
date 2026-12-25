@@ -49,7 +49,7 @@ enum NFSError: LocalizedError {
     }
 }
 
-/// Pure user-space NFSv3 / NFSv4 file reader backed by `libnfs`.
+/// Pure user-space NFSv3 / NFSv4 file reader backed by `libnfs` with async pipelined reads.
 /// Never mounts anything to `/Volumes` or Finder.
 final class NFSReadHandle {
     private var ctx: OpaquePointer?
@@ -57,6 +57,7 @@ final class NFSReadHandle {
     let fileSize: Int64
     let allocatedSize: Int64?
     private let maxReadSize: Int
+    private(set) var isHealthy: Bool = true
 
     init(config: NFSConfig, relativePath: String) throws {
         let nfs = try NFSClient.connect(config)
@@ -87,45 +88,196 @@ final class NFSReadHandle {
         self.maxReadSize = readMax > 0 ? min(readMax, 1_048_576) : 65_536
     }
 
+    private final class AsyncNFSReadState {
+        var results: [Int32]
+        var inFlight: Int = 0
+        var firstError: Int32 = 0
+        var firstErrorMsg: String?
+
+        init(sliceCount: Int) {
+            self.results = Array(repeating: -1, count: sliceCount)
+        }
+    }
+
+    private final class NFSSliceBox {
+        let state: AsyncNFSReadState
+        let index: Int
+        init(state: AsyncNFSReadState, index: Int) {
+            self.state = state
+            self.index = index
+        }
+    }
+
     func pread(offset: UInt64, length: Int) throws -> Data {
-        guard let ctx, let fh, length > 0 else { return Data() }
-        var result = Data()
-        result.reserveCapacity(length)
+        guard length > 0 else { return Data() }
+        guard let ctx, let fh, isHealthy else {
+            throw NFSError.readFailed("NFS 连接已失效")
+        }
+        let fileEnd = UInt64(max(0, fileSize))
+        guard offset < fileEnd else { return Data() }
+        let clampedLen = Int(min(UInt64(length), fileEnd - offset))
+        guard clampedLen > 0 else { return Data() }
 
-        var currentOffset = offset
-        var remaining = length
-        var chunk = [UInt8](repeating: 0, count: min(length, maxReadSize))
-
-        while remaining > 0 {
-            let toRead = min(remaining, chunk.count)
+        let sliceLimit = max(65_536, maxReadSize)
+        if clampedLen <= sliceLimit {
+            var chunk = [UInt8](repeating: 0, count: clampedLen)
             let bytesRead: Int32 = chunk.withUnsafeMutableBytes { rawBuf in
                 guard let base = rawBuf.baseAddress else { return -1 }
-                return nfs_pread(ctx, fh, base, toRead, currentOffset)
+                return nfs_pread(ctx, fh, base, clampedLen, offset)
             }
             if bytesRead < 0 {
+                isHealthy = false
                 throw NFSError.readFailed(NFSClient.lastError(ctx))
             }
-            if bytesRead == 0 {
-                break
-            }
-            result.append(contentsOf: chunk[0..<Int(bytesRead)])
-            currentOffset += UInt64(bytesRead)
-            remaining -= Int(bytesRead)
+            return Data(chunk[0..<Int(bytesRead)])
         }
 
-        return result
+        // High-throughput async pipelined NFS READ (up to 4 concurrent RPCs in flight!)
+        return try preadPipelined(ctx: ctx, fh: fh, offset: offset, length: clampedLen, sliceSize: sliceLimit)
+    }
+
+    private func preadPipelined(
+        ctx: OpaquePointer,
+        fh: OpaquePointer,
+        offset: UInt64,
+        length: Int,
+        sliceSize: Int
+    ) throws -> Data {
+        let sliceCount = (length + sliceSize - 1) / sliceSize
+        let maxInFlight = 4
+        var buffer = [UInt8](repeating: 0, count: length)
+        let state = AsyncNFSReadState(sliceCount: sliceCount)
+        var serviceError: NFSError?
+        let deadline = Date().addingTimeInterval(15.0)
+
+        buffer.withUnsafeMutableBytes { rawBuf in
+            guard let basePtr = rawBuf.baseAddress else {
+                serviceError = NFSError.readFailed("内存缓冲区初始化失败")
+                return
+            }
+
+            var nextSlice = 0
+
+            func enqueueWindow() -> Bool {
+                while state.inFlight < maxInFlight && nextSlice < sliceCount && state.firstError == 0 {
+                    let idx = nextSlice
+                    let relOff = idx * sliceSize
+                    let count = min(sliceSize, length - relOff)
+                    let fileOff = offset + UInt64(relOff)
+                    let box = NFSSliceBox(state: state, index: idx)
+                    let opaque = Unmanaged.passRetained(box).toOpaque()
+
+                    let rc = nfs_pread_async(
+                        ctx,
+                        fh,
+                        basePtr.advanced(by: relOff),
+                        count,
+                        fileOff,
+                        { err, _, data, priv in
+                            guard let priv else { return }
+                            let b = Unmanaged<NFSSliceBox>.fromOpaque(priv).takeRetainedValue()
+                            b.state.inFlight -= 1
+                            b.state.results[b.index] = err
+                            if err < 0 && b.state.firstError == 0 {
+                                b.state.firstError = err
+                                if let data {
+                                    b.state.firstErrorMsg = String(cString: data.assumingMemoryBound(to: CChar.self))
+                                }
+                            }
+                        },
+                        opaque
+                    )
+                    if rc != 0 {
+                        Unmanaged<NFSSliceBox>.fromOpaque(opaque).release()
+                        isHealthy = false
+                        serviceError = NFSError.readFailed(NFSClient.lastError(ctx))
+                        return false
+                    }
+                    state.inFlight += 1
+                    nextSlice += 1
+                }
+                return true
+            }
+
+            defer {
+                // CRITICAL: If exiting while async RPCs are still in flight, synchronously destroy `ctx`
+                // BEFORE `buffer` unpins/frees so libnfs can NEVER write delayed replies into freed memory!
+                if state.inFlight > 0 {
+                    isHealthy = false
+                    nfs_destroy_context(ctx)
+                    self.ctx = nil
+                    self.fh = nil
+                }
+            }
+
+            guard enqueueWindow() else { return }
+
+            while state.inFlight > 0 {
+                if Date() >= deadline {
+                    isHealthy = false
+                    serviceError = NFSError.readFailed("NFS 读取超时")
+                    return
+                }
+                let fd = nfs_get_fd(ctx)
+                if fd < 0 {
+                    isHealthy = false
+                    serviceError = NFSError.readFailed("NFS 连接已断开")
+                    return
+                }
+                var pfd = pollfd(fd: fd, events: Int16(nfs_which_events(ctx)), revents: 0)
+                // libnfs requires periodic `nfs_service(ctx, 0)` calls on poll timeout to drive internal RPC timeouts!
+                let prc = Darwin.poll(&pfd, 1, 250)
+                if prc < 0 {
+                    if errno == EINTR { continue }
+                    isHealthy = false
+                    serviceError = NFSError.readFailed("NFS poll 错误 (errno=\(errno))")
+                    return
+                }
+                let revents: Int32 = prc == 0 ? 0 : Int32(pfd.revents)
+                if nfs_service(ctx, revents) < 0 {
+                    isHealthy = false
+                    serviceError = NFSError.readFailed(NFSClient.lastError(ctx))
+                    return
+                }
+                if state.firstError == 0 {
+                    if !enqueueWindow() { return }
+                }
+            }
+        }
+
+        if let serviceError {
+            throw serviceError
+        }
+        if state.firstError < 0 {
+            isHealthy = false
+            throw NFSError.readFailed(state.firstErrorMsg ?? "NFS 读取错误 (\(state.firstError))")
+        }
+
+        var totalBytes = 0
+        for idx in 0..<sliceCount {
+            let r = Int(state.results[idx])
+            if r <= 0 { break }
+            totalBytes += r
+            let expected = min(sliceSize, length - idx * sliceSize)
+            if r < expected { break }
+        }
+        return Data(buffer[0..<totalBytes])
     }
 
     func close() {
-        if let ctx, let fh {
-            nfs_close(ctx, fh)
+        guard let ctx else { return }
+        if isHealthy {
+            if let fh {
+                // Per libnfs.h, nfs_close consumes `fh` even on error; always nil immediately!
+                self.fh = nil
+                _ = nfs_close(ctx, fh)
+            }
+            _ = nfs_umount(ctx)
+        } else {
             self.fh = nil
         }
-        if let ctx {
-            nfs_umount(ctx)
-            nfs_destroy_context(ctx)
-            self.ctx = nil
-        }
+        nfs_destroy_context(ctx)
+        self.ctx = nil
     }
 
     deinit {
@@ -137,6 +289,7 @@ final class NFSFileByteReader: RandomAccessByteReader {
     private let handle: NFSReadHandle
     var totalSize: Int64 { handle.fileSize }
     var allocatedSize: Int64? { handle.allocatedSize }
+    var isHealthy: Bool { handle.isHealthy }
 
     init?(config: NFSConfig, relativePath: String) {
         guard let h = try? NFSReadHandle(config: config, relativePath: relativePath),
@@ -172,16 +325,54 @@ enum NFSClient {
         return "/" + parts.joined(separator: "/")
     }
 
+    /// Caches negotiated NFS version (3 vs 4) per export so NFSv4-only NASes don't waste a v3 mount attempt every time.
+    private static let versionCacheLock = NSLock()
+    private static var negotiatedVersionCache: [String: Int32] = [:]
+
+    static func clearVersionCache() {
+        versionCacheLock.lock()
+        negotiatedVersionCache.removeAll()
+        versionCacheLock.unlock()
+    }
+
+    private static func versionCacheKey(_ config: NFSConfig) -> String {
+        "\(config.host):\(config.port)|\(config.exportPath)"
+    }
+
+    static func cachedVersion(for config: NFSConfig) -> Int32? {
+        versionCacheLock.lock()
+        defer { versionCacheLock.unlock() }
+        return negotiatedVersionCache[versionCacheKey(config)]
+    }
+
+    static func setCachedVersion(_ ver: Int32?, for config: NFSConfig) {
+        let key = versionCacheKey(config)
+        versionCacheLock.lock()
+        if let ver {
+            negotiatedVersionCache[key] = ver
+        } else {
+            negotiatedVersionCache.removeValue(forKey: key)
+        }
+        versionCacheLock.unlock()
+    }
+
     static func connect(_ config: NFSConfig) throws -> OpaquePointer {
         let versionsToTry: [Int32]
+        let usedCachedVersion: Bool
         if let pref = config.preferredVersion {
             versionsToTry = [Int32(pref)]
+            usedCachedVersion = false
+        } else if let cached = cachedVersion(for: config) {
+            let other: Int32 = cached == 3 ? 4 : 3
+            versionsToTry = [cached, other]
+            usedCachedVersion = true
         } else {
             versionsToTry = [3, 4]
+            usedCachedVersion = false
         }
 
         var lastErrMsg = "无法连接"
-        for ver in versionsToTry {
+        for (idx, ver) in versionsToTry.enumerated() {
             guard let nfs = nfs_init_context() else {
                 throw NFSError.contextInitFailed
             }
@@ -192,7 +383,14 @@ enum NFSClient {
             }
             let rc = nfs_mount(nfs, config.host, config.exportPath)
             if rc == 0 {
+                if config.preferredVersion == nil {
+                    setCachedVersion(ver, for: config)
+                }
                 return nfs
+            }
+            if usedCachedVersion && idx == 0 {
+                // Evict stale cached version if the NAS switched protocol
+                setCachedVersion(nil, for: config)
             }
             lastErrMsg = lastError(nfs)
             nfs_destroy_context(nfs)

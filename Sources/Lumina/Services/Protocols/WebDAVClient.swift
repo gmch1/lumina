@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 struct WebDAVConfig: Sendable {
     let host: String
@@ -80,41 +81,189 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
     }
 }
 
-/// Pure user-space WebDAV (HTTP/HTTPS) random-access file reader backed by URLSession.
+/// Thread-safe LRU pool of persistent `URLSession`s for WebDAV (reuses TLS 1.3 + HTTP/2 / Keep-Alive).
+/// - Strictly isolated by `(isPrivate, scheme, host, port, allowInsecureTLS, username, sha256(password))`
+///   so Normal and Private spaces, strict vs self-signed TLS policies, and updated credentials NEVER cross-contaminate.
+final class WebDAVSessionPool: @unchecked Sendable {
+    static let shared = WebDAVSessionPool()
+
+    private struct Entry {
+        let session: URLSession
+        let delegate: WebDAVSessionDelegate
+        var lastUsedAt: Date
+        let isPrivate: Bool
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private let maxSessions = 8
+
+    private init() {}
+
+    static func poolKey(config: WebDAVConfig, isPrivate: Bool) -> String {
+        let passHash = SHA256.hash(data: Data((config.password ?? "").utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return "\(isPrivate ? "p" : "n")|\(config.scheme)|\(config.host):\(config.port)|\(config.allowInsecureTLS ? "1" : "0")|\(config.username ?? "")|\(passHash)"
+    }
+
+    func session(for config: WebDAVConfig, isPrivate: Bool) -> URLSession {
+        let key = Self.poolKey(config: config, isPrivate: isPrivate)
+        let now = Date()
+        var evicted: [URLSession] = []
+
+        lock.lock()
+        if var existing = entries[key] {
+            existing.lastUsedAt = now
+            entries[key] = existing
+            let s = existing.session
+            lock.unlock()
+            return s
+        }
+
+        let delegate = WebDAVSessionDelegate(
+            allowInsecureTLS: config.allowInsecureTLS,
+            username: config.username,
+            password: config.password
+        )
+        let session = WebDAVClient.makeSession(delegate: delegate, timeout: 30, maxConnectionsPerHost: 6)
+        entries[key] = Entry(session: session, delegate: delegate, lastUsedAt: now, isPrivate: isPrivate)
+
+        while entries.count > maxSessions {
+            if let oldest = entries.min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt }) {
+                evicted.append(oldest.value.session)
+                entries.removeValue(forKey: oldest.key)
+            } else {
+                break
+            }
+        }
+        lock.unlock()
+
+        for old in evicted {
+            old.finishTasksAndInvalidate()
+        }
+        return session
+    }
+
+    /// Gracefully drains Normal Space WebDAV sessions (used by memory trim without killing active streams).
+    func purgeNormal() {
+        var toDrain: [URLSession] = []
+        lock.lock()
+        for (k, e) in entries where !e.isPrivate {
+            toDrain.append(e.session)
+            entries.removeValue(forKey: k)
+        }
+        lock.unlock()
+        for s in toDrain { s.finishTasksAndInvalidate() }
+    }
+
+    /// Immediately cancels all in-flight Private Space WebDAV tasks and destroys private sessions.
+    func purgePrivate() {
+        var toCancel: [URLSession] = []
+        lock.lock()
+        for (k, e) in entries where e.isPrivate {
+            toCancel.append(e.session)
+            entries.removeValue(forKey: k)
+        }
+        lock.unlock()
+        for s in toCancel { s.invalidateAndCancel() }
+    }
+
+    func purgeAll() {
+        var toCancel: [URLSession] = []
+        lock.lock()
+        toCancel = entries.values.map(\.session)
+        entries.removeAll()
+        lock.unlock()
+        for s in toCancel { s.invalidateAndCancel() }
+    }
+}
+
+/// Pure user-space WebDAV (HTTP/HTTPS) random-access file reader backed by a pooled `URLSession`.
 /// Supports self-signed LAN certificates and bypasses system HTTP proxies so LAN NAS stays direct.
 final class WebDAVReadHandle {
     let config: WebDAVConfig
     let fileURL: URL
     let fileSize: Int64
-    private let session: URLSession
-    private let delegate: WebDAVSessionDelegate
+    private let isPrivate: Bool
+    private let taskLock = NSLock()
+    private var activeTask: URLSessionDataTask?
+    private var isClosed = false
 
-    init(config: WebDAVConfig, relativePath: String, knownFileSize: Int64? = nil) throws {
+    init(config: WebDAVConfig, relativePath: String, knownFileSize: Int64? = nil, isPrivate: Bool = false) throws {
         self.config = config
+        self.isPrivate = isPrivate
         self.fileURL = try WebDAVClient.buildURL(config: config, relativePath: relativePath, isDirectory: false)
-        self.delegate = WebDAVSessionDelegate(
-            allowInsecureTLS: config.allowInsecureTLS,
-            username: config.username,
-            password: config.password
-        )
-        self.session = WebDAVClient.makeSession(delegate: self.delegate, timeout: 30)
+        let session = WebDAVSessionPool.shared.session(for: config, isPrivate: isPrivate)
 
         if let known = knownFileSize, known > 0 {
             self.fileSize = known
         } else {
-            self.fileSize = try WebDAVClient.probeFileSize(url: self.fileURL, config: config, session: self.session)
+            self.fileSize = try WebDAVClient.probeFileSize(url: self.fileURL, config: config, session: session)
         }
     }
 
     func pread(offset: UInt64, length: Int) throws -> Data {
         guard length > 0, offset < UInt64(max(0, fileSize)) else { return Data() }
+        taskLock.lock()
+        if isClosed {
+            taskLock.unlock()
+            throw WebDAVError.networkError("WebDAV 读取句柄已关闭")
+        }
+        taskLock.unlock()
+
+        // Always fetch current live pooled session (prevents using an invalidated/evicted URLSession!)
+        let session = WebDAVSessionPool.shared.session(for: config, isPrivate: isPrivate)
+
         let clampedEnd = min(offset + UInt64(length) - 1, UInt64(max(0, fileSize - 1)))
         var req = WebDAVClient.makeRequest(url: fileURL, method: "GET", config: config)
         req.setValue("bytes=\(offset)-\(clampedEnd)", forHTTPHeaderField: "Range")
-        let (data, http) = try WebDAVClient.performSync(session: session, request: req)
+
+        var outData: Data?
+        var outResp: URLResponse?
+        var outErr: Error?
+        let sem = DispatchSemaphore(value: 0)
+        let task = session.dataTask(with: req) { data, resp, err in
+            outData = data
+            outResp = resp
+            outErr = err
+            sem.signal()
+        }
+        taskLock.lock()
+        if isClosed {
+            taskLock.unlock()
+            task.cancel()
+            throw WebDAVError.networkError("WebDAV 读取句柄已关闭")
+        }
+        activeTask = task
+        taskLock.unlock()
+
+        task.resume()
+        let waitResult = sem.wait(timeout: .now() + 35)
+
+        taskLock.lock()
+        if activeTask === task { activeTask = nil }
+        let closedNow = isClosed
+        taskLock.unlock()
+
+        if waitResult == .timedOut {
+            task.cancel()
+            throw WebDAVError.networkError("WebDAV 分片读取超时")
+        }
+        if closedNow && outErr != nil {
+            throw WebDAVError.networkError("WebDAV 读取句柄已关闭")
+        }
+
+        if let err = outErr {
+            throw WebDAVError.networkError(err.localizedDescription)
+        }
+        guard let http = outResp as? HTTPURLResponse else {
+            throw WebDAVError.networkError("服务器未返回有效的 HTTP 响应")
+        }
         guard http.statusCode == 206 || http.statusCode == 200 else {
             throw WebDAVError.httpError(http.statusCode, HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
         }
+        let data = outData ?? Data()
         if http.statusCode == 200 {
             let start = Int(offset)
             guard start < data.count else { return Data() }
@@ -125,7 +274,13 @@ final class WebDAVReadHandle {
     }
 
     func close() {
-        session.invalidateAndCancel()
+        // Only cancel this handle's in-flight task; keep the pooled TLS/HTTP2 session alive for reuse!
+        taskLock.lock()
+        isClosed = true
+        let task = activeTask
+        activeTask = nil
+        taskLock.unlock()
+        task?.cancel()
     }
 
     deinit {
@@ -137,8 +292,8 @@ final class WebDAVFileByteReader: RandomAccessByteReader {
     private let handle: WebDAVReadHandle
     var totalSize: Int64 { handle.fileSize }
 
-    init?(config: WebDAVConfig, relativePath: String, knownFileSize: Int64? = nil) {
-        guard let h = try? WebDAVReadHandle(config: config, relativePath: relativePath, knownFileSize: knownFileSize),
+    init?(config: WebDAVConfig, relativePath: String, knownFileSize: Int64? = nil, isPrivate: Bool = false) {
+        guard let h = try? WebDAVReadHandle(config: config, relativePath: relativePath, knownFileSize: knownFileSize, isPrivate: isPrivate),
               h.fileSize >= 16 else {
             return nil
         }
@@ -309,10 +464,11 @@ enum WebDAVClient {
         return url
     }
 
-    static func makeSession(delegate: URLSessionDelegate, timeout: TimeInterval = 20) -> URLSession {
+    static func makeSession(delegate: URLSessionDelegate, timeout: TimeInterval = 20, maxConnectionsPerHost: Int = 4) -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = timeout
         cfg.timeoutIntervalForResource = max(timeout * 4, 120)
+        cfg.httpMaximumConnectionsPerHost = maxConnectionsPerHost
         cfg.connectionProxyDictionary = [:] // Direct LAN connection; never route through system HTTP proxy
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -490,8 +646,8 @@ enum WebDAVClient {
         return collected
     }
 
-    static func readSmallFile(_ config: WebDAVConfig, relativePath: String, maxBytes: Int = 20 * 1024 * 1024) throws -> Data {
-        let handle = try WebDAVReadHandle(config: config, relativePath: relativePath)
+    static func readSmallFile(_ config: WebDAVConfig, relativePath: String, maxBytes: Int = 20 * 1024 * 1024, isPrivate: Bool = false) throws -> Data {
+        let handle = try WebDAVReadHandle(config: config, relativePath: relativePath, isPrivate: isPrivate)
         defer { handle.close() }
         let len = min(Int(handle.fileSize), maxBytes)
         return try handle.pread(offset: 0, length: len)

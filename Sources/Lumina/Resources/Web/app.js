@@ -1768,6 +1768,7 @@
     clearPreviewObjectURLs();
     $('autoplayGate').classList.remove('show');
     $('playerErrorGate').classList.remove('show');
+    $('seekBlurBackdrop').onload = null;
     $('seekBlurBackdrop').classList.remove('show');
     $('seekBlurBackdrop').removeAttribute('src');
     $('seekbarPreview').classList.remove('loading');
@@ -1845,7 +1846,7 @@
     return false;
   }
 
-  function seekSmart(targetAbsSec, osdLabel) {
+  function seekSmart(targetAbsSec, osdLabel, immediate = false) {
     const item = state.playingItem;
     if (!item) return;
     const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
@@ -1862,33 +1863,50 @@
       return;
     }
 
-    // 2. Outside browser RAM buffer -> show blurred keyframe preview immediately ("blur -> sharp")
-    //    and coalesce rapid arrow-key presses so only ONE backend ffmpeg restart runs!
-    pendingSeekTarget = clamped;
+    // 2. Outside browser RAM buffer -> show blurred keyframe preview ("blur -> sharp").
+    //    Reuse already-cached hover preview in RAM (0ms, zero extra network request competing with video stream!).
     const pct = dur > 0 ? `${((clamped / dur) * 100).toFixed(2)}%` : '0%';
     $('seekbarPlayed').style.width = pct;
     $('seekbarThumb').style.left = pct;
     $('timeElapsed').innerHTML = `${fmtTime(clamped)} <span class="time-muted">/ ${fmtTime(dur)}</span>`;
 
     const bucket = quantizedBucket(clamped, dur);
-    const pUrl = previewURLFor(item, bucket);
+    const cacheKey = `${item.id}:${bucket}`;
     const blurEl = $('seekBlurBackdrop');
-    blurEl.onload = () => {
-      if (pendingSeekTarget !== null || videoEl.readyState < 3) {
-        blurEl.classList.add('show');
-        $('playerLoading').classList.remove('show');
-      }
-    };
-    blurEl.src = pUrl;
+    if (previewCache.has(cacheKey)) {
+      blurEl.onload = null;
+      blurEl.src = previewCache.get(cacheKey);
+      blurEl.classList.add('show');
+      $('playerLoading').classList.remove('show');
+    } else if (!immediate) {
+      // Only fetch preview backdrop during debounced keyboard seeks so clicks don't compete with the stream socket
+      blurEl.onload = () => {
+        if (pendingSeekTarget !== null || videoEl.readyState < 3) {
+          blurEl.classList.add('show');
+          $('playerLoading').classList.remove('show');
+        }
+      };
+      blurEl.src = previewURLFor(item, bucket);
+    } else {
+      // Clear any stale blur backdrop or in-flight onload from an earlier debounced seek
+      blurEl.onload = null;
+      blurEl.classList.remove('show');
+    }
 
     clearTimeout(seekDebounceTimer);
-    seekDebounceTimer = setTimeout(() => {
-      if (pendingSeekTarget !== null) {
-        const finalTarget = pendingSeekTarget;
-        pendingSeekTarget = null;
-        startStreamAt(finalTarget, true);
-      }
-    }, 240);
+    if (immediate) {
+      pendingSeekTarget = null;
+      startStreamAt(clamped, previewCache.has(cacheKey));
+    } else {
+      pendingSeekTarget = clamped;
+      seekDebounceTimer = setTimeout(() => {
+        if (pendingSeekTarget !== null) {
+          const finalTarget = pendingSeekTarget;
+          pendingSeekTarget = null;
+          startStreamAt(finalTarget, true);
+        }
+      }, 240);
+    }
   }
 
   function revealHUD() {
@@ -2081,17 +2099,17 @@
     // Mark loading immediately so stale thumbnails visibly dim + spin instead of masquerading as the new timestamp
     previewEl.classList.add('loading');
 
-    // Leading + trailing throttle (240ms): frames update live WHILE dragging instead of resetting forever!
+    // Fast leading + trailing throttle (100ms) backed by Mac in-process CLibAV (~30–60ms per frame)
     clearTimeout(previewDebounceTimer);
     const elapsed = Date.now() - lastPreviewFetchAt;
-    if (elapsed >= 240) {
+    if (elapsed >= 100) {
       fetchHoverPreviewBucket(item, bucket);
     } else {
       previewDebounceTimer = setTimeout(() => {
         if (state.playingItem && state.playingItem.id === item.id && activeHoverBucket === bucket) {
           fetchHoverPreviewBucket(item, bucket);
         }
-      }, Math.max(80, 240 - elapsed));
+      }, Math.max(40, 100 - elapsed));
     }
     return hoverSec;
   }
@@ -2105,8 +2123,9 @@
     $('seekbarPreview').classList.remove('loading');
   });
 
-  // Mobile / Touch live scrub preview + finger-release seek
+  // Mobile / Touch live scrub preview + instant finger-release seek (guarded against synthetic click double-fire)
   let touchScrubSec = null;
+  let suppressNextSeekClickUntil = 0;
   $('seekbarWrap').addEventListener('touchstart', (e) => {
     if (!e.touches.length) return;
     $('seekbarWrap').classList.add('scrubbing');
@@ -2118,24 +2137,32 @@
     e.preventDefault();
     touchScrubSec = updateSeekPreviewAtClientX(e.touches[0].clientX);
   }, { passive: false });
-  $('seekbarWrap').addEventListener('touchend', () => {
+  $('seekbarWrap').addEventListener('touchend', (e) => {
     $('seekbarWrap').classList.remove('scrubbing');
     $('seekbarPreview').classList.remove('loading');
     if (touchScrubSec !== null) {
+      e.preventDefault();
+      suppressNextSeekClickUntil = Date.now() + 450;
       const target = touchScrubSec;
       touchScrubSec = null;
-      seekSmart(target);
+      seekSmart(target, null, true);
     }
+  });
+  $('seekbarWrap').addEventListener('touchcancel', () => {
+    $('seekbarWrap').classList.remove('scrubbing');
+    $('seekbarPreview').classList.remove('loading');
+    touchScrubSec = null;
   });
 
   $('seekbarWrap').onclick = (e) => {
+    if (Date.now() < suppressNextSeekClickUntil) return;
     const item = state.playingItem;
     if (!item) return;
     const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
     if (!dur) return;
     const rect = $('seekbarWrap').getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    seekSmart(ratio * dur);
+    seekSmart(ratio * dur, null, true);
   };
 
   $('closePlayerBtn').onclick = () => closePlayer({ updateUrl: true });

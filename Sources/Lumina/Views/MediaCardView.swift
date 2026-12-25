@@ -24,10 +24,12 @@ final class ThumbnailMemoryCache: @unchecked Sendable {
 
     func remove(for path: String) {
         cache.removeObject(forKey: path as NSString)
+        WebThumbnailByteCache.shared.remove(forPath: path, isPrivate: false)
     }
 
     func clear() {
         cache.removeAllObjects()
+        WebThumbnailByteCache.shared.clear(isPrivate: false)
     }
 }
 

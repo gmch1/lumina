@@ -31,9 +31,13 @@ let package = Package(
             name: "CLibCURL",
             path: "Sources/CLibCURL"
         ),
+        .systemLibrary(
+            name: "CLibAV",
+            path: "Sources/CLibAV"
+        ),
         .executableTarget(
             name: "Lumina",
-            dependencies: ["CLibSMB2", "CLibMPV", "CLibNFS", "CLibCURL"],
+            dependencies: ["CLibSMB2", "CLibMPV", "CLibNFS", "CLibCURL", "CLibAV"],
             path: "Sources/Lumina",
             resources: [
                 .copy("Resources/Web")
@@ -66,6 +70,10 @@ let package = Package(
                     "-L/opt/homebrew/lib",
                     "-lmpv",
                     "-lnfs",
+                    "-lavformat",
+                    "-lavcodec",
+                    "-lswscale",
+                    "-lavutil",
                     "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/lib"
                 ])
             ]

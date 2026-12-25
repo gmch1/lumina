@@ -360,6 +360,142 @@ final class RemoteWebServerTests: XCTestCase {
         XCTAssertEqual(cancelReleaseCount.value, 1)
         XCTAssertFalse(cancelOverlap.isSet, "onRelease must NEVER overlap an in-flight readChunk")
     }
+
+    func testCLibAVPersistentPreviewExtractorExtractsValidJPEGs() throws {
+        let ffmpeg = FFmpegLocator.ffmpegPath
+        guard FileManager.default.isExecutableFile(atPath: ffmpeg) else {
+            throw XCTSkip("ffmpeg not found for synthetic test video generation")
+        }
+        let tmpMP4 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumina_clibav_test_\(UUID().uuidString.prefix(8)).mp4")
+        defer { try? FileManager.default.removeItem(at: tmpMP4) }
+
+        let gen = Process()
+        gen.executableURL = URL(fileURLWithPath: ffmpeg)
+        gen.arguments = [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=3:size=320x180:rate=10",
+            "-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p",
+            tmpMP4.path
+        ]
+        try gen.run()
+        gen.waitUntilExit()
+        XCTAssertEqual(gen.terminationStatus, 0, "Failed to generate synthetic test MP4")
+
+        let session = PersistentAVPreviewSession(inputURL: tmpMP4.path, maxWidth: 240, jpegQuality: 0.7, idleTimeout: 0)
+        defer { session.close() }
+
+        let frame1 = session.extractFrameSync(at: 0.5)
+        let frame2 = session.extractFrameSync(at: 2.0)
+        XCTAssertNotNil(frame1, "CLibAV should decode first keyframe")
+        XCTAssertNotNil(frame2, "CLibAV should reuse persistent AVFormatContext for second keyframe")
+        if let f1 = frame1, let f2 = frame2 {
+            XCTAssertGreaterThan(f1.count, 512)
+            XCTAssertGreaterThan(f2.count, 512)
+            // Verify JPEG SOI magic bytes (0xFF 0xD8)
+            XCTAssertEqual(f1[0], 0xFF)
+            XCTAssertEqual(f1[1], 0xD8)
+            XCTAssertEqual(f2[0], 0xFF)
+            XCTAssertEqual(f2[1], 0xD8)
+        }
+    }
+
+    func testWebThumbnailByteCacheWebDAVPoolAndNFSVersionCacheIsolation() {
+        // 1. WebThumbnailByteCache normal vs private isolation & eviction
+        let fakePath = "/tmp/test_thumb_\(UUID().uuidString).jpg"
+        let jpegBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        let normEntry = WebThumbnailByteCache.shared.store(jpegBytes, forPath: fakePath, isPrivate: false)
+        XCTAssertEqual(WebThumbnailByteCache.shared.entry(forPath: fakePath, isPrivate: false)?.etag, normEntry.etag)
+        XCTAssertNil(WebThumbnailByteCache.shared.entry(forPath: fakePath, isPrivate: true))
+        WebThumbnailByteCache.shared.remove(forPath: fakePath, isPrivate: false)
+        XCTAssertNil(WebThumbnailByteCache.shared.entry(forPath: fakePath, isPrivate: false))
+
+        // 2. WebDAVSessionPool key strictly isolates Private/Normal, TLS policy, and password changes
+        let cfg1 = WebDAVConfig(host: "10.0.0.1", port: 5006, subpath: "", username: "u", password: "p1", useTLS: true, allowInsecureTLS: true)
+        let cfg2 = WebDAVConfig(host: "10.0.0.1", port: 5006, subpath: "", username: "u", password: "p2", useTLS: true, allowInsecureTLS: true)
+        let cfgStrict = WebDAVConfig(host: "10.0.0.1", port: 5006, subpath: "", username: "u", password: "p1", useTLS: true, allowInsecureTLS: false)
+        let kNorm = WebDAVSessionPool.poolKey(config: cfg1, isPrivate: false)
+        let kPriv = WebDAVSessionPool.poolKey(config: cfg1, isPrivate: true)
+        let kPass2 = WebDAVSessionPool.poolKey(config: cfg2, isPrivate: false)
+        let kStrict = WebDAVSessionPool.poolKey(config: cfgStrict, isPrivate: false)
+        XCTAssertNotEqual(kNorm, kPriv)
+        XCTAssertNotEqual(kNorm, kPass2)
+        XCTAssertNotEqual(kNorm, kStrict)
+        XCTAssertFalse(kNorm.contains("p1"), "Pool key must hash password, never store plaintext")
+
+        // 3. NFS negotiated version cache roundtrip & eviction
+        let nfsCfg = NFSConfig(host: "10.0.0.9", port: 2049, exportPath: "/export/media")
+        NFSClient.setCachedVersion(4, for: nfsCfg)
+        XCTAssertEqual(NFSClient.cachedVersion(for: nfsCfg), 4)
+        NFSClient.setCachedVersion(nil, for: nfsCfg)
+        XCTAssertNil(NFSClient.cachedVersion(for: nfsCfg))
+
+        // 4. Loopback preview tagging only tags 127.0.0.1 bridge URLs (and preserves fragments via URLComponents)
+        XCTAssertEqual(
+            SeekThumbnailService.previewTaggedInput("http://127.0.0.1:50000/stream/tok/id.mkv"),
+            "http://127.0.0.1:50000/stream/tok/id.mkv?preview=1"
+        )
+        XCTAssertEqual(
+            SeekThumbnailService.previewTaggedInput("http://127.0.0.1:50000/stream/tok/id.mkv?a=1#frag"),
+            "http://127.0.0.1:50000/stream/tok/id.mkv?a=1&preview=1#frag"
+        )
+        XCTAssertEqual(
+            SeekThumbnailService.previewTaggedInput("/Users/test/movie.mp4"),
+            "/Users/test/movie.mp4"
+        )
+
+        // 5. Non-finite / unbounded timestamps must never overflow-trap `quantizedBucket`
+        XCTAssertEqual(SeekThumbnailService.quantizedBucket(seconds: .infinity, duration: 0), 0)
+        XCTAssertEqual(SeekThumbnailService.quantizedBucket(seconds: .nan, duration: 100), 0)
+        XCTAssertGreaterThanOrEqual(SeekThumbnailService.quantizedBucket(seconds: 1e30, duration: 0), 0)
+    }
+
+    func testCLibAVRotatesPortraitDisplayMatrixUpright() throws {
+        let ffmpegPath = FFmpegLocator.ffmpegPath
+        guard FileManager.default.isExecutableFile(atPath: ffmpegPath) else {
+            throw XCTSkip("ffmpeg not installed in test environment")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+        let rawMP4 = tmpDir.appendingPathComponent("lumina_clibav_raw_\(UUID().uuidString).mp4")
+        let tmpMP4 = tmpDir.appendingPathComponent("lumina_clibav_rot_\(UUID().uuidString).mp4")
+        defer {
+            try? FileManager.default.removeItem(at: rawMP4)
+            try? FileManager.default.removeItem(at: tmpMP4)
+        }
+
+        // Encode landscape 320x180 pixels, then tag with DisplayMatrix rotation=-90 (standard iPhone portrait MP4!)
+        let gen = Process()
+        gen.executableURL = URL(fileURLWithPath: ffmpegPath)
+        gen.arguments = [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=2:size=320x180:rate=10",
+            "-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p",
+            rawMP4.path
+        ]
+        try gen.run()
+        gen.waitUntilExit()
+        XCTAssertEqual(gen.terminationStatus, 0)
+
+        let remux = Process()
+        remux.executableURL = URL(fileURLWithPath: ffmpegPath)
+        remux.arguments = [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-display_rotation:v:0", "-90",
+            "-i", rawMP4.path,
+            "-c", "copy",
+            tmpMP4.path
+        ]
+        try remux.run()
+        remux.waitUntilExit()
+        XCTAssertEqual(remux.terminationStatus, 0)
+
+        let session = PersistentAVPreviewSession(inputURL: tmpMP4.path, maxWidth: 240, jpegQuality: 0.75, idleTimeout: 0)
+        defer { session.close() }
+
+        let jpeg = try XCTUnwrap(session.extractFrameSync(at: 0.5))
+        let img = try XCTUnwrap(NSImage(data: jpeg))
+        XCTAssertGreaterThan(img.size.height, img.size.width, "90°-rotated portrait video must decode upright (height > width), got \(img.size)")
+    }
 }
 
 private final class AtomicCounter: @unchecked Sendable {
