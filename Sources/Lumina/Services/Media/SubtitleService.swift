@@ -182,11 +182,17 @@ enum SubtitleService {
         database: DatabaseManager = .shared,
         isPrivate: Bool = false
     ) -> [CachedMemorySubtitle] {
+        let privateGen: UInt64? = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+        if isPrivate && privateGen == nil { return [] }
+
         let key = (isPrivate ? "prv:" : "pub:") + item.id.uuidString
         let now = Date()
         cacheLock.lock()
         if let hit = memorySubtitleCache[key], hit.expiresAt > now {
             cacheLock.unlock()
+            if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                return []
+            }
             return hit.tracks
         }
         cacheLock.unlock()
@@ -196,6 +202,7 @@ enum SubtitleService {
 
         // 1. Saved local subtitles previously downloaded or imported
         for saved in database.fetchSavedSubtitles(itemId: item.id) {
+            if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { return [] }
             let url = URL(fileURLWithPath: saved.localPath)
             if let raw = try? Data(contentsOf: url) {
                 let utf8 = normalizeToUTF8(raw)
@@ -207,6 +214,7 @@ enum SubtitleService {
         // 2. Remote/local sidecar subtitles — kept strictly in RAM (zero SSD writes!)
         if let access {
             for entry in findRemoteSubtitleCandidates(item: item, access: access) {
+                if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { return [] }
                 if seenNames.contains(entry.name.lowercased()) { continue }
                 if let raw = try? access.readSmallFile(relativePath: entry.relativePath, isPrivate: isPrivate) {
                     let utf8 = normalizeToUTF8(raw)
@@ -217,6 +225,10 @@ enum SubtitleService {
             }
         }
 
+        if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            return []
+        }
+
         cacheLock.lock()
         // Keep cache bounded
         if memorySubtitleCache.count > 64 {
@@ -224,6 +236,11 @@ enum SubtitleService {
         }
         memorySubtitleCache[key] = MemorySubtitleCacheEntry(tracks: tracks, expiresAt: now.addingTimeInterval(subtitleCacheTTL))
         cacheLock.unlock()
+
+        if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            purgePrivateCache()
+            return []
+        }
         return tracks
     }
 
@@ -234,6 +251,9 @@ enum SubtitleService {
         database: DatabaseManager = .shared,
         isPrivate: Bool = false
     ) -> [URL] {
+        let privateGen: UInt64? = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+        if isPrivate && privateGen == nil { return [] }
+
         let key = (isPrivate ? "prv:" : "pub:") + item.id.uuidString
         let now = Date()
         let fm = FileManager.default
@@ -241,6 +261,9 @@ enum SubtitleService {
         if let hit = diskSubtitleCache[key], hit.expiresAt > now,
            hit.urls.allSatisfy({ fm.fileExists(atPath: $0.path) }) {
             cacheLock.unlock()
+            if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                return []
+            }
             return hit.urls
         }
         cacheLock.unlock()
@@ -255,9 +278,18 @@ enum SubtitleService {
             ? PrivateSpaceManager.shared.privateTempSubtitlesDirectory
             : database.subtitlesCacheDirectory
         let itemSubDir = baseSubDir.appendingPathComponent(item.id.uuidString, isDirectory: true)
-        try? fm.createDirectory(at: itemSubDir, withIntermediateDirectories: true)
 
-        for entry in findRemoteSubtitleCandidates(item: item, access: access) {
+        let candidates = findRemoteSubtitleCandidates(item: item, access: access)
+        if !candidates.isEmpty {
+            if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { return [] }
+            try? fm.createDirectory(at: itemSubDir, withIntermediateDirectories: true)
+        }
+
+        for entry in candidates {
+            if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                try? fm.removeItem(at: itemSubDir)
+                return []
+            }
             let cached = itemSubDir.appendingPathComponent("\(prefix)-\(entry.name)")
             // Skip redundant NAS download & SSD write when already cached on disk (non-empty)
             if let existingSize = (try? cached.resourceValues(forKeys: [.fileSizeKey]).fileSize), existingSize > 0 {
@@ -265,11 +297,21 @@ enum SubtitleService {
                 continue
             }
             if let raw = try? access.readSmallFile(relativePath: entry.relativePath, isPrivate: isPrivate) {
+                if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                    try? fm.removeItem(at: itemSubDir)
+                    return []
+                }
                 let normalized = normalizeToUTF8(raw)
                 if (try? normalized.write(to: cached, options: .atomic)) != nil, !results.contains(cached) {
                     results.append(cached)
                 }
             }
+        }
+
+        if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            try? fm.removeItem(at: itemSubDir)
+            purgePrivateCache()
+            return []
         }
 
         cacheLock.lock()
@@ -278,6 +320,12 @@ enum SubtitleService {
         }
         diskSubtitleCache[key] = DiskSubtitleCacheEntry(urls: results, expiresAt: now.addingTimeInterval(subtitleCacheTTL))
         cacheLock.unlock()
+
+        if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            try? fm.removeItem(at: itemSubDir)
+            purgePrivateCache()
+            return []
+        }
         return results
     }
 

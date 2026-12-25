@@ -354,13 +354,12 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
         let srcFmt = AVPixelFormat(rawValue: srcFrame.pointee.format)
         guard srcW > 0, srcH > 0, srcFmt != AV_PIX_FMT_NONE else { return nil }
 
-        // Apply non-square Sample Aspect Ratio (SAR) clamped to sane range [0.25, 4.0] to prevent corrupt-header OOM
+        // Apply non-square Sample Aspect Ratio (SAR) atomically from frame or stream (avoids mixing stream.num with frame {0,1} default)
         let frameSAR = srcFrame.pointee.sample_aspect_ratio
         let streamSAR = stream.pointee.sample_aspect_ratio
-        let sarNum = frameSAR.num > 0 ? frameSAR.num : (streamSAR.num > 0 ? streamSAR.num : 1)
-        let sarDen = frameSAR.den > 0 ? frameSAR.den : (streamSAR.den > 0 ? streamSAR.den : 1)
-        let sarRatio: Double = (sarNum != sarDen && sarNum > 0 && sarDen > 0)
-            ? min(4.0, max(0.25, Double(sarNum) / Double(sarDen)))
+        let sar = (frameSAR.num > 0 && frameSAR.den > 0) ? frameSAR : streamSAR
+        let sarRatio: Double = (sar.num > 0 && sar.den > 0 && sar.num != sar.den)
+            ? min(4.0, max(0.25, Double(sar.num) / Double(sar.den)))
             : 1.0
         let displaySrcW = sarRatio != 1.0
             ? max(2, Int((Double(srcW) * sarRatio).rounded()))

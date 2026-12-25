@@ -314,7 +314,18 @@ final class SeekThumbnailService: @unchecked Sendable {
                 }
                 self.lock.unlock()
             }
+            // Verify token & private session BEFORE inserting/opening a session in the LRU pool!
+            self.lock.lock()
+            let validBeforeOpen = (self.prewarmTokens[itemKey] == runToken)
+            self.lock.unlock()
+            guard validBeforeOpen else { return }
+            if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { return }
+
             let session = self.sessionFor(itemKey: itemKey, input: input)
+            if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                self.purgePrivateCache()
+                return
+            }
             for b in buckets {
                 self.lock.lock()
                 let stillValid = (self.prewarmTokens[itemKey] == runToken)
@@ -448,10 +459,12 @@ final class SeekThumbnailService: @unchecked Sendable {
                                 result = fastJPEG
                             }
                         } else {
+                            if isPrivate { self.purgePrivateCache() }
                             result = nil
                         }
                     } else if !isPrivateStillValid() {
                         // Never spawn external ffmpeg CLI fallback if Private Space locked while CLibAV was running!
+                        if isPrivate { self.purgePrivateCache() }
                         result = nil
                     } else if let fallbackJPEG = self.extractFrameSync(
                         itemKey: itemKey,
@@ -470,6 +483,7 @@ final class SeekThumbnailService: @unchecked Sendable {
                                 result = fallbackJPEG
                             }
                         } else {
+                            if isPrivate { self.purgePrivateCache() }
                             result = nil
                         }
                     } else {

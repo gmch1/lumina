@@ -1365,6 +1365,11 @@ final class RemoteWebServer: ObservableObject {
         }
 
         if method == "GET" && segments.count == 2 && segments[0] == "subtitles" {
+            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if isPriv && privateGen == nil {
+                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                return
+            }
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.item(id: itemId),
                   let src = snap.source(for: item) else {
@@ -1375,6 +1380,10 @@ final class RemoteWebServer: ObservableObject {
             let subs = await Task.detached(priority: .utility) {
                 SubtitleService.discoverSubtitlesInMemory(item: item, access: access, database: db, isPrivate: isPriv)
             }.value
+            if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                return
+            }
             let ptSuffix = context.privateToken.map { "?pt=\($0)" } ?? ""
             let list: [[String: Any]] = subs.enumerated().map { idx, track in
                 [
@@ -1388,6 +1397,11 @@ final class RemoteWebServer: ObservableObject {
         }
 
         if method == "GET" && segments.count == 3 && segments[0] == "subtitles" {
+            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if isPriv && privateGen == nil {
+                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                return
+            }
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.item(id: itemId),
                   let src = snap.source(for: item),
@@ -1399,6 +1413,10 @@ final class RemoteWebServer: ObservableObject {
             let subs = await Task.detached(priority: .utility) {
                 SubtitleService.discoverSubtitlesInMemory(item: item, access: access, database: db, isPrivate: isPriv)
             }.value
+            if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                return
+            }
             guard subs.indices.contains(idx) else {
                 sendPlain(connection, status: "404 Not Found", body: "Not found")
                 return
@@ -1472,6 +1490,11 @@ final class RemoteWebServer: ObservableObject {
         }
 
         if (method == "GET" || method == "HEAD") && segments.count == 2 && segments[0] == "direct" {
+            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if isPriv && privateGen == nil {
+                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                return
+            }
             let idPart = segments[1].components(separatedBy: ".").first ?? segments[1]
             guard let itemId = UUID(uuidString: idPart),
                   let item = snap.item(id: itemId),
@@ -1489,6 +1512,10 @@ final class RemoteWebServer: ObservableObject {
             // Streaming responses always use dedicated Connection: close sockets (never Keep-Alive reuse)
             httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
             queue.async { [weak self] in
+                if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                    self?.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                    return
+                }
                 switch access {
                 case .smb(let cfg):
                     // Reuse SMBStreamingServer's idle SMB2 handle pool, Head/Tail RAM edge cache, and double-buffered read-ahead!
@@ -1547,6 +1574,11 @@ final class RemoteWebServer: ObservableObject {
         }
 
         if (method == "GET" || method == "HEAD") && segments.count == 2 && segments[0] == "transcode" {
+            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if isPriv && privateGen == nil {
+                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                return
+            }
             let idPart = segments[1].components(separatedBy: ".").first ?? segments[1]
             guard let itemId = UUID(uuidString: idPart),
                   let item = snap.item(id: itemId),
@@ -1581,6 +1613,10 @@ final class RemoteWebServer: ObservableObject {
             // Live fMP4 transcode streams have no Content-Length and always close on completion/cancel
             httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
             queue.async { [weak self] in
+                if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                    self?.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                    return
+                }
                 self?.serveBrowserTranscodeFMP4(
                     method: method,
                     inputArg: inputSource,
@@ -1593,6 +1629,7 @@ final class RemoteWebServer: ObservableObject {
                     bitrateKbps: bitrateKbps,
                     startSeconds: startSec,
                     isPrivate: isPriv,
+                    privateGen: privateGen,
                     connection: connection,
                     queue: queue
                 )
@@ -2322,6 +2359,7 @@ final class RemoteWebServer: ObservableObject {
         bitrateKbps: Int,
         startSeconds: Double,
         isPrivate: Bool = false,
+        privateGen: UInt64? = nil,
         connection: NWConnection,
         queue: DispatchQueue
     ) {
@@ -2418,6 +2456,15 @@ final class RemoteWebServer: ObservableObject {
 
         let registry = isPrivate ? privateTranscoderRegistry : transcoderRegistry
         registry.register(id: procId, process: process)
+
+        // Guard against Private Space lock racing with process launch before registry registration
+        if isPrivate, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            if process.isRunning { process.terminate() }
+            try? pipe.fileHandleForReading.close()
+            registry.unregister(id: procId)
+            sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+            return
+        }
 
         let cancelled = RemoteFlag()
         let cleanedUp = RemoteFlag()
