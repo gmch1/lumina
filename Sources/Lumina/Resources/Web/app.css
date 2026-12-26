@@ -2102,15 +2102,41 @@
     .web-stats-panel { top: 64px; left: 12px; width: calc(100vw - 24px); font-size: 11px; }
   }
 
+  .cast-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid rgba(52, 211, 153, 0.42);
+    background: rgba(52, 211, 153, 0.14);
+    color: #d1fae5;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    max-width: 180px;
+    white-space: nowrap;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .cast-status-pill:hover { background: rgba(52, 211, 153, 0.22); border-color: rgba(52, 211, 153, 0.65); }
+  .cast-status-pill span { overflow: hidden; text-overflow: ellipsis; }
+  @media (max-width: 640px) { .cast-status-pill { max-width: 118px; padding: 0 9px; font-size: 11px; } }
+
   #castDialog { margin: auto; color: #fff; max-height: 85dvh; width: min(440px, 92vw); }
   #castDialog::backdrop { background: rgba(6,8,14,.8); backdrop-filter: blur(12px); }
-  #castDialog .btn-row { margin: 16px 0 8px; flex-wrap: wrap; }
+  #castDialog .btn-row { margin: 14px 0 8px; flex-wrap: wrap; }
   #castDialog .hud-select { max-width: none; }
   #castDialog button:disabled { opacity: .55; cursor: wait; }
-  #castDevices { display: grid; gap: 8px; margin-top: 16px; }
-  #castDevices button { display: flex; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; text-align: left; }
+  #castDevices { display: grid; gap: 8px; margin-top: 14px; max-height: 220px; overflow-y: auto; }
+  #castDevices button { display: flex; justify-content: space-between; align-items: center; gap: 8px; overflow-wrap: anywhere; text-align: left; }
+  #castDevices button.active { border-color: rgba(52, 211, 153, 0.55); background: rgba(52, 211, 153, 0.14); }
+  #castDevices .cast-dev-meta { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  #castDevices .cast-active-tag { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 999px; background: #22c55e; color: #052e16; }
   #castDevices small { color: var(--muted); }
   #castMessage { margin-top: 12px; color: #fbbf69; font-size: 13px; }
   #castControls { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 14px; }
-  #castSeekRow:not([hidden]) { display: flex; gap: 12px; margin-top: 14px; align-items: center; }
-  #castSeek { min-width: 0; flex: 1; accent-color: var(--accent); }
+  #castPlaying { font-size: 13px; color: rgba(255,255,255,0.92); line-height: 1.45; }
+  #castSeekRow:not([hidden]) { display: flex; gap: 10px; margin-top: 12px; align-items: center; }
+  #castSeek { min-width: 0; flex: 1; accent-color: var(--accent); cursor: pointer; }
+  .cast-time { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }

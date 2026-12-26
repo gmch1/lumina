@@ -114,11 +114,17 @@ final class DLNAHost: ObservableObject {
     @Published private(set) var paused = false
     private var pendingItem: UUID?
     private var activeItem: UUID?
+    private var activeFingerprint: String?
+    private var lastPersistedPosition: Double = 0
     private var polling: Task<Void, Never>?
     private var retry: Task<Void, Never>?
     private var retryDelay: UInt64 = 3
 
     var canControlFromWeb: Bool { webControl && enabled && endpoint != nil }
+    var activeDeviceName: String {
+        guard let activeID else { return "" }
+        return devices.first(where: { $0.id == activeID })?.name ?? "投屏设备"
+    }
 
     private var listener: NWListener?
     private var discovery: DLNADiscovery?
@@ -158,6 +164,22 @@ final class DLNAHost: ObservableObject {
         if value { selected.insert(source) } else { selected.remove(source) }
         defaults.set(selected.map(\.uuidString), forKey: "dlna.sources")
         if enabled { restart() }
+    }
+
+    /// One-click opt-in from the Cast sheet: enables DLNA and shares the requested normal source immediately.
+    func enableAndShare(sourceID: UUID) {
+        let wasEnabled = enabled
+        let wasSelected = selected.contains(sourceID)
+        selected.insert(sourceID)
+        defaults.set(selected.map(\.uuidString), forKey: "dlna.sources")
+        enabled = true
+        retryDelay = 3
+        defaults.set(true, forKey: "dlna.enabled")
+        if !wasEnabled || !wasSelected || endpoint == nil {
+            restart()
+        } else {
+            refresh()
+        }
     }
 
     func rename(_ raw: String) {
@@ -288,7 +310,7 @@ final class DLNAHost: ObservableObject {
             housekeeping.tolerance = 5
             timer = housekeeping
         } catch {
-            retryStart("无法使用局域网发现（UDP 1900）：\(error.localizedDescription)", run: run)
+            retryStart("无法搜索局域网设备，请检查系统「本地网络」权限", run: run)
         }
     }
 
@@ -324,12 +346,24 @@ final class DLNAHost: ObservableObject {
         resetPlayback()
     }
 
-    private func resetPlayback() {
+    private func flushCastProgress(force: Bool = false) {
+        guard let itemId = activeItem, let fp = activeFingerprint, position > 5 else { return }
+        if !force && abs(position - lastPersistedPosition) < 15 { return }
+        lastPersistedPosition = position
+        RemoteWebServer.shared.recordDLNAPlaybackProgress(
+            itemId: itemId, fingerprint: fp, position: position, duration: duration
+        )
+    }
+
+    private func resetPlayback(persistProgress: Bool = false) {
+        if persistProgress { flushCastProgress(force: true) }
         polling?.cancel()
         polling = nil
         endpoint?.allowConversion(nil)
         RemoteWebServer.shared.stopDLNATranscodes()
         activeItem = nil
+        activeFingerprint = nil
+        lastPersistedPosition = 0
         position = 0
         paused = false
         activeID = nil
@@ -346,16 +380,19 @@ final class DLNAHost: ObservableObject {
                 guard let self, !self.busy, self.activeID == renderer.id else { continue }
                 guard let state = try? await renderer.transportState(), !Task.isCancelled, !self.busy else { continue }
                 if ["STOPPED", "NO_MEDIA_PRESENT"].contains(state) {
-                    self.resetPlayback()
+                    self.resetPlayback(persistProgress: true)
                     return
                 }
                 self.paused = state == "PAUSED_PLAYBACK"
                 guard let info = try? await renderer.position(), !Task.isCancelled, !self.busy else { continue }
                 if info.uri.hasPrefix("http"), info.uri != uri {
-                    self.resetPlayback()
+                    self.resetPlayback(persistProgress: true)
                     return
                 }
-                if let seconds = info.seconds, seconds.isFinite, seconds >= 0 { self.position = seconds }
+                if let seconds = info.seconds, seconds.isFinite, seconds >= 0 {
+                    self.position = seconds
+                    self.flushCastProgress(force: false)
+                }
             }
         }
     }
@@ -396,8 +433,9 @@ final class DLNAHost: ObservableObject {
                     try? await previous.command("stop")
                     try Task.checkCancellation()
                 }
-                self.resetPlayback()
+                self.resetPlayback(persistProgress: true)
                 self.activeItem = item.id
+                self.activeFingerprint = item.fileFingerprint
                 endpoint.allowConversion(convert ? (renderer.address, item.id) : nil)
                 do {
                     try await renderer.load(uri: uri, metadata: metadata)
@@ -414,17 +452,22 @@ final class DLNAHost: ObservableObject {
                 if seconds > 1 && !convert {
                     try? await renderer.resumePlayback(at: seconds)
                     try Task.checkCancellation()
+                    self.position = seconds
+                    self.lastPersistedPosition = seconds
                 }
             } else {
                 guard renderer.id == self.activeID else { throw DLNAError.unavailable }
-                if action == "seek" && self.compatible { throw DLNAError.rejected("兼容转码暂不支持跳转") }
+                if action == "seek" && self.compatible { throw DLNAError.rejected("兼容模式暂不支持跳转进度") }
                 defer {
-                    if action == "stop", self.generation == run { self.resetPlayback() }
+                    if action == "stop", self.generation == run { self.resetPlayback(persistProgress: true) }
                 }
                 try await renderer.command(action, seconds: seconds)
                 try Task.checkCancellation()
                 if action == "pause" || action == "play" { self.paused = action == "pause" }
-                if action == "seek" { self.position = seconds }
+                if action == "seek" {
+                    self.position = seconds
+                    self.flushCastProgress(force: true)
+                }
             }
         }
         transportTask = task

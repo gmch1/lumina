@@ -301,6 +301,7 @@
         const info = await infoRes.json();
         if (request !== libraryRequest) return;
         state.info = info;
+        if (!state.isPrivate) updateWebCastPill(info.castActiveTitle, info.castActiveDevice);
       }
 
       // Re-validate sessionStorage private token on refresh (closing browser/tab clears sessionStorage!)
@@ -1037,10 +1038,21 @@
 
   // The browser sends only an advertised device ID and an indexed media ID.
   // The Mac resolves both endpoints and enforces the sharing policy.
-  let castItem = null, castDevice = '', castTimer = null, castRequest = 0;
+  let castItem = null, castDevice = '', castTimer = null, castRequest = 0, castDragging = false;
   function canCast(item) {
     return state.info?.castEnabled && !state.isPrivate && item && item.mediaKind !== 'photo'
       && !item.isDownloading && !item.isTempDownload;
+  }
+
+  function updateWebCastPill(title, deviceName) {
+    const pill = $('webCastPill');
+    if (!pill) return;
+    if (!state.isPrivate && state.info?.castEnabled && (title || deviceName)) {
+      pill.style.display = '';
+      $('webCastPillLabel').textContent = '投屏中 · ' + (deviceName || title);
+    } else {
+      pill.style.display = 'none';
+    }
   }
 
   function clearCastState() {
@@ -1048,9 +1060,12 @@
     clearTimeout(castTimer);
     castItem = null;
     castDevice = '';
+    castDragging = false;
     $('castDialog').querySelectorAll('button').forEach(b => { b.disabled = false; });
     for (const id of ['castTitle', 'castDevices', 'castMessage', 'castPlaying']) $(id).replaceChildren();
+    $('castPickSection').hidden = false;
     $('castControls').hidden = true;
+    $('castSeekRow').hidden = true;
   }
   function closeCastDialog() {
     if ($('castDialog').open) $('castDialog').close();
@@ -1061,46 +1076,77 @@
   $('castClose').onclick = closeCastDialog;
 
   function showCastDevices(data) {
-    const shared = data.sources?.includes(castItem.sourceId);
-    const devices = data.devices || [];
-    $('castDevices').replaceChildren();
-    if (!shared) $('castMessage').textContent = '请先在 Mac 投屏设置中勾选这个媒体库。';
-    else if (!devices.length) $('castMessage').textContent = '请打开投影仪的无线投屏接收功能，并确认与 Mac 在同一局域网。';
-    else {
-      $('castMessage').textContent = '';
-      for (const device of devices) {
-        const button = document.createElement('button');
-        button.className = 'btn-secondary';
-        button.textContent = device.name;
-        const address = document.createElement('small');
-        address.textContent = device.address;
-        button.append(address);
-        button.onclick = () => castAction('cast', device.id);
-        $('castDevices').append(button);
-      }
-    }
     castDevice = data.active || '';
+    updateWebCastPill(castDevice ? data.title : '', castDevice ? data.activeDeviceName : '');
+    if (castItem) {
+      const shared = data.sources?.includes(castItem.sourceId);
+      const devices = data.devices || [];
+      $('castDevices').replaceChildren();
+      if (!shared) $('castMessage').textContent = '请先在 Mac「偏好设置 → 投屏」中勾选这个媒体库。';
+      else if (!devices.length) $('castMessage').textContent = '未找到设备，请确认电视或投影仪已开启投屏接收，并与 Mac 处于同一局域网。';
+      else {
+        $('castMessage').textContent = '';
+        for (const device of devices) {
+          const button = document.createElement('button');
+          button.className = 'btn-secondary' + (device.id === castDevice ? ' active' : '');
+          button.type = 'button';
+          button.textContent = device.name;
+          const meta = document.createElement('span');
+          meta.className = 'cast-dev-meta';
+          if (device.id === castDevice) {
+            const tag = document.createElement('span');
+            tag.className = 'cast-active-tag';
+            tag.textContent = '投放中';
+            meta.append(tag);
+          }
+          const address = document.createElement('small');
+          address.textContent = device.address;
+          meta.append(address);
+          button.append(meta);
+          button.onclick = () => castAction('cast', device.id);
+          $('castDevices').append(button);
+        }
+      }
+    } else if (!castDevice) {
+      $('castMessage').textContent = '当前没有正在投屏的内容。';
+    } else {
+      $('castMessage').textContent = '';
+    }
     $('castControls').hidden = !castDevice;
     const playback = data.paused ? '已暂停' : '播放中';
+    const devLabel = data.activeDeviceName ? data.activeDeviceName + ' · ' : '';
     $('castPlaying').textContent = data.title
-      ? data.title + (data.compatible ? ' · 兼容' : ' · 原画') + ' · ' + playback + ' ' + fmtTime(data.position || 0)
+      ? data.title + ' · ' + devLabel + (data.compatible ? '兼容' : '原画') + ' · ' + playback
       : '';
-    $('castSeekRow').hidden = data.compatible || !(data.duration > 1);
+    const toggleBtn = $('castPlayPauseBtn');
+    if (toggleBtn) {
+      toggleBtn.dataset.transport = data.paused ? 'play' : 'pause';
+      toggleBtn.textContent = data.paused ? '继续播放' : '暂停';
+    }
     const maxSec = Math.floor(data.duration || 0);
-    const seekInput = $('castSeek');
-    seekInput.max = maxSec;
-    if (Number(seekInput.value) > maxSec) seekInput.value = maxSec;
-    $('castSeekBtn').textContent = '跳至 ' + fmtTime(Number(seekInput.value));
+    const showSeek = !!castDevice && !data.compatible && maxSec > 1;
+    $('castSeekRow').hidden = !showSeek;
+    if (showSeek) {
+      const seekInput = $('castSeek');
+      seekInput.max = maxSec;
+      $('castTimeDur').textContent = fmtTime(maxSec);
+      if (!castDragging) {
+        const pos = Math.min(Math.max(0, Math.floor(data.position || 0)), maxSec);
+        seekInput.value = pos;
+        $('castTimeCur').textContent = fmtTime(pos);
+      }
+    }
   }
 
   async function castAction(action, device = castDevice) {
-    if (!canCast(castItem) || !$('castDialog').open) return;
+    const allowed = castItem ? canCast(castItem) : (state.info?.castEnabled && !state.isPrivate);
+    if (!allowed || !$('castDialog').open) return;
     const seq = ++castRequest;
     clearTimeout(castTimer);
     const item = castItem;
-    const player = state.playingItem === item;
+    const player = !!(item && state.playingItem === item);
     const seconds = action === 'seek' ? Number($('castSeek').value)
-      : player ? effectiveCurrentTime() : (item.isInProgress ? item.playbackPosition : 0);
+      : player ? effectiveCurrentTime() : (item?.isInProgress ? item.playbackPosition : 0);
     const silent = action === 'list';
     const buttons = $('castDialog').querySelectorAll('button:not(#castClose)');
     if (!silent) {
@@ -1108,10 +1154,14 @@
       $('castMessage').textContent = action === 'refresh' ? '正在搜索…' : '正在连接…';
     }
     try {
+      const bodyPayload = { action, device, seconds: seconds || 0, mode: $('castMode').value };
+      if (item) {
+        bodyPayload.item = item.id;
+        bodyPayload.fingerprint = item.fingerprint;
+      }
       const res = await fetch('/api/cast', action === 'list' ? { cache: 'no-store' } : {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, device, item: item.id, fingerprint: item.fingerprint,
-          seconds: seconds || 0, mode: $('castMode').value })
+        body: JSON.stringify(bodyPayload)
       });
       const data = await res.json().catch(() => ({}));
       if (seq !== castRequest || state.isPrivate) return;
@@ -1128,8 +1178,8 @@
     }
   }
 
-  async function openCastDialog(item) {
-    if (!canCast(item)) return;
+  async function openCastDialog(item = null) {
+    if (item ? !canCast(item) : !(state.info?.castEnabled && !state.isPrivate)) return;
     const epoch = spaceEpoch;
     try {
       if (document.fullscreenElement || document.webkitFullscreenElement) {
@@ -1149,23 +1199,38 @@
       if (epoch === spaceEpoch) showToast('请先退出全屏再投屏', true);
       return;
     }
-    if (epoch !== spaceEpoch || !canCast(item) || $('castDialog').open) return;
+    const stillAllowed = item ? canCast(item) : (state.info?.castEnabled && !state.isPrivate);
+    if (epoch !== spaceEpoch || !stillAllowed || $('castDialog').open) return;
     clearCastState();
     castItem = item;
-    $('castTitle').textContent = item.title;
+    $('castPickSection').hidden = !item;
+    $('castTitle').textContent = item ? item.title : '';
     $('castMode').value = 'auto';
     $('castSeek').value = 0;
-    $('castSeekBtn').textContent = '跳至 0:00';
+    $('castTimeCur').textContent = '0:00';
+    $('castTimeDur').textContent = '0:00';
     $('castDialog').showModal();
-    castAction('refresh');
+    castAction(item ? 'refresh' : 'list');
   }
   $('castRefresh').onclick = () => castAction('refresh');
-  $('castSeek').oninput = () => { $('castSeekBtn').textContent = '跳至 ' + fmtTime(Number($('castSeek').value)); };
+  $('castSeek').onpointerdown = () => { castDragging = true; };
+  $('castSeek').onpointercancel = () => { castDragging = false; };
+  $('castSeek').onblur = () => { castDragging = false; };
+  $('castSeek').oninput = () => {
+    castDragging = true;
+    $('castTimeCur').textContent = fmtTime(Number($('castSeek').value));
+  };
+  $('castSeek').onchange = () => {
+    castDragging = false;
+    $('castTimeCur').textContent = fmtTime(Number($('castSeek').value));
+    castAction('seek');
+  };
   $('castControls').querySelectorAll('[data-transport]').forEach(button => {
     button.onclick = () => castAction(button.dataset.transport);
   });
   $('cmCastBtn').onclick = () => { const item = cardMenuItem; closeCardMenu(); openCastDialog(item); };
   $('playerCastBtn').onclick = () => openCastDialog(state.playingItem);
+  $('webCastPill').onclick = () => openCastDialog(null);
 
   let infoModalItem = null;
   function openInfoModal(item) {
@@ -3456,6 +3521,7 @@
   function beginSpaceChange() {
     spaceEpoch++;
     closeCastDialog();
+    updateWebCastPill('', '');
     $('playerCastBtn').style.display = 'none';
     closeConsolePopover();
     clearInterval(consolePollTimer);

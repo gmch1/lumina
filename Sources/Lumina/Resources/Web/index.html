@@ -63,6 +63,13 @@
         </svg>
         <span>锁定退出</span>
       </button>
+      <button class="cast-status-pill" id="webCastPill" type="button" style="display:none;" title="控制正在投屏的播放">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-1"/>
+          <polygon points="12 15 17 21 7 21 12 15"/>
+        </svg>
+        <span id="webCastPillLabel">投屏中</span>
+      </button>
       <button class="icon-btn console-trigger-btn" id="consoleBtn" type="button" title="控制台：内存、网络与任务队列">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
@@ -283,7 +290,7 @@
   <button class="card-menu-item" id="cmPlayStartBtn" type="button">从头播放</button>
   <button class="card-menu-item" id="cmResetProgressBtn" type="button" style="display:none;">移出继续观看</button>
   <button class="card-menu-item" id="cmToggleWatchedBtn" type="button">标为已看</button>
-  <button class="card-menu-item" id="cmCastBtn" type="button" style="display:none">投屏到设备…</button>
+  <button class="card-menu-item" id="cmCastBtn" type="button" style="display:none">投屏…</button>
   <button class="card-menu-item" id="cmDetailsBtn" type="button">媒体详情</button>
   <button class="card-menu-item danger" id="cmDeleteBtn" type="button">删除文件...</button>
 </div>
@@ -411,29 +418,31 @@
 
 <dialog id="castDialog" class="info-card" aria-labelledby="castHeading">
   <div class="info-head">
-    <div class="info-title" id="castHeading">投放到设备</div>
+    <div class="info-title" id="castHeading">投屏</div>
     <button class="pin-close" id="castClose" aria-label="关闭" style="position:static">✕</button>
   </div>
   <div id="castTitle" class="info-sub"></div>
-  <div class="btn-row">
-    <select id="castMode" class="hud-select" aria-label="播放方式">
-      <option value="auto">自动选择</option><option value="direct">原画直通</option><option value="compat">兼容转码</option>
-    </select>
-    <button class="btn-secondary" id="castRefresh">重新搜索</button>
+  <div id="castPickSection">
+    <div class="btn-row">
+      <select id="castMode" class="hud-select" aria-label="播放方式">
+        <option value="auto">自动</option><option value="direct">原画</option><option value="compat">兼容</option>
+      </select>
+      <button class="btn-secondary" id="castRefresh" type="button">重新搜索</button>
+    </div>
+    <div class="info-sub">黑屏或无声时切到「兼容」，将从头转码播放</div>
+    <div id="castDevices"></div>
   </div>
-  <div class="info-sub">无声或黑屏时选兼容转码（H.264 + AAC，最高 1080p，从头播放）。</div>
-  <div id="castDevices"></div>
   <div id="castMessage" role="status" aria-live="polite"></div>
   <div id="castControls" hidden>
     <div id="castPlaying"></div>
-    <div class="btn-row">
-      <button class="btn-secondary" data-transport="play">播放</button>
-      <button class="btn-secondary" data-transport="pause">暂停</button>
-      <button class="btn-danger-ghost" data-transport="stop">停止</button>
-    </div>
     <div id="castSeekRow" hidden>
+      <span class="cast-time" id="castTimeCur">0:00</span>
       <input type="range" min="0" value="0" id="castSeek" aria-label="播放位置"/>
-      <button class="btn-secondary" data-transport="seek" id="castSeekBtn">跳至 0:00</button>
+      <span class="cast-time" id="castTimeDur">0:00</span>
+    </div>
+    <div class="btn-row">
+      <button class="btn-primary" id="castPlayPauseBtn" data-transport="pause" type="button">暂停</button>
+      <button class="btn-danger-ghost" data-transport="stop" type="button">停止投屏</button>
     </div>
   </div>
 </dialog>

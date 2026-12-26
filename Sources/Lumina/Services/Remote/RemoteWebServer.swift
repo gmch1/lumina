@@ -1209,13 +1209,19 @@ final class RemoteWebServer: ObservableObject {
         // GET /api/info
         if method == "GET" && segments == ["info"] {
             let cfg = apiState.infoConfigSnapshot()
+            let castMeta: (enabled: Bool, title: String, device: String) = await MainActor.run {
+                let h = DLNAHost.shared
+                return h.canControlFromWeb ? (true, h.playingTitle, h.activeDeviceName) : (false, "", "")
+            }
             let payload: [String: Any] = [
                 "name": "Lumina",
                 "hostName": cfg.hostName,
                 "version": AppVersions.appVersion,
                 "port": cfg.activePort,
                 "webPrivateEnabled": cfg.allowWebPrivateAccess,
-                "castEnabled": await MainActor.run { DLNAHost.shared.canControlFromWeb },
+                "castEnabled": castMeta.enabled,
+                "castActiveTitle": castMeta.title,
+                "castActiveDevice": castMeta.device,
                 "ipv4Addresses": cfg.lanAddresses.map { ["interface": $0.interfaceName, "label": $0.displayLabel, "ip": $0.ip, "url": $0.urlString(port: cfg.activePort)] },
                 "counts": [
                     "sources": snap.sources.count,
@@ -3958,9 +3964,36 @@ extension RemoteWebServer {
         xml(reply.xml, status: reply.status)
     }
 
+    @MainActor
+    func recordDLNAPlaybackProgress(itemId: UUID, fingerprint: String, position: Double, duration: Double) {
+        guard position.isFinite, position > 5 else { return }
+        let validDur: Double? = (duration.isFinite && duration > 1) ? duration : nil
+        let watched = (validDur ?? 0) > 10 && (position / (validDur ?? 1)) >= 0.94
+        let storedPos = watched ? 0 : position
+        let now = Date()
+        let db = DatabaseManager.shared
+        let apiState = self.apiState
+        DatabaseManager.progressWrites.async { [weak self] in
+            let verBefore = db.currentDataVersion()
+            guard db.updatePlaybackProgress(itemId: itemId, fingerprint: fingerprint, position: storedPos,
+                                            duration: validDur, isWatched: watched, playedAt: now) else { return }
+            apiState.patchProgressOrInvalidate(
+                isPrivate: false, privateGen: nil, itemId: itemId, position: storedPos,
+                duration: validDur, isWatched: watched, playedAt: now,
+                verBefore: verBefore, verAfter: db.currentDataVersion()
+            )
+            Task { @MainActor [weak self] in
+                guard let library = self?.library, !library.isPrivateMode else { return }
+                library.applyExternalPlaybackProgress(itemId: itemId, fingerprint: fingerprint,
+                                                      position: storedPos, duration: validDur,
+                                                      isWatched: watched, playedAt: now)
+            }
+        }
+    }
+
     nonisolated private func handleCast(method: String, body: Data, connection: NWConnection) async {
         guard await DLNAHost.shared.canControlFromWeb else {
-            sendJSON(connection, status: "403 Forbidden", payload: ["error": "请在 Mac 的投屏设置中允许网页控制"])
+            sendJSON(connection, status: "403 Forbidden", payload: ["error": "请在 Mac「偏好设置 → 投屏」中开启局域网网页控制"])
             return
         }
         do {
@@ -3977,13 +4010,18 @@ extension RemoteWebServer {
                         seconds: json["seconds"] as? Double ?? 0, fromWeb: true)
                 }
             } else if method != "GET" { throw DLNAError.invalid }
-            let payload = await MainActor.run { () -> [String: Any] in
+            let payload = await MainActor.run { () -> [String: Any]? in
                 let host = DLNAHost.shared
-                guard host.canControlFromWeb else { return [:] }
+                guard host.canControlFromWeb else { return nil }
                 return ["devices": host.devices.map { ["id": $0.id, "name": $0.name, "address": $0.address] },
                         "sources": host.selected.map(\.uuidString), "active": host.activeID ?? "",
+                        "activeDeviceName": host.activeDeviceName,
                         "title": host.playingTitle, "duration": host.duration, "compatible": host.compatible,
                         "paused": host.paused, "position": host.position]
+            }
+            guard let payload else {
+                sendJSON(connection, status: "403 Forbidden", payload: ["error": "请在 Mac「偏好设置 → 投屏」中开启局域网网页控制"])
+                return
             }
             sendJSON(connection, status: "200 OK", payload: payload)
         } catch {

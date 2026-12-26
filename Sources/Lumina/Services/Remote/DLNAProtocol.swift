@@ -7,10 +7,10 @@ enum DLNAError: LocalizedError {
     case invalid, unavailable, forbidden, busy, rejected(String)
     var errorDescription: String? {
         switch self {
-        case .invalid: return "设备返回了无法识别的数据"
-        case .unavailable: return "投影仪未连接，请打开无线投屏并重新搜索"
-        case .forbidden: return "请在 Mac 的投屏设置中启用 DLNA 并勾选这个普通媒体库"
-        case .busy: return "正在发送投屏指令，请稍候"
+        case .invalid: return "设备响应异常，请重试"
+        case .unavailable: return "未连接到投屏设备，请确认电视或投影仪已开启投屏接收并重新搜索"
+        case .forbidden: return "请先在「偏好设置 → 投屏」开启投屏并勾选该媒体库"
+        case .busy: return "正在发送指令，请稍候"
         case .rejected(let message): return message
         }
     }

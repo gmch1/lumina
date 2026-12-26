@@ -8,6 +8,7 @@ enum SidebarDestination: Hashable {
 struct MainContentView: View {
     @EnvironmentObject private var library: LibraryManager
     @ObservedObject private var remoteServer = RemoteWebServer.shared
+    @ObservedObject private var dlnaHost = DLNAHost.shared
     @ObservedObject private var taskCenter = BackgroundTaskCenter.shared
 
     @State private var selection: SidebarDestination? = .home
@@ -19,6 +20,7 @@ struct MainContentView: View {
     @State private var settingsInitialTab: SettingsSheet.SettingsTab? = nil
     @State private var showPinSheet = false
     @State private var showWebQRPopover = false
+    @State private var showCastControlPopover = false
     @State private var showConsolePopover = false
     @State private var confirmQuickClearProgress = false
     @State private var inspectedItem: MediaItem?
@@ -402,6 +404,34 @@ struct MainContentView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
             )
+
+            // Persistent active cast control pill (normal space only)
+            if !library.isPrivateMode && dlnaHost.activeID != nil {
+                Button {
+                    showCastControlPopover.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "airplayvideo")
+                            .font(.caption)
+                            .foregroundStyle(dlnaHost.paused ? Color.orange : Color.green)
+                        Text("投屏中 · \(dlnaHost.activeDeviceName)")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke((dlnaHost.paused ? Color.orange : Color.green).opacity(0.42), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+                .pointingHandCursor()
+                .help("控制正在投屏的播放")
+                .popover(isPresented: $showCastControlPopover, arrowEdge: .bottom) {
+                    DLNATransportView()
+                        .padding(16)
+                        .frame(width: 320)
+                }
+            }
 
             // Subtle LAN Remote Access indicator pill with instant QR code popover (normal space only)
             if remoteServer.isRunning && !library.isPrivateMode {

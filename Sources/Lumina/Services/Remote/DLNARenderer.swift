@@ -74,7 +74,15 @@ struct DLNARenderer: Identifiable, Sendable {
         let data = try await DLNAHTTP.request(request)
         let response = try UPnPXML.parse(data)
         guard let body = response["Body"], let result = body[action + "Response"] else {
-            throw DLNAError.rejected("投影仪未接受 \(action)，请确认已开启 DLNA 接收")
+            let label: String
+            switch action {
+            case "SetAVTransportURI", "Play": label = "播放"
+            case "Pause": label = "暂停"
+            case "Stop": label = "停止"
+            case "Seek": label = "跳转进度"
+            default: label = "投屏"
+            }
+            throw DLNAError.rejected("设备未能响应「\(label)」指令，请确认已开启投屏接收")
         }
         return result
     }
@@ -221,7 +229,7 @@ private final class DLNAHTTP: NSObject, URLSessionDataDelegate, @unchecked Senda
         if error != nil {
             finish(.failure(DLNAError.unavailable))
         } else if !(200...299).contains(status) {
-            finish(.failure(DLNAError.rejected("投影仪拒绝了播放指令（HTTP \(status)），可尝试兼容模式")))
+            finish(.failure(DLNAError.rejected("设备未能开始播放，可尝试切换「兼容」模式")))
         } else {
             finish(.success(data))
         }

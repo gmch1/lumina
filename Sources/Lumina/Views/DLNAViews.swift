@@ -6,48 +6,215 @@ struct DLNASettingsView: View {
     @ObservedObject private var server = RemoteWebServer.shared
     @State private var name = ""
 
+    private func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            content()
+        }
+        .padding(16)
+        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(.white.opacity(0.1), lineWidth: 0.8))
+    }
+
     var body: some View {
         if !library.isPrivateMode {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Image(systemName: "tv.and.mediabox").font(.title2).foregroundStyle(.cyan)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("DLNA 家庭共享").font(.headline)
-                        Text(host.status).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 16) {
+                // Card 1: Main switch & options
+                settingsCard {
+                    HStack(alignment: .center, spacing: 12) {
+                        Image(systemName: "airplayvideo")
+                            .font(.title2)
+                            .foregroundStyle(host.endpoint != nil ? Color.green : .secondary)
+                            .frame(width: 30)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text("投屏与局域网共享")
+                                    .font(.headline)
+                                if host.endpoint != nil {
+                                    Text("运行中")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Color.green, in: Capsule())
+                                }
+                            }
+                            Text(host.enabled ? host.status : "支持 DLNA 投屏与局域网浏览（隐私空间始终不共享）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+
+                        Spacer()
+
+                        Toggle("开启投屏", isOn: Binding(get: { host.enabled }, set: host.setEnabled))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
                     }
-                    Spacer()
-                    Toggle("开启共享", isOn: Binding(get: { host.enabled }, set: host.setEnabled))
-                        .labelsHidden().toggleStyle(.switch)
+
+                    Divider().opacity(0.2)
+
+                    HStack(spacing: 12) {
+                        Text("设备名称")
+                            .font(.callout.weight(.medium))
+                        TextField("Lumina", text: $name)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                host.rename(name)
+                                name = host.name
+                            }
+                        Button("保存") {
+                            host.rename(name)
+                            name = host.name
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines) == host.name)
+                        .pointingHandCursor()
+                    }
+
+                    Divider().opacity(0.2)
+
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("插电时阻止系统休眠")
+                                .font(.callout.weight(.medium))
+                            Text("电池、低电量或合盖时自动停止并恢复休眠")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: $server.preventSystemSleep)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+
+                    Divider().opacity(0.2)
+
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("允许局域网网页控制投屏")
+                                .font(.callout.weight(.medium))
+                            Text("在手机或电脑浏览器中直接控制投屏播放")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(get: { host.webControl }, set: host.setWebControl))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(!host.enabled)
+                    }
                 }
-                Text("同一局域网内的设备无需密码即可浏览和播放勾选的内容。只在可信网络使用，隐私空间始终不共享。")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    TextField("设备名称", text: $name).onSubmit { host.rename(name); name = host.name }
-                    Button("应用名称") { host.rename(name); name = host.name }.disabled(name == host.name)
+
+                // Card 2: Shared libraries
+                settingsCard {
+                    HStack {
+                        Text("共享媒体库")
+                            .font(.headline)
+                        Spacer()
+                        Text("已选 \(host.selected.count) 个")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("仅勾选的普通媒体库可被同局域网设备免密浏览或投屏。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if library.sources.isEmpty {
+                        Text("暂无普通媒体库，请先在首页添加。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 4)
+                    } else {
+                        VStack(spacing: 10) {
+                            ForEach(library.sources) { source in
+                                HStack {
+                                    Text(source.name)
+                                        .font(.callout)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Toggle("", isOn: Binding(
+                                        get: { host.selected.contains(source.id) },
+                                        set: { host.select(source.id, $0) }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                    }
+
+                    if host.activeID != nil {
+                        Text("修改共享范围或设备名称会中断当前投屏。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                 }
-                Toggle("插电时阻止系统休眠（与网页服务共用）", isOn: $server.preventSystemSleep)
-                Toggle("允许局域网网页控制投屏", isOn: Binding(get: { host.webControl }, set: host.setWebControl))
-                    .disabled(!host.enabled)
-                Divider()
-                Text("共享媒体库").font(.headline)
-                if library.sources.isEmpty { Text("请先添加普通媒体库").foregroundStyle(.secondary) }
-                ForEach(library.sources) { source in
-                    Toggle(source.name, isOn: Binding(get: { host.selected.contains(source.id) },
-                                                      set: { host.select(source.id, $0) }))
+
+                // Card 3: Discovered devices
+                settingsCard {
+                    HStack {
+                        Text("可用投屏设备")
+                            .font(.headline)
+                        Spacer()
+                        Button {
+                            host.refresh()
+                        } label: {
+                            Label("重新搜索", systemImage: "arrow.clockwise")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!host.enabled)
+                        .pointingHandCursor()
+                    }
+
+                    if host.devices.isEmpty {
+                        Text("未找到设备，请确认电视或投影仪已开启投屏接收，并与 Mac 处于同一局域网。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        VStack(spacing: 8) {
+                            ForEach(host.devices) { device in
+                                HStack(spacing: 10) {
+                                    Image(systemName: "tv")
+                                        .foregroundStyle(device.id == host.activeID ? Color.green : .secondary)
+                                    Text(device.name)
+                                        .font(.callout)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if device.id == host.activeID {
+                                        Text("投放中")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.black)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(Color.green, in: Capsule())
+                                    }
+                                    Text(device.address)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                        }
+                    }
                 }
-                Text("修改共享范围或设备名称会重启 DLNA，正在投放的内容将断开。").font(.caption).foregroundStyle(.secondary)
-                Divider()
-                HStack {
-                    Text("播放设备").font(.headline)
-                    Spacer()
-                    Button("重新搜索", systemImage: "arrow.clockwise") { host.refresh() }.disabled(!host.enabled)
+
+                if host.activeID != nil {
+                    settingsCard {
+                        Text("正在投屏")
+                            .font(.headline)
+                        DLNATransportView()
+                    }
                 }
-                ForEach(host.devices) { device in
-                    Label("\(device.name) · \(device.address)", systemImage: "videoprojector")
-                }
-                Text("小米投影仪请打开「无线投屏」或「投屏接收」。也可在投影仪的媒体播放器中寻找上面的设备名称。仅支持浏览的设备不会出现在投屏列表。")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if host.activeID != nil { DLNATransportView() }
             }
             .onAppear { name = host.name }
         }
@@ -64,108 +231,298 @@ struct DLNACastView: View {
     @State private var mode = "auto"
     @State private var message = ""
 
+    private var needsSetup: Bool {
+        !host.enabled || !host.selected.contains(item.sourceId)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label("投放到设备", systemImage: "airplayvideo").font(.title3.bold())
+                Label("投屏", systemImage: "airplayvideo")
+                    .font(.title3.weight(.semibold))
                 Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).pointingHandCursor()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .pointingHandCursor()
             }
-            Text(item.title).lineLimit(1).foregroundStyle(.secondary)
-            if library.isPrivateMode || !host.enabled || !host.selected.contains(item.sourceId) {
-                Text("请在偏好设置的「投屏」中开启 DLNA 并勾选此普通媒体库。")
+
+            Text(item.title)
+                .font(.callout)
+                .lineLimit(1)
+                .foregroundStyle(.secondary)
+
+            if library.isPrivateMode {
+                Text("隐私空间不支持投屏。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if needsSetup {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("开启后，同局域网的电视或投影仪可免密播放当前媒体库内容（隐私空间始终不共享）。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        message = ""
+                        host.enableAndShare(sourceID: item.sourceId)
+                    } label: {
+                        Text(host.enabled ? "将此媒体库加入投屏共享" : "开启投屏并共享此媒体库")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .pointingHandCursor()
+                }
+                .padding(14)
+                .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(.white.opacity(0.1), lineWidth: 0.8))
             } else {
-                Picker("播放方式", selection: $mode) {
-                    Text("自动").tag("auto")
-                    Text("原画").tag("direct")
-                    Text("兼容").tag("compat")
-                }.pickerStyle(.segmented)
-                Text("无声或黑屏时选兼容模式（H.264 + AAC，最高 1080p，从头播放）。")
-                    .font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("播放方式", selection: $mode) {
+                        Text("自动").tag("auto")
+                        Text("原画").tag("direct")
+                        Text("兼容").tag("compat")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    Text("黑屏或无声时切到「兼容」，将从头转码播放")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 HStack {
-                    Text(host.status).font(.caption).foregroundStyle(.secondary)
+                    Text("选择设备")
+                        .font(.callout.weight(.medium))
+                    Text("· \(host.status)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     Spacer()
-                    Button("重新搜索", systemImage: "arrow.clockwise") { host.refresh() }
+                    Button {
+                        host.refresh()
+                    } label: {
+                        Label("重新搜索", systemImage: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .pointingHandCursor()
                 }
+
                 if host.devices.isEmpty {
-                    Text("请确认投影仪已打开 DLNA 投屏接收，并与 Mac 连接同一局域网。").foregroundStyle(.secondary)
-                }
-                if !host.devices.isEmpty {
+                    Text("未找到设备，请确认电视或投影仪已开启投屏接收，并与 Mac 处于同一局域网。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else {
                     ScrollView {
                         LazyVStack(spacing: 8) {
                             ForEach(host.devices) { device in
+                                let isActive = device.id == host.activeID
                                 Button {
-                                    message = "正在连接…"
+                                    message = "正在连接 \(device.name)…"
                                     Task {
                                         do {
                                             try await host.control(deviceID: device.id, action: "cast", itemID: item.id,
                                                                    fingerprint: item.fileFingerprint, mode: mode, seconds: position)
                                             message = ""
                                             onPlaying()
-                                        } catch { message = error.localizedDescription }
+                                        } catch {
+                                            message = error.localizedDescription
+                                        }
                                     }
                                 } label: {
-                                    HStack {
-                                        Label(device.name, systemImage: "videoprojector").lineLimit(1)
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "tv")
+                                            .foregroundStyle(isActive ? Color.green : .white.opacity(0.85))
+                                        Text(device.name)
+                                            .font(.callout.weight(.medium))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
                                         Spacer()
-                                        Text(device.address).font(.caption).foregroundStyle(.secondary)
+                                        if isActive {
+                                            Text("投放中")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.black)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(Color.green, in: Capsule())
+                                        }
+                                        Text(device.address)
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
                                         Image(systemName: "play.fill")
-                                    }.padding(8)
-                                }.disabled(host.busy).pointingHandCursor()
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 10)
+                                    .background(
+                                        (isActive ? Color.green.opacity(0.12) : Color.white.opacity(0.06)),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(isActive ? Color.green.opacity(0.45) : Color.white.opacity(0.1), lineWidth: 0.8)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(host.busy)
+                                .pointingHandCursor()
                             }
                         }
                     }
-                    .frame(height: min(220, CGFloat(host.devices.count) * 50))
+                    .frame(height: min(220, CGFloat(host.devices.count) * 48))
                 }
-                if !message.isEmpty { Text(message).foregroundStyle(.orange) }
-                if host.activeID != nil { Divider(); DLNATransportView() }
+
+                if !message.isEmpty {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if host.activeID != nil {
+                    Divider().opacity(0.25)
+                    DLNATransportView()
+                }
             }
         }
-        .padding(24)
+        .padding(22)
         .frame(width: 460)
-        .onAppear { if !library.isPrivateMode { host.refresh() } }
+        .background(Color(red: 0.085, green: 0.09, blue: 0.11))
+        .onAppear {
+            if !library.isPrivateMode && host.enabled {
+                host.refresh()
+            }
+        }
         .onChange(of: library.isPrivateMode) { _, _ in dismiss() }
     }
 }
 
-private struct DLNATransportView: View {
+struct DLNATransportView: View {
     @ObservedObject private var host = DLNAHost.shared
-    @State private var target = 0.0
+    @State private var dragTarget = 0.0
+    @State private var isDragging = false
     @State private var errorText = ""
 
-    private func send(_ action: String) {
+    private var displayedPosition: Double {
+        let raw = isDragging ? dragTarget : host.position
+        guard host.duration > 0 else { return max(0, raw) }
+        return min(max(0, raw), host.duration)
+    }
+
+    private func send(_ action: String, seconds: Double = 0) {
         guard let id = host.activeID else { return }
         Task {
             do {
-                try await host.control(deviceID: id, action: action, seconds: target)
+                try await host.control(deviceID: id, action: action, seconds: seconds)
                 errorText = ""
-            } catch { errorText = error.localizedDescription }
+            } catch {
+                errorText = error.localizedDescription
+            }
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("\(host.playingTitle) · \(host.compatible ? "兼容" : "原画")").lineLimit(1)
-            Text("\(host.paused ? "已暂停" : "播放中") · \(UPnP.time(host.position))")
-                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-            HStack {
-                Button("播放", systemImage: "play.fill") { send("play") }
-                Button("暂停", systemImage: "pause.fill") { send("pause") }
-                Button("停止", systemImage: "stop.fill") { send("stop") }
+            HStack(spacing: 8) {
+                Text(host.playingTitle)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                Spacer()
+                Text(host.compatible ? "兼容" : "原画")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.white.opacity(0.08), in: Capsule())
             }
-            if !host.compatible && host.duration > 1 {
-                HStack {
-                    Slider(value: $target, in: 0...host.duration)
-                    Button("跳至 \(UPnP.time(target))") { send("seek") }.monospacedDigit()
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(host.paused ? Color.orange : Color.green)
+                    .frame(width: 6, height: 6)
+                Text("\(host.activeDeviceName) · \(host.paused ? "已暂停" : "播放中")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Text(UPnP.time(displayedPosition))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                if host.duration > 1 {
+                    Text("/ \(UPnP.time(host.duration))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary.opacity(0.75))
                 }
             }
-            if !errorText.isEmpty { Text(errorText).font(.caption).foregroundStyle(.orange) }
+
+            if !host.compatible && host.duration > 1 {
+                Slider(
+                    value: Binding(
+                        get: { displayedPosition },
+                        set: { dragTarget = $0 }
+                    ),
+                    in: 0...host.duration,
+                    onEditingChanged: { editing in
+                        if editing {
+                            dragTarget = displayedPosition
+                            isDragging = true
+                        } else {
+                            let target = dragTarget
+                            isDragging = false
+                            send("seek", seconds: target)
+                        }
+                    }
+                )
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    send(host.paused ? "play" : "pause")
+                } label: {
+                    Label(host.paused ? "继续播放" : "暂停", systemImage: host.paused ? "play.fill" : "pause.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .pointingHandCursor()
+
+                Button(role: .destructive) {
+                    send("stop")
+                } label: {
+                    Label("停止投屏", systemImage: "stop.fill")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .pointingHandCursor()
+            }
+
+            if !errorText.isEmpty {
+                Text(errorText)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .disabled(host.busy)
-        .onAppear { if target > host.duration { target = host.duration } }
-        .onChange(of: host.playingTitle) { _, _ in target = 0; errorText = "" }
+        .onChange(of: host.playingTitle) { _, _ in
+            isDragging = false
+            dragTarget = 0
+            errorText = ""
+        }
         .onChange(of: host.duration) { _, newDuration in
-            if target > newDuration { target = max(0, newDuration) }
+            if dragTarget > newDuration { dragTarget = max(0, newDuration) }
         }
     }
 }
