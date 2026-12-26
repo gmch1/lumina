@@ -98,11 +98,13 @@ struct LocalThumbnailImage: View {
 /// Apple TV style 16:9 widescreen card for movies/videos/episodes.
 /// Single click plays immediately with zero double-tap lag; hover info button opens details.
 struct MediaCardView: View {
+    @EnvironmentObject private var library: LibraryManager
     let item: MediaItem
     let onPlay: () -> Void
     let onInspect: () -> Void
     var onPlayFromStart: (() -> Void)? = nil
     var onToggleWatched: (() -> Void)? = nil
+    var onDelete: (() -> Void)? = nil
 
     @State private var isHovered = false
     @State private var confirmPlayIncomplete = false
@@ -302,6 +304,14 @@ struct MediaCardView: View {
                 Divider()
                 Button(item.isWatched ? "标为未看" : "标为已看", systemImage: item.isWatched ? "eye.slash" : "checkmark.circle", action: onToggleWatched)
             }
+            Divider()
+            Button("删除文件...", systemImage: "trash", role: .destructive) {
+                if let onDelete {
+                    onDelete()
+                } else {
+                    library.requestDeleteMedia(items: [item])
+                }
+            }
         }
     }
 
@@ -319,6 +329,7 @@ struct MediaCardView: View {
 
 /// Apple TV style 16:9 card for an aggregated TV Series.
 struct SeriesCardView: View {
+    @EnvironmentObject private var library: LibraryManager
     let series: SeriesGroup
     let onOpen: () -> Void
     @State private var isHovered = false
@@ -390,6 +401,16 @@ struct SeriesCardView: View {
         .pointingHandCursor()
         .onHover { isHovered = $0 }
         .onTapGesture { onOpen() }
+        .contextMenu {
+            Button("打开剧集", systemImage: "play.rectangle.on.rectangle", action: onOpen)
+            Divider()
+            Button("删除整部剧集...", systemImage: "trash", role: .destructive) {
+                library.requestDeleteMedia(
+                    items: series.episodes,
+                    title: "删除整部剧集「\(series.title)」"
+                )
+            }
+        }
     }
 }
 

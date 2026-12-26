@@ -23,7 +23,13 @@ enum ProtocolErrorTranslator {
             return "找不到该共享文件夹：请确认「共享文件夹」填写的是 NAS 上的实际共享名（如 download，不要包含子目录）"
         }
         if lower.contains("status_access_denied") || lower.contains("0xc0000022") {
-            return "无权访问该目录：请在 NAS 中确认该账号拥有此共享文件夹的读取权限"
+            return "无操作权限：请在 NAS 中确认该账号拥有此共享文件夹的读写/删除权限"
+        }
+        if lower.contains("status_sharing_violation") || lower.contains("0xc0000043") {
+            return "文件正被其他程序或设备占用，请稍后再试"
+        }
+        if lower.contains("status_media_write_protected") || lower.contains("read-only") || lower.contains("erofs") {
+            return "目标共享为只读模式，无法执行删除操作"
         }
         if lower.contains("status_object_name_not_found") || lower.contains("0xc0000034")
             || lower.contains("status_object_path_not_found") || lower.contains("0xc000003a") {
@@ -73,6 +79,8 @@ enum ProtocolErrorTranslator {
             return "FTPS 加密握手或证书失败：请开启「允许局域网自签名证书」；若 NAS 仅支持明文 FTP，请切换至 FTP 协议"
         case 7:
             return "连接被拒绝：请确认 NAS 已开启 FTP/FTPS 服务且端口号（常见为 21）正确"
+        case 21:
+            return "FTP 远程删除被拒绝：请确认该 NAS 账号具备目标目录的写入与删除权限"
         case 28:
             return "连接超时：无法连上 FTP 服务，请检查 IP、端口或防火墙设置"
         case 6:
@@ -87,8 +95,11 @@ enum ProtocolErrorTranslator {
 
     static func translateNFS(_ raw: String, context: String = "连接 NFS 共享失败") -> String {
         let lower = raw.lowercased()
-        if lower.contains("mnt3err_acces") || lower.contains("permission denied") || lower.contains("not accepted") || lower.contains("access denied") {
-            return "NFS 挂载被拒绝：请在 NAS 的 NFS 权限设置中放行本机 IP，并开启「允许非特权端口 / insecure」"
+        if lower.contains("mnt3err_acces") || lower.contains("permission denied") || lower.contains("not accepted") || lower.contains("access denied") || lower.contains("eacces") || lower.contains("eperm") {
+            return "NFS 权限被拒绝：请在 NAS 的 NFS 权限设置中放行本机 IP 并开启读写权限（以及「允许非特权端口 / insecure」）"
+        }
+        if lower.contains("rofs") || lower.contains("read-only") {
+            return "NFS 共享为只读模式，请在 NAS 后台修改为读写权限后再删除"
         }
         if lower.contains("mnt3err_noent") || lower.contains("no such file or directory") {
             return "找不到该 NFS 导出路径：请核对 NAS 后台显示的完整路径（需以 / 开头，如 /volume1/video）"
@@ -223,6 +234,94 @@ enum RemoteSourceAccess: Sendable {
             return FTPFileByteReader(config: cfg, relativePath: relativePath, knownFileSize: knownFileSize)
         case .nfs(let cfg):
             return NFSFileByteReader(config: cfg, relativePath: relativePath)
+        }
+    }
+
+    /// Validates a library-relative file path against empty strings, control chars, and `..`/`.` traversal segments.
+    static func validateRelativeFilePath(_ relativePath: String) throws -> String {
+        guard !relativePath.contains("\0"),
+              !relativePath.contains("\r"),
+              !relativePath.contains("\n") else {
+            throw NSError(
+                domain: "LuminaDelete",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "目标文件路径包含非法控制字符，已拦截删除"]
+            )
+        }
+        let rawSegments = relativePath
+            .replacingOccurrences(of: "\\", with: "/")
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map(String.init)
+        let nonEmpty = rawSegments.filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty,
+              !nonEmpty.contains("."),
+              !nonEmpty.contains("..") else {
+            throw NSError(
+                domain: "LuminaDelete",
+                code: 403,
+                userInfo: [NSLocalizedDescriptionKey: "目标文件路径非法或试图越界，已拦截删除"]
+            )
+        }
+        return nonEmpty.joined(separator: "/")
+    }
+
+    /// Deletes a single media file on disk or NAS.
+    /// - Local disk: moves the file to macOS Trash (`trashItem`) with `removeItem` fallback (recoverable on local volumes).
+    /// - NAS protocols (SMB / WebDAV / NFS / FTPS / FTP): permanently unlinks the remote file.
+    /// - Idempotent: if the file is already gone on disk/NAS, succeeds cleanly so orphan DB records can be purged.
+    func deleteFile(relativePath: String, isPrivate: Bool = false) throws {
+        let safeRel = try Self.validateRelativeFilePath(relativePath)
+        switch self {
+        case .local(let rootPath):
+            let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true).standardizedFileURL
+            let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL
+            let targetURL = rootURL.appendingPathComponent(safeRel).standardizedFileURL
+            // Resolve parent directory symlinks (keeping leaf unresolved so deleting a leaf symlink removes only the link)
+            let resolvedParent = targetURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            let resolvedRootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : (resolvedRoot.path + "/")
+            let insideRoot = (resolvedParent.path == resolvedRoot.path) || resolvedParent.path.hasPrefix(resolvedRootPrefix)
+            guard insideRoot, targetURL.path != rootURL.path, targetURL.path != resolvedRoot.path else {
+                throw NSError(
+                    domain: "LuminaDelete",
+                    code: 403,
+                    userInfo: [NSLocalizedDescriptionKey: "目标文件路径超出媒体库根目录或经符号链接越界，已拦截删除"]
+                )
+            }
+            let safeTargetURL = resolvedParent.appendingPathComponent(targetURL.lastPathComponent)
+            var st = stat()
+            if lstat(safeTargetURL.path, &st) != 0 {
+                if errno == ENOENT { return }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            // Refuse to delete directories via single-file delete API
+            guard (st.st_mode & S_IFMT) != S_IFDIR else {
+                throw NSError(
+                    domain: "LuminaDelete",
+                    code: 403,
+                    userInfo: [NSLocalizedDescriptionKey: "目标是文件夹而非媒体文件，已拦截删除"]
+                )
+            }
+            let fm = FileManager.default
+            do {
+                try fm.trashItem(at: safeTargetURL, resultingItemURL: nil)
+            } catch let err as NSError {
+                if err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError { return }
+                // Fallback for external volumes without a macOS Trash directory
+                do {
+                    try fm.removeItem(at: safeTargetURL)
+                } catch let rmErr as NSError {
+                    if rmErr.domain == NSCocoaErrorDomain && rmErr.code == NSFileNoSuchFileError { return }
+                    throw rmErr
+                }
+            }
+        case .smb(let cfg):
+            try SMBClient.deleteFile(cfg, relativePath: safeRel)
+        case .webdav(let cfg):
+            try WebDAVClient.deleteFile(cfg, relativePath: safeRel, isPrivate: isPrivate)
+        case .ftp(let cfg):
+            try FTPClient.deleteFile(cfg, relativePath: safeRel)
+        case .nfs(let cfg):
+            try NFSClient.deleteFile(cfg, relativePath: safeRel)
         }
     }
 }

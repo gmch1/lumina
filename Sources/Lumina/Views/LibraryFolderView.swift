@@ -12,6 +12,7 @@ struct MediaFolderEntry: Identifiable, Hashable {
     let downloadingCount: Int
     let coverThumbnailPath: String?
     let singleItem: MediaItem?
+    var items: [MediaItem] = []
 
     var id: String { path }
     var isAllDownloading: Bool { subfolderCount == 0 && itemCount > 0 && downloadingCount >= itemCount }
@@ -76,7 +77,8 @@ struct MediaFolderListing {
                     subfolderCount: subCount,
                     downloadingCount: dlCount,
                     coverThumbnailPath: firstCover,
-                    singleItem: single
+                    singleItem: single,
+                    items: list
                 )
             }
 
@@ -88,6 +90,7 @@ struct MediaFolderListing {
 /// - Single-file folders (no subfolders) play directly on click when `onPlaySingleItem` is provided.
 /// - Folders with downloading files display an orange `下载中` status pill.
 struct FolderCardView: View {
+    @EnvironmentObject private var library: LibraryManager
     let folder: MediaFolderEntry
     let onOpen: () -> Void
     var onPlaySingleItem: ((MediaItem) -> Void)? = nil
@@ -265,6 +268,29 @@ struct FolderCardView: View {
             Text((folder.singleItem?.isTempDownloadFile ?? false)
                  ? "检测到下载临时文件（如 .!qB / 空文件），请等待下载完成后刷新媒体库。"
                  : "该文件可能尚未下载完成，播放容易中断。下载完成后刷新即可。")
+        }
+        .contextMenu {
+            if let single = folder.singleItem {
+                if !single.isTempDownloadFile, let onPlaySingleItem {
+                    Button("播放", systemImage: "play.fill") { onPlaySingleItem(single) }
+                }
+                Button("打开文件夹", systemImage: "folder", action: onOpen)
+                Divider()
+                Button("删除文件...", systemImage: "trash", role: .destructive) {
+                    library.requestDeleteMedia(items: [single])
+                }
+            } else {
+                Button("打开文件夹", systemImage: "folder", action: onOpen)
+                if !folder.items.isEmpty {
+                    Divider()
+                    Button("删除文件夹内媒体 (\(folder.items.count))...", systemImage: "trash", role: .destructive) {
+                        library.requestDeleteMedia(
+                            items: folder.items,
+                            title: "删除「\(folder.name)」中的全部媒体"
+                        )
+                    }
+                }
+            }
         }
     }
 }

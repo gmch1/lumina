@@ -52,25 +52,49 @@ struct SeriesDetailView: View {
                                 .foregroundStyle(.white.opacity(0.75))
                         }
 
-                        if let nextUp = series.nextUpEpisode {
-                            Button {
-                                onPlay(nextUp, false)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "play.fill")
-                                    let label = nextUp.displayEpisodeCode ?? ""
-                                    Text(nextUp.isInProgress ? "继续播放 \(label)" : "播放 \(label)")
-                                        .fontWeight(.semibold)
+                        HStack(spacing: 12) {
+                            if let nextUp = series.nextUpEpisode {
+                                Button {
+                                    onPlay(nextUp, false)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "play.fill")
+                                        let label = nextUp.displayEpisodeCode ?? ""
+                                        Text(nextUp.isInProgress ? "继续播放 \(label)" : "播放 \(label)")
+                                            .fontWeight(.semibold)
+                                    }
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, LuminaUI.Control.pillPadH)
+                                    .padding(.vertical, LuminaUI.Control.pillPadV)
+                                    .background(.white, in: Capsule())
                                 }
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, LuminaUI.Control.pillPadH)
-                                .padding(.vertical, LuminaUI.Control.pillPadV)
-                                .background(.white, in: Capsule())
+                                .buttonStyle(.plain)
+                                .pointingHandCursor()
+                            }
+
+                            Button {
+                                library.requestDeleteMedia(
+                                    items: series.episodes,
+                                    title: "删除整部剧集「\(series.title)」"
+                                ) { deletedIds in
+                                    let delSet = Set(deletedIds)
+                                    if series.episodes.allSatisfy({ delSet.contains($0.id) }) {
+                                        onBack()
+                                    }
+                                }
+                            } label: {
+                                Label("删除剧集", systemImage: "trash")
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.43))
+                                    .padding(.horizontal, LuminaUI.Control.secondaryPillPadH)
+                                    .padding(.vertical, LuminaUI.Control.secondaryPillPadV)
+                                    .background(Color.red.opacity(0.16), in: Capsule())
+                                    .overlay(Capsule().stroke(Color.red.opacity(0.32), lineWidth: 0.8))
                             }
                             .buttonStyle(.plain)
                             .pointingHandCursor()
-                            .padding(.top, 4)
                         }
+                        .padding(.top, 4)
                     }
                     .padding(28)
                 }
@@ -136,6 +160,11 @@ struct SeriesDetailView: View {
         }
         .onAppear {
             selectedSeason = series.nextUpEpisode?.seasonNumber ?? series.seasons.first ?? 1
+        }
+        .onChange(of: series.seasons) { _, seasons in
+            if !seasons.isEmpty && !seasons.contains(selectedSeason) {
+                selectedSeason = seasons.first ?? 1
+            }
         }
     }
 }

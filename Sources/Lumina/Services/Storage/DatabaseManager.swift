@@ -548,6 +548,94 @@ final class DatabaseManager {
         }
     }
 
+    /// Permanently removes specific media items from SQLite along with their cached thumbnails
+    /// and saved/temp subtitle files. Returns deleted thumbnail file paths for RAM cache eviction.
+    @discardableResult
+    func deleteItems(ids: [UUID]) -> [String] {
+        guard !ids.isEmpty else { return [] }
+        return queue.sync {
+            let fm = FileManager.default
+            var removedThumbs: [String] = []
+            var removedSubPaths: [String] = []
+
+            let selectThumbSQL = "SELECT thumbnail_path FROM media_items WHERE id = ?;"
+            let selectSubSQL = "SELECT local_path FROM saved_subtitles WHERE item_id = ?;"
+            let deleteItemSQL = "DELETE FROM media_items WHERE id = ?;"
+
+            var thumbStmt: OpaquePointer?
+            var subStmt: OpaquePointer?
+            var delStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, selectThumbSQL, -1, &thumbStmt, nil) == SQLITE_OK,
+                  sqlite3_prepare_v2(db, selectSubSQL, -1, &subStmt, nil) == SQLITE_OK,
+                  sqlite3_prepare_v2(db, deleteItemSQL, -1, &delStmt, nil) == SQLITE_OK else {
+                if thumbStmt != nil { sqlite3_finalize(thumbStmt) }
+                if subStmt != nil { sqlite3_finalize(subStmt) }
+                if delStmt != nil { sqlite3_finalize(delStmt) }
+                return []
+            }
+            defer {
+                sqlite3_finalize(thumbStmt)
+                sqlite3_finalize(subStmt)
+                sqlite3_finalize(delStmt)
+            }
+
+            guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+                return []
+            }
+            var dbOk = true
+            for id in ids {
+                let idStr = id.uuidString
+
+                sqlite3_reset(thumbStmt)
+                sqlite3_clear_bindings(thumbStmt)
+                bindText(thumbStmt, 1, idStr)
+                if sqlite3_step(thumbStmt) == SQLITE_ROW, let p = columnText(thumbStmt, 0) {
+                    let resolved = decPrivateOnly(p)
+                    if !resolved.isEmpty { removedThumbs.append(resolved) }
+                }
+
+                sqlite3_reset(subStmt)
+                sqlite3_clear_bindings(subStmt)
+                bindText(subStmt, 1, idStr)
+                while sqlite3_step(subStmt) == SQLITE_ROW {
+                    if let p = columnText(subStmt, 0) {
+                        let resolved = decPrivateOnly(p)
+                        if !resolved.isEmpty { removedSubPaths.append(resolved) }
+                    }
+                }
+
+                sqlite3_reset(delStmt)
+                sqlite3_clear_bindings(delStmt)
+                bindText(delStmt, 1, idStr)
+                if sqlite3_step(delStmt) != SQLITE_DONE {
+                    dbOk = false
+                    break
+                }
+            }
+            if !dbOk || sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
+                sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+                return []
+            }
+
+            for p in removedThumbs {
+                try? fm.removeItem(atPath: p)
+            }
+            for p in removedSubPaths {
+                try? fm.removeItem(atPath: p)
+            }
+            for id in ids {
+                let subDir = subtitlesCacheDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
+                try? fm.removeItem(at: subDir)
+                if isPrivate {
+                    let tmpSubDir = PrivateSpaceManager.shared.privateTempSubtitlesDirectory
+                        .appendingPathComponent(id.uuidString, isDirectory: true)
+                    try? fm.removeItem(at: tmpSubDir)
+                }
+            }
+            return removedThumbs
+        }
+    }
+
     private func fetchItemIdsUnsafe(sourceId: UUID) -> [UUID] {
         var ids: [UUID] = []
         let sql = "SELECT id FROM media_items WHERE source_id = ?;"

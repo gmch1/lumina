@@ -21,6 +21,10 @@ static inline CURLcode lumina_curl_setopt_ptr(CURL *curl, CURLoption opt, void *
     return curl_easy_setopt(curl, opt, val);
 }
 
+static inline CURLcode lumina_curl_setopt_slist(CURL *curl, CURLoption opt, struct curl_slist *list) {
+    return curl_easy_setopt(curl, opt, list);
+}
+
 static inline CURLcode lumina_curl_setopt_writefn(CURL *curl, lumina_curl_write_cb cb) {
     return curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, cb);
 }

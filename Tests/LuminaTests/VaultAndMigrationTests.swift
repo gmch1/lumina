@@ -238,4 +238,88 @@ final class VaultAndMigrationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: savedFile.path), "Saved user subtitles must survive cache cleanup")
         XCTAssertFalse(FileManager.default.fileExists(atPath: tempFile.path), "Temporary sidecar subtitle caches should be pruned")
     }
+
+    func testDeleteItemsCleansDatabaseThumbnailsSubtitlesAndGuardsLocalPathTraversal() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("lumina-del-test-\(UUID().uuidString)", isDirectory: true)
+        let dbDir = tmpRoot.appendingPathComponent("db", isDirectory: true)
+        let mediaDir = tmpRoot.appendingPathComponent("media", isDirectory: true)
+        try fm.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        // 1. Local file deletion + idempotency + path traversal guard
+        let targetVideo = mediaDir.appendingPathComponent("DeleteMe.mkv")
+        let outsideFile = tmpRoot.appendingPathComponent("KeepOutside.mkv")
+        try Data("video-bytes".utf8).write(to: targetVideo)
+        try Data("outside-bytes".utf8).write(to: outsideFile)
+
+        let access = RemoteSourceAccess.local(rootPath: mediaDir.path)
+        XCTAssertThrowsError(try access.deleteFile(relativePath: "../KeepOutside.mkv"))
+        XCTAssertThrowsError(try access.deleteFile(relativePath: ""))
+        XCTAssertThrowsError(try access.deleteFile(relativePath: "."))
+        XCTAssertThrowsError(try access.deleteFile(relativePath: "sub/../../KeepOutside.mkv"))
+        XCTAssertTrue(fm.fileExists(atPath: outsideFile.path), "Path traversal delete must be blocked")
+
+        // Intermediate directory symlink pointing outside library root must also be blocked!
+        let symlinkSubdir = mediaDir.appendingPathComponent("linked_outside")
+        try fm.createSymbolicLink(at: symlinkSubdir, withDestinationURL: tmpRoot)
+        XCTAssertThrowsError(try access.deleteFile(relativePath: "linked_outside/KeepOutside.mkv"))
+        XCTAssertTrue(fm.fileExists(atPath: outsideFile.path), "Intermediate symlink traversal delete must be blocked")
+
+        // Directory itself must never be deleted by single-file delete API
+        let subFolder = mediaDir.appendingPathComponent("Season1", isDirectory: true)
+        try fm.createDirectory(at: subFolder, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try access.deleteFile(relativePath: "Season1"))
+        XCTAssertTrue(fm.fileExists(atPath: subFolder.path), "Single-file delete must refuse directories")
+
+        try access.deleteFile(relativePath: "DeleteMe.mkv")
+        XCTAssertFalse(fm.fileExists(atPath: targetVideo.path), "Local media file should be removed/trashed")
+        // Second call must succeed idempotently when file is already absent
+        XCTAssertNoThrow(try access.deleteFile(relativePath: "DeleteMe.mkv"))
+
+        // 2. DatabaseManager.deleteItems removes target item, thumbnail & subtitles while preserving sibling items
+        let db = DatabaseManager(baseDirectory: dbDir, dbFileName: "test_del.sqlite", isPrivate: false)
+        defer { db.close() }
+
+        let sourceId = UUID()
+        db.saveSource(MediaSource(id: sourceId, name: "LocalTest", kind: .local, localPath: mediaDir.path))
+
+        let deleteId = UUID()
+        let keepId = UUID()
+        let thumbToDelete = db.thumbnailsDirectory.appendingPathComponent("\(deleteId.uuidString).jpg")
+        let thumbToKeep = db.thumbnailsDirectory.appendingPathComponent("\(keepId.uuidString).jpg")
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: thumbToDelete)
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: thumbToKeep)
+
+        let subDir = db.subtitlesCacheDirectory.appendingPathComponent(deleteId.uuidString, isDirectory: true)
+        try fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+        let savedSub = subDir.appendingPathComponent("saved.srt")
+        try Data("1\n00:00:00,000 --> 00:00:01,000\nHi\n".utf8).write(to: savedSub)
+
+        let mkItem: (UUID, String, String) -> MediaItem = { id, name, thumb in
+            MediaItem(
+                id: id, sourceId: sourceId, relativePath: name, fileName: name, fileSize: 1234,
+                modifiedAt: Date(), title: name, secondaryTitle: nil, year: 2025, mediaKind: .movie,
+                seriesName: nil, seriesKey: nil, seasonNumber: nil, episodeNumber: nil, qualityTags: [],
+                duration: 60, width: 1920, height: 1080, videoCodec: "H.264", audioCodec: "AAC",
+                frameRate: 24, hdrType: nil, thumbnailPath: thumb, probeStatus: .done,
+                playbackPosition: 0, isWatched: false, lastPlayedAt: nil, addedAt: Date()
+            )
+        }
+        db.upsertScannedItems(sourceId: sourceId, items: [
+            mkItem(deleteId, "DeleteMe.mkv", thumbToDelete.path),
+            mkItem(keepId, "KeepMe.mkv", thumbToKeep.path)
+        ])
+        db.saveSubtitle(SavedSubtitle(id: UUID(), itemId: deleteId, fileName: "saved.srt", localPath: savedSub.path, language: "ZH", provider: "Local", createdAt: Date()))
+
+        let removedThumbs = db.deleteItems(ids: [deleteId])
+        XCTAssertEqual(removedThumbs, [thumbToDelete.path])
+        XCTAssertFalse(fm.fileExists(atPath: thumbToDelete.path), "Deleted item thumbnail must be removed")
+        XCTAssertFalse(fm.fileExists(atPath: subDir.path), "Deleted item subtitle cache dir must be removed")
+        XCTAssertTrue(fm.fileExists(atPath: thumbToKeep.path), "Sibling item thumbnail must remain intact")
+
+        let remaining = db.fetchAllItems()
+        XCTAssertEqual(remaining.map(\.id), [keepId])
+    }
 }

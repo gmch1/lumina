@@ -8,6 +8,7 @@ struct PhotoLightboxView: View {
     let photos: [MediaItem]
     @State var currentIndex: Int
     let onClose: () -> Void
+    var onDeletePhoto: ((MediaItem) -> Void)? = nil
 
     @State private var fullImage: NSImage?
     @State private var isLoading = true
@@ -139,6 +140,20 @@ struct PhotoLightboxView: View {
                         }
                         .buttonStyle(.plain)
                         .pointingHandCursor()
+
+                        if let onDeletePhoto, let item = currentItem {
+                            Button {
+                                onDeletePhoto(item)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.43))
+                                    .frame(width: 32, height: 32)
+                                    .background(.ultraThinMaterial, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .pointingHandCursor()
+                            .help("删除这张照片")
+                        }
                     }
                 }
                 .padding(.horizontal, 24)
@@ -146,7 +161,13 @@ struct PhotoLightboxView: View {
                 Spacer()
             }
         }
-        .task(id: currentIndex) {
+        .onChange(of: photos.count) { _, newCount in
+            if newCount > 0 && currentIndex >= newCount {
+                currentIndex = newCount - 1
+            }
+        }
+        .task(id: currentItem?.id) {
+            zoomScale = 1.0
             await loadCurrentPhoto()
         }
         .onAppear { installKeyMonitor() }
@@ -193,6 +214,10 @@ struct PhotoLightboxView: View {
 
     private func installKeyMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Do not intercept keys while a confirmation sheet (e.g. DeleteMediaSheet) is presented over the lightbox
+            if library.pendingDeleteRequest != nil || event.window?.sheetParent != nil {
+                return event
+            }
             switch event.keyCode {
             case 53: onClose(); return nil
             case 123: step(-1); return nil

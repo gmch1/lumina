@@ -561,9 +561,7 @@
     if (item.resolutionBadge) badges.push(`<span class="pill ${item.resolutionBadge === '4K' ? 'accent' : ''}">${esc(item.resolutionBadge)}</span>`);
     if (item.hdrType) badges.push(`<span class="pill accent">${esc(item.hdrType)}</span>`);
     const watchedDot = item.isWatched ? `<span class="watched-badge">已看</span>` : '';
-    const moreBtn = item.mediaKind !== 'photo'
-      ? `<button class="card-more-btn" type="button" data-more-id="${item.id}" title="更多操作" aria-label="更多操作"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>`
-      : '';
+    const moreBtn = `<button class="card-more-btn" type="button" data-more-id="${item.id}" title="更多操作" aria-label="更多操作"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>`;
     const progress = item.isInProgress ? `<div class="progress-track"><div class="progress-fill" style="width:${Math.max(4, Math.round(item.progress * 100))}%"></div></div>` : '';
     const ep = item.episodeCode ? `<span class="dur-pill">${esc(item.episodeCode)}</span>` : '<span></span>';
     const dur = item.formattedDuration ? `<span class="dur-pill">${esc(item.formattedDuration)}</span>` : '';
@@ -626,6 +624,9 @@
     if (state.selectedSeries) {
       const s = (lib.series || []).find(g => g.id === state.selectedSeries);
       if (s) {
+        if (s.seasons.length && !s.seasons.includes(state.selectedSeason)) {
+          state.selectedSeason = s.seasons[0] || 1;
+        }
         $('pageTitle').innerHTML = `<button class="back-btn" id="backSeriesBtn">← 返回</button><span>${esc(s.title)}</span>`;
         $('backSeriesBtn').onclick = () => {
           state.selectedSeries = null;
@@ -646,7 +647,10 @@
               </div>
               <div class="hero-title">${esc(s.title)}</div>
               <div class="hero-sub">${esc(s.secondaryTitle || '')}</div>
-              ${nextEp ? `<div class="btn-row"><button class="btn-primary" data-play-id="${nextEp.id}">▶ ${nextEp.isInProgress ? '继续播放' : '立即播放'} ${esc(nextEp.episodeCode || '')}</button></div>` : ''}
+              <div class="btn-row">
+                ${nextEp ? `<button class="btn-primary" data-play-id="${nextEp.id}">▶ ${nextEp.isInProgress ? '继续播放' : '立即播放'} ${esc(nextEp.episodeCode || '')}</button>` : ''}
+                <button class="btn-danger-ghost" id="deleteSeriesBtn" type="button">删除剧集</button>
+              </div>
             </div>
           </div>
           ${s.seasons.length > 1 ? `<div class="season-tabs">${s.seasons.map(sn => `<button class="season-tab ${sn === state.selectedSeason ? 'active' : ''}" data-season="${sn}">第 ${sn} 季</button>`).join('')}</div>` : ''}
@@ -655,6 +659,16 @@
             <div class="grid">${eps.map(mediaCardHTML).join('')}</div>
           </div>
         `;
+        const delSeriesBtn = $('deleteSeriesBtn');
+        if (delSeriesBtn) {
+          delSeriesBtn.onclick = () => openDeleteModal(s.episodes, `删除整部剧集「${s.title}」`, (deletedIds) => {
+            const set = new Set(deletedIds);
+            if (s.episodes.every(ep => set.has(ep.id))) {
+              state.selectedSeries = null;
+              pushRoute(buildCurrentBrowsePath());
+            }
+          });
+        }
         container.querySelectorAll('[data-season]').forEach(btn => {
           btn.onclick = () => {
             state.selectedSeason = Number(btn.dataset.season);
@@ -664,6 +678,10 @@
         });
         bindCards(container);
         return;
+      } else {
+        // Series was emptied/deleted — return cleanly to browse route so URL doesn't stay stale
+        state.selectedSeries = null;
+        pushRoute(buildCurrentBrowsePath(), true);
       }
     }
 
@@ -897,8 +915,11 @@
     cardMenuItem = item;
     const menu = $('cardMenu');
     if (!menu) return;
-    $('cmPlayStartBtn').style.display = item.isTempDownload ? 'none' : '';
+    const isPhoto = item.mediaKind === 'photo';
+    $('cmPlayStartBtn').style.display = (isPhoto || item.isTempDownload) ? 'none' : '';
+    $('cmToggleWatchedBtn').style.display = isPhoto ? 'none' : '';
     $('cmToggleWatchedBtn').textContent = item.isWatched ? '标记为未观看' : '标记为已观看';
+    $('cmDetailsBtn').style.display = isPhoto ? 'none' : '';
     menu.classList.add('open');
     const r = anchorEl.getBoundingClientRect();
     const mw = menu.offsetWidth || 156;
@@ -955,10 +976,151 @@
   $('cmPlayStartBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) requestPlayItem(it, true); };
   $('cmToggleWatchedBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) toggleWatchedItem(it); };
   $('cmDetailsBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) openInfoModal(it); };
+  $('cmDeleteBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) openDeleteModal([it]); };
   $('infoCloseBtn').onclick = closeInfoModal;
   $('infoModal').onclick = (e) => { if (e.target === $('infoModal')) closeInfoModal(); };
   $('infoPlayBtn').onclick = () => { const it = infoModalItem; closeInfoModal(); if (it) requestPlayItem(it, false); };
   $('infoToggleWatchedBtn').onclick = async () => { const it = infoModalItem; closeInfoModal(); if (it) await toggleWatchedItem(it); };
+  $('infoDeleteBtn').onclick = () => { const it = infoModalItem; closeInfoModal(); if (it) openDeleteModal([it]); };
+
+  // --- Jellyfin-Style Permanent Media Deletion Modal ---
+  let deleteModalItems = [];
+  let deleteModalOnDone = null;
+  let deleteInFlight = false;
+  let deleteRequestSeq = 0;
+
+  function formatBytesHuman(bytes) {
+    if (!bytes || bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let v = bytes, idx = 0;
+    while (v >= 1024 && idx < units.length - 1) { v /= 1024; idx++; }
+    return `${v >= 100 || idx === 0 ? Math.round(v) : v.toFixed(1)} ${units[idx]}`;
+  }
+
+  function openDeleteModal(items, customTitle = null, onDone = null) {
+    if (!items || !items.length) return;
+    deleteRequestSeq += 1;
+    deleteModalItems = items;
+    deleteModalOnDone = onDone;
+    deleteInFlight = false;
+
+    const hasLocal = items.some(i => i.sourceKind === '本地');
+    const hasRemote = items.some(i => i.sourceKind && i.sourceKind !== '本地');
+    const title = customTitle || (items.length === 1 ? `删除「${items[0].title}」` : `删除 ${items.length} 个媒体文件`);
+    $('delTitle').textContent = title;
+    if (hasLocal && !hasRemote) {
+      $('delConsequence').textContent = '以下本地文件将移至 Mac 系统「废纸篓」，并同步从 Lumina 媒体库中移除。';
+    } else if (hasRemote && !hasLocal) {
+      $('delConsequence').textContent = '以下文件将从 NAS 永久删除且无法恢复，同时从 Lumina 媒体库中移除。';
+    } else {
+      $('delConsequence').textContent = '本地文件将移至系统「废纸篓」，NAS 远程文件将被永久删除且无法恢复，同时从媒体库中移除。';
+    }
+
+    const totalBytes = items.reduce((acc, i) => acc + (Number(i.fileSize) || 0), 0);
+    $('delSummary').textContent = `共 ${items.length} 项 · ${formatBytesHuman(totalBytes)}`;
+    $('delFileList').innerHTML = items.map(i => `
+      <div class="del-row">
+        <span class="del-badge">${esc(i.sourceKind || '文件')}</span>
+        <span class="del-path" title="${esc((i.sourceName ? i.sourceName + ' / ' : '') + (i.relativePath || i.title))}">${esc((i.sourceName ? i.sourceName + ' / ' : '') + (i.relativePath || i.title))}</span>
+        <span class="del-size">${esc(i.formattedFileSize || '')}</span>
+      </div>
+    `).join('');
+
+    const errBox = $('delErrorBox');
+    errBox.style.display = 'none';
+    errBox.innerHTML = '';
+
+    const confirmBtn = $('delConfirmBtn');
+    confirmBtn.disabled = false;
+    confirmBtn.style.display = '';
+    const actionWord = (hasLocal && !hasRemote) ? '移至废纸篓' : '永久删除';
+    confirmBtn.textContent = items.length > 1 ? `${actionWord} (${items.length})` : actionWord;
+    $('delCancelBtn').textContent = '取消';
+    $('delCancelBtn').disabled = false;
+    $('delCloseBtn').disabled = false;
+    $('deleteMediaModal').classList.add('open');
+  }
+
+  function closeDeleteModal(force = false) {
+    if (deleteInFlight && !force) return;
+    deleteRequestSeq += 1;
+    $('deleteMediaModal')?.classList.remove('open');
+    deleteModalItems = [];
+    deleteModalOnDone = null;
+    if (force) {
+      deleteInFlight = false;
+      $('delCloseBtn').disabled = false;
+      $('delCancelBtn').disabled = false;
+    }
+  }
+
+  async function confirmDeleteMedia() {
+    if (deleteInFlight || !deleteModalItems.length) return;
+    const reqSeq = deleteRequestSeq;
+    deleteInFlight = true;
+    const confirmBtn = $('delConfirmBtn');
+    const cancelBtn = $('delCancelBtn');
+    const closeBtn = $('delCloseBtn');
+    confirmBtn.disabled = true;
+    cancelBtn.disabled = true;
+    closeBtn.disabled = true;
+    confirmBtn.textContent = '正在删除...';
+    const errBox = $('delErrorBox');
+    errBox.style.display = 'none';
+
+    const endpoint = state.isPrivate ? '/api/private/items/delete' : '/api/items/delete';
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemIds: deleteModalItems.map(i => i.id) })
+      });
+      if (reqSeq !== deleteRequestSeq) return;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `删除失败（HTTP ${res.status}）`);
+      }
+      const deletedIds = data.deletedIds || [];
+      const failed = data.failed || [];
+      if (deletedIds.length) {
+        if (typeof deleteModalOnDone === 'function') deleteModalOnDone(deletedIds);
+        await loadAll(false);
+        if (reqSeq !== deleteRequestSeq) return;
+      }
+      if (!failed.length) {
+        deleteInFlight = false;
+        closeBtn.disabled = false;
+        closeDeleteModal();
+        showToast(deletedIds.length === 1 ? '已删除文件并清理缓存' : `已删除 ${deletedIds.length} 个文件并清理缓存`);
+      } else {
+        deleteInFlight = false;
+        closeBtn.disabled = false;
+        const head = deletedIds.length
+          ? `已删除 ${deletedIds.length} 项，以下 ${failed.length} 项删除失败：`
+          : `删除失败（共 ${failed.length} 项）：`;
+        errBox.innerHTML = `<div style="font-weight:600;margin-bottom:4px;">${esc(head)}</div>` +
+          failed.map(f => `<div>• ${esc(f.title || '')}：${esc(f.error || '未知错误')}</div>`).join('');
+        errBox.style.display = 'block';
+        confirmBtn.style.display = 'none';
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = '关闭';
+      }
+    } catch (err) {
+      if (reqSeq !== deleteRequestSeq) return;
+      deleteInFlight = false;
+      closeBtn.disabled = false;
+      errBox.textContent = err?.message || '删除请求失败，请检查网络连接';
+      errBox.style.display = 'block';
+      confirmBtn.disabled = false;
+      confirmBtn.textContent = '重试删除';
+      cancelBtn.disabled = false;
+    }
+  }
+
+  $('delCloseBtn').onclick = () => closeDeleteModal();
+  $('delCancelBtn').onclick = () => closeDeleteModal();
+  $('delConfirmBtn').onclick = confirmDeleteMedia;
+  $('deleteMediaModal').onclick = (e) => { if (e.target === $('deleteMediaModal')) closeDeleteModal(); };
   document.addEventListener('click', (e) => {
     if (!e.target.closest?.('#cardMenu') && !e.target.closest?.('[data-more-id]')) {
       closeCardMenu();
@@ -1579,7 +1741,9 @@
   }
 
   // --- Photo Lightbox ---
+  let lightboxItem = null;
   function openPhotoLightbox(item) {
+    lightboxItem = item;
     $('lightboxTitle').textContent = item.title;
     const img = $('lightboxImg');
     img.onerror = () => showToast('照片加载失败', true);
@@ -1589,8 +1753,18 @@
     $('lightbox').classList.add('open');
   }
   $('closeLightboxBtn').onclick = () => {
+    lightboxItem = null;
     $('lightbox').classList.remove('open');
     $('lightboxImg').src = '';
+  };
+  $('lightboxDeleteBtn').onclick = () => {
+    const it = lightboxItem;
+    if (!it) return;
+    openDeleteModal([it], `删除照片「${it.title}」`, () => {
+      lightboxItem = null;
+      $('lightbox').classList.remove('open');
+      $('lightboxImg').src = '';
+    });
   };
 
   // --- Web Player ---
@@ -2424,10 +2598,12 @@
       $('playerOverlay').classList.remove('open');
       state.playingItem = null;
     }
+    lightboxItem = null;
     $('lightbox').classList.remove('open');
     $('lightboxImg').src = '';
     closeConsolePopover();
     closeInfoModal();
+    closeDeleteModal(true);
     closeCardMenu();
     closeSourceMenu();
     addSrcState.busy = false;
@@ -2498,6 +2674,7 @@
       return;
     }
     if (e.key === 'Escape') {
+      if ($('deleteMediaModal')?.classList.contains('open')) { closeDeleteModal(); return; }
       if ($('addSourceModal')?.classList.contains('open')) { closeAddSourceModal(); return; }
       if ($('infoModal')?.classList.contains('open')) { closeInfoModal(); return; }
       if ($('cardMenu')?.classList.contains('open')) { closeCardMenu(); return; }

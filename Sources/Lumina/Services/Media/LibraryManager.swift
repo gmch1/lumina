@@ -9,6 +9,28 @@ final class LibraryManager: ObservableObject {
     @Published var statusBanner: String?
     @Published var errorBanner: String?
     @Published private(set) var isPrivateMode = false
+    @Published var pendingDeleteRequest: MediaDeleteRequest?
+
+    func requestDeleteMedia(
+        items: [MediaItem],
+        title: String? = nil,
+        onCompleted: (([UUID]) -> Void)? = nil
+    ) {
+        guard !items.isEmpty else { return }
+        let resolvedTitle: String
+        if let title {
+            resolvedTitle = title
+        } else if items.count == 1, let first = items.first {
+            resolvedTitle = "删除「\(first.title)」"
+        } else {
+            resolvedTitle = "删除 \(items.count) 个媒体文件"
+        }
+        pendingDeleteRequest = MediaDeleteRequest(
+            title: resolvedTitle,
+            items: items,
+            onCompleted: onCompleted
+        )
+    }
 
     // Cached derived shelves rebuilt only when `sources` or `items` mutate (O(1) SwiftUI reads!)
     private(set) var cinemaItems: [MediaItem] = []
@@ -61,6 +83,7 @@ final class LibraryManager: ObservableObject {
         guard PrivateSpaceManager.shared.isUnlocked else { return }
         probeTask?.cancel()
         prewarmTask?.cancel()
+        pendingDeleteRequest = nil
         statusBanner = nil
         errorBanner = nil
 
@@ -84,6 +107,7 @@ final class LibraryManager: ObservableObject {
         probeTask?.cancel()
         prewarmTask?.cancel()
         scanQueueTask?.cancel()
+        pendingDeleteRequest = nil
         queuedScanRequests.removeAll { $0.isPrivate }
         BackgroundTaskCenter.shared.purgePrivateTasks()
         statusBanner = nil
@@ -112,6 +136,7 @@ final class LibraryManager: ObservableObject {
         probeTask?.cancel()
         prewarmTask?.cancel()
         scanQueueTask?.cancel()
+        pendingDeleteRequest = nil
         queuedScanRequests.removeAll { $0.isPrivate }
         BackgroundTaskCenter.shared.purgePrivateTasks()
         RemoteWebServer.shared.revokeAllPrivateSessions()
@@ -529,6 +554,110 @@ final class LibraryManager: ObservableObject {
                 }
             }
         }
+    }
+
+    // MARK: - Jellyfin-Style Permanent Media File Deletion
+
+    struct MediaDeleteFailure: Identifiable, Sendable {
+        let id: UUID
+        let title: String
+        let reason: String
+    }
+
+    struct MediaDeleteReport: Sendable {
+        let deletedIds: [UUID]
+        let failures: [MediaDeleteFailure]
+    }
+
+    /// Permanently deletes media file(s) from Local Disk (Trash) or NAS (SMB / WebDAV / NFS / FTPS / FTP),
+    /// then removes succeeded records from SQLite and purges all associated thumbnails, subtitles, and stream caches.
+    func deleteMediaItems(_ itemsToDelete: [MediaItem]) async -> MediaDeleteReport {
+        guard !itemsToDelete.isEmpty else { return MediaDeleteReport(deletedIds: [], failures: []) }
+        let capturedPrivate = isPrivateMode
+        let privateGen: UInt64? = capturedPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+        if capturedPrivate && privateGen == nil {
+            let fails = itemsToDelete.map { MediaDeleteFailure(id: $0.id, title: $0.title, reason: "隐私空间已锁定") }
+            return MediaDeleteReport(deletedIds: [], failures: fails)
+        }
+
+        let targetDB = activeDatabase
+        var accessBySource: [UUID: RemoteSourceAccess] = [:]
+        for src in sources {
+            if let acc = remoteAccess(for: src) {
+                accessBySource[src.id] = acc
+            }
+        }
+
+        let allIds = itemsToDelete.map(\.id)
+        RemoteWebServer.shared.terminateTranscoders(itemIds: allIds, isPrivate: capturedPrivate)
+        SMBStreamingServer.shared.prepareForFileDeletion(itemIds: allIds, isPrivate: capturedPrivate)
+        SeekThumbnailService.shared.purgeItems(allIds, isPrivate: capturedPrivate)
+
+        let workOutcome = await Task.detached(priority: .userInitiated) { () -> (deleted: [UUID], failures: [MediaDeleteFailure]) in
+            var succeeded: [UUID] = []
+            var failures: [MediaDeleteFailure] = []
+
+            for item in itemsToDelete {
+                if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                    failures.append(MediaDeleteFailure(id: item.id, title: item.title, reason: "隐私空间已锁定"))
+                    continue
+                }
+                guard let access = accessBySource[item.sourceId] else {
+                    failures.append(MediaDeleteFailure(id: item.id, title: item.title, reason: "找不到对应的媒体库连接配置"))
+                    continue
+                }
+                do {
+                    try access.deleteFile(relativePath: item.relativePath, isPrivate: capturedPrivate)
+                    // Immediately remove from SQLite & caches while session is valid to avoid ghost DB rows on mid-batch lock
+                    if privateGen == nil || PrivateSpaceManager.shared.isSessionValid(generation: privateGen!) {
+                        let removedThumbs = targetDB.deleteItems(ids: [item.id])
+                        SubtitleService.purgeItemCache(itemId: item.id)
+                        for tp in removedThumbs {
+                            if capturedPrivate {
+                                PrivateThumbnailCache.shared.remove(forPath: tp)
+                            } else {
+                                ThumbnailMemoryCache.shared.remove(for: tp)
+                            }
+                        }
+                        succeeded.append(item.id)
+                    } else {
+                        failures.append(MediaDeleteFailure(id: item.id, title: item.title, reason: "隐私空间已锁定"))
+                    }
+                } catch {
+                    failures.append(MediaDeleteFailure(id: item.id, title: item.title, reason: error.localizedDescription))
+                }
+            }
+            return (succeeded, failures)
+        }.value
+
+        if !workOutcome.deleted.isEmpty {
+            if privateGen == nil || PrivateSpaceManager.shared.isSessionValid(generation: privateGen!) {
+                RemoteWebServer.shared.invalidateSnapshotCache(isPrivate: capturedPrivate)
+            }
+            if self.isPrivateMode == capturedPrivate {
+                let delSet = Set(workOutcome.deleted)
+                self.items.removeAll { delSet.contains($0.id) }
+                self.rebuildDerivedShelves()
+                if !capturedPrivate {
+                    let count = workOutcome.deleted.count
+                    let msg = count == 1 ? "已删除文件并清理缓存" : "已删除 \(count) 个文件并清理缓存"
+                    statusBanner = msg
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                        if self?.statusBanner == msg { self?.statusBanner = nil }
+                    }
+                }
+            }
+        }
+
+        return MediaDeleteReport(deletedIds: workOutcome.deleted, failures: workOutcome.failures)
+    }
+
+    /// Synchronizes Mac UI immediately when media items are deleted from the LAN Web interface.
+    func applyExternalItemDeletion(ids: [UUID], isPrivate: Bool) {
+        guard !ids.isEmpty, self.isPrivateMode == isPrivate else { return }
+        let delSet = Set(ids)
+        self.items.removeAll { delSet.contains($0.id) }
+        self.rebuildDerivedShelves()
     }
 
     func forceRescrapeSource(_ source: MediaSource) {

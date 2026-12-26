@@ -186,6 +186,7 @@ struct HomeMediaView: View {
 }
 
 private struct HomeMediaTile: View {
+    @EnvironmentObject private var library: LibraryManager
     let item: MediaItem
     let onTap: () -> Void
     @State private var isHovered = false
@@ -244,5 +245,15 @@ private struct HomeMediaTile: View {
         .pointingHandCursor()
         .onHover { isHovered = $0 }
         .onTapGesture { onTap() }
+        .contextMenu {
+            Button(item.mediaKind == .photo ? "查看原图" : "立即播放", systemImage: item.mediaKind == .photo ? "photo" : "play.fill", action: onTap)
+            Divider()
+            Button(item.mediaKind == .photo ? "删除照片..." : "删除视频...", systemImage: "trash", role: .destructive) {
+                library.requestDeleteMedia(
+                    items: [item],
+                    title: item.mediaKind == .photo ? "删除照片「\(item.title)」" : "删除视频「\(item.title)」"
+                )
+            }
+        }
     }
 }

@@ -792,7 +792,12 @@ final class RemoteWebServer: ObservableObject {
 
     /// Always reads strictly from Normal Space (`DatabaseManager.shared`), NEVER touching Private Space.
     /// Uses SQLite `currentDataVersion()` to serve O(1) RAM snapshots without full-table scans or AES re-decryption!
-    private func invalidateSnapshotCache(isPrivate isPriv: Bool) {
+    func terminateTranscoders(itemIds: [UUID], isPrivate: Bool) {
+        let registry = isPrivate ? privateTranscoderRegistry : transcoderRegistry
+        registry.terminate(itemIds: Set(itemIds))
+    }
+
+    func invalidateSnapshotCache(isPrivate isPriv: Bool) {
         if isPriv {
             cachedPrivateSnapshot = nil
             cachedPrivateLibraryJSON = nil
@@ -1489,6 +1494,116 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
+        // Jellyfin-style permanent media file deletion:
+        // Supports both batch `POST /items/delete` (`{"itemIds": [...]}`) and RESTful `DELETE /items/:id`.
+        let isBatchDelete = (method == "POST" && segments.count == 2 && segments[0] == "items" && segments[1] == "delete")
+        let isSingleDelete = (method == "DELETE" && segments.count == 2 && segments[0] == "items")
+        if isBatchDelete || isSingleDelete {
+            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if isPriv && privateGen == nil {
+                sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私空间已锁定"])
+                return
+            }
+
+            var requestedIds: [UUID] = []
+            if isSingleDelete {
+                if let uid = UUID(uuidString: segments[1]) {
+                    requestedIds = [uid]
+                }
+            } else if let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                      let rawIds = json["itemIds"] as? [String] {
+                requestedIds = rawIds.compactMap(UUID.init(uuidString:))
+            }
+            guard !requestedIds.isEmpty else {
+                sendJSON(connection, status: "400 Bad Request", payload: ["error": "请指定要删除的媒体文件"])
+                return
+            }
+
+            // Deduplicate while preserving order
+            var seenIds = Set<UUID>()
+            let uniqueIds = requestedIds.filter { seenIds.insert($0).inserted }
+            var targetItems: [MediaItem] = []
+            for uid in uniqueIds {
+                if let item = snap.item(id: uid) {
+                    targetItems.append(item)
+                }
+            }
+            guard !targetItems.isEmpty else {
+                sendJSON(connection, status: "404 Not Found", payload: ["error": "未找到对应的媒体文件"])
+                return
+            }
+
+            var accessBySource: [UUID: RemoteSourceAccess] = [:]
+            for item in targetItems {
+                if accessBySource[item.sourceId] == nil,
+                   let src = snap.source(for: item),
+                   let acc = buildRemoteAccess(for: src, isPrivate: isPriv) {
+                    accessBySource[item.sourceId] = acc
+                }
+            }
+
+            let targetIds = targetItems.map(\.id)
+            terminateTranscoders(itemIds: targetIds, isPrivate: isPriv)
+            SMBStreamingServer.shared.prepareForFileDeletion(itemIds: targetIds, isPrivate: isPriv)
+            SeekThumbnailService.shared.purgeItems(targetIds, isPrivate: isPriv)
+
+            let outcome = await Task.detached(priority: .userInitiated) { () -> (deleted: [UUID], failed: [[String: String]]) in
+                var deleted: [UUID] = []
+                var failed: [[String: String]] = []
+
+                for item in targetItems {
+                    if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                        failed.append(["id": item.id.uuidString, "title": item.title, "error": "隐私空间已锁定"])
+                        continue
+                    }
+                    guard let access = accessBySource[item.sourceId] else {
+                        failed.append(["id": item.id.uuidString, "title": item.title, "error": "找不到媒体库连接配置"])
+                        continue
+                    }
+                    do {
+                        try access.deleteFile(relativePath: item.relativePath, isPrivate: isPriv)
+                        // Immediately remove succeeded item from SQLite & caches before moving to the next item
+                        // so a mid-batch Private Space lock cannot leave already-deleted NAS files as DB ghosts!
+                        if privateGen == nil || PrivateSpaceManager.shared.isSessionValid(generation: privateGen!) {
+                            let removedThumbs = db.deleteItems(ids: [item.id])
+                            SubtitleService.purgeItemCache(itemId: item.id)
+                            for tp in removedThumbs {
+                                if isPriv {
+                                    PrivateThumbnailCache.shared.remove(forPath: tp)
+                                } else {
+                                    ThumbnailMemoryCache.shared.remove(for: tp)
+                                }
+                            }
+                            deleted.append(item.id)
+                        } else {
+                            failed.append(["id": item.id.uuidString, "title": item.title, "error": "隐私空间已锁定"])
+                        }
+                    } catch {
+                        failed.append(["id": item.id.uuidString, "title": item.title, "error": error.localizedDescription])
+                    }
+                }
+                return (deleted, failed)
+            }.value
+
+            if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私空间已锁定"])
+                return
+            }
+
+            if !outcome.deleted.isEmpty {
+                invalidateSnapshotCache(isPrivate: isPriv)
+                library?.applyExternalItemDeletion(ids: outcome.deleted, isPrivate: isPriv)
+            }
+
+            let payload: [String: Any] = [
+                "ok": outcome.failed.isEmpty,
+                "deletedIds": outcome.deleted.map(\.uuidString),
+                "failed": outcome.failed
+            ]
+            sendJSON(connection, status: "200 OK", payload: payload)
+            return
+        }
+
         if (method == "GET" || method == "HEAD") && segments.count == 2 && segments[0] == "direct" {
             let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
             if isPriv && privateGen == nil {
@@ -1619,6 +1734,7 @@ final class RemoteWebServer: ObservableObject {
                 }
                 self?.serveBrowserTranscodeFMP4(
                     method: method,
+                    itemId: itemId,
                     inputArg: inputSource,
                     isHTTPInput: isHTTPInput,
                     remuxVideoCopy: canRemuxVideo,
@@ -2349,6 +2465,7 @@ final class RemoteWebServer: ObservableObject {
 
     nonisolated private func serveBrowserTranscodeFMP4(
         method: String,
+        itemId: UUID,
         inputArg: String,
         isHTTPInput: Bool,
         remuxVideoCopy: Bool,
@@ -2455,7 +2572,7 @@ final class RemoteWebServer: ObservableObject {
         }
 
         let registry = isPrivate ? privateTranscoderRegistry : transcoderRegistry
-        registry.register(id: procId, process: process)
+        registry.register(id: procId, itemId: itemId, process: process)
 
         // Guard against Private Space lock racing with process launch before registry registration
         if isPrivate, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
@@ -2817,11 +2934,11 @@ private final class HTTPConnectionSessionRegistry: @unchecked Sendable {
 
 private final class RemoteProcessRegistry: @unchecked Sendable {
     private let lock = NSLock()
-    private var processes: [UUID: Process] = [:]
+    private var processes: [UUID: (itemId: UUID, process: Process)] = [:]
 
-    func register(id: UUID, process: Process) {
+    func register(id: UUID, itemId: UUID, process: Process) {
         lock.lock()
-        processes[id] = process
+        processes[id] = (itemId, process)
         lock.unlock()
     }
 
@@ -2834,12 +2951,26 @@ private final class RemoteProcessRegistry: @unchecked Sendable {
     func activeCount() -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return processes.values.filter(\.isRunning).count
+        return processes.values.filter { $0.process.isRunning }.count
+    }
+
+    func terminate(itemIds: Set<UUID>) {
+        guard !itemIds.isEmpty else { return }
+        var procs: [Process] = []
+        lock.lock()
+        for (id, entry) in processes where itemIds.contains(entry.itemId) {
+            procs.append(entry.process)
+            processes.removeValue(forKey: id)
+        }
+        lock.unlock()
+        for proc in procs where proc.isRunning {
+            proc.terminate()
+        }
     }
 
     func terminateAll() {
         lock.lock()
-        let procs = Array(processes.values)
+        let procs = processes.values.map(\.process)
         processes.removeAll()
         lock.unlock()
         for proc in procs where proc.isRunning {

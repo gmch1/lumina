@@ -122,7 +122,7 @@ final class SMBStreamingServer {
     private let registryLock = NSLock()
     private var targets: [UUID: StreamTarget] = [:]
     private var transcodeTelemetry: [UUID: TranscodeTelemetry] = [:]
-    private var activeTranscodeProcesses: [UUID: (process: Process, isPrivate: Bool)] = [:]
+    private var activeTranscodeProcesses: [UUID: (itemId: UUID, process: Process, isPrivate: Bool)] = [:]
     private let throughputLock = NSLock()
     private var recentBytesWindow: [(Date, Int)] = []
 
@@ -261,6 +261,36 @@ final class SMBStreamingServer {
             transcodeTelemetry.removeValue(forKey: id)
         }
         registryLock.unlock()
+    }
+
+    /// Terminates active transcoders for `itemIds`, unregisters targets, and releases pooled SMB/NFS handles
+    /// and RAM edge caches prior to remote file deletion so NAS servers do not reject `unlink` with busy errors.
+    func prepareForFileDeletion(itemIds: [UUID], isPrivate: Bool) {
+        let idSet = Set(itemIds)
+        var procsToStop: [Process] = []
+        registryLock.lock()
+        for id in itemIds {
+            targets.removeValue(forKey: id)
+            transcodeTelemetry.removeValue(forKey: id)
+        }
+        for (procId, entry) in activeTranscodeProcesses where idSet.contains(entry.itemId) {
+            procsToStop.append(entry.process)
+            activeTranscodeProcesses.removeValue(forKey: procId)
+        }
+        registryLock.unlock()
+
+        for proc in procsToStop where proc.isRunning {
+            proc.terminate()
+        }
+        if isPrivate {
+            privateEdgeCache.removeAllObjects()
+            purgePrivateSMBHandles()
+            purgePrivateNFSHandles()
+        } else {
+            normalEdgeCache.removeAllObjects()
+            purgeNormalSMBHandles()
+            purgeNormalNFSHandles()
+        }
     }
 
     func purgePrivateTargets() {
@@ -2391,7 +2421,7 @@ final class SMBStreamingServer {
         do {
             try process.run()
             registryLock.lock()
-            activeTranscodeProcesses[procId] = (process, isPrivateTarget)
+            activeTranscodeProcesses[procId] = (itemId, process, isPrivateTarget)
             registryLock.unlock()
         } catch {
             if !isPrivateTarget {

@@ -445,4 +445,53 @@ enum FTPClient {
         let len = min(Int(handle.fileSize), maxBytes)
         return try handle.pread(offset: 0, length: len)
     }
+
+    /// Permanently deletes a single file over FTP/FTPS via `CURLOPT_POSTQUOTE` (`DELE`).
+    static func deleteFile(_ config: FTPConfig, relativePath: String) throws {
+        let safeRel = try RemoteSourceAccess.validateRelativeFilePath(relativePath)
+        let parts = safeRel.split(separator: "/").map(String.init)
+        guard let fileName = parts.last, !fileName.isEmpty else {
+            throw FTPError.fileNotFound(relativePath)
+        }
+        let parentDir = parts.dropLast().joined(separator: "/")
+        let dirURL = buildURLString(config: config, relativePath: parentDir, isDirectory: true)
+        let curl = try makeEasyHandle(urlString: dirURL, config: config, timeoutSec: 25)
+        defer { curl_easy_cleanup(curl) }
+
+        // Heap-allocate error buffer so its address stays valid for the entire duration of `curl_easy_perform`!
+        let errBuf = UnsafeMutablePointer<CChar>.allocate(capacity: Int(CURL_ERROR_SIZE))
+        errBuf.initialize(repeating: 0, count: Int(CURL_ERROR_SIZE))
+        defer {
+            lumina_curl_setopt_ptr(curl, CURLOPT_ERRORBUFFER, nil)
+            errBuf.deallocate()
+        }
+        lumina_curl_setopt_ptr(curl, CURLOPT_ERRORBUFFER, errBuf)
+
+        // Discard body output (no stdout leak) and capture FTP control replies to distinguish 550 not-found vs denied
+        let replyBox = CurlBufferBox()
+        let replyPtr = Unmanaged.passUnretained(replyBox).toOpaque()
+        lumina_curl_setopt_writefn(curl, luminaCurlDiscardCallback)
+        lumina_curl_setopt_headerfn(curl, luminaCurlBufferWriteCallback)
+        lumina_curl_setopt_ptr(curl, CURLOPT_HEADERDATA, replyPtr)
+        lumina_curl_setopt_long(curl, CURLOPT_NOBODY, 1)
+
+        var quoteList: UnsafeMutablePointer<curl_slist>?
+        let cmd = "DELE \(fileName)"
+        quoteList = cmd.withCString { curl_slist_append(quoteList, $0) }
+        defer { if let q = quoteList { curl_slist_free_all(q) } }
+        lumina_curl_setopt_slist(curl, CURLOPT_POSTQUOTE, quoteList)
+
+        let rc = curl_easy_perform(curl)
+        if rc == CURLE_OK { return }
+
+        let errDetail = String(cString: errBuf)
+        let replyText = String(data: replyBox.data, encoding: .utf8) ?? String(data: replyBox.data, encoding: .isoLatin1) ?? ""
+        let combinedLower = "\(errDetail)\n\(replyText)".lowercased()
+        // FTP 550 "No such file" -> treat as already deleted; 550 permission denied -> surface error
+        if (combinedLower.contains("no such file") || combinedLower.contains("not found") || combinedLower.contains("does not exist"))
+            && !combinedLower.contains("denied") && !combinedLower.contains("permission") {
+            return
+        }
+        throw FTPError.requestFailed(Int(rc.rawValue), errDetail.isEmpty ? errorMessage(rc) : errDetail)
+    }
 }

@@ -5,6 +5,7 @@ struct MediaDetailView: View {
     let source: MediaSource?
     let onPlay: (Bool) -> Void
     let onToggleWatched: () -> Void
+    var onDelete: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var confirmPlayIncomplete = false
@@ -113,6 +114,22 @@ struct MediaDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .pointingHandCursor()
+
+                    if let onDelete {
+                        Spacer(minLength: 4)
+                        Button(action: onDelete) {
+                            Label("删除", systemImage: "trash")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.40))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(Color.red.opacity(0.14), in: Capsule())
+                                .overlay(Capsule().stroke(Color.red.opacity(0.28), lineWidth: 0.8))
+                        }
+                        .buttonStyle(.plain)
+                        .pointingHandCursor()
+                        .help("从磁盘或 NAS 删除该媒体文件")
+                    }
                 }
                 .confirmationDialog(
                     "该视频可能尚未下载完成",

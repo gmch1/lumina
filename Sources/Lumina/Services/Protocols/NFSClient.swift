@@ -31,6 +31,7 @@ enum NFSError: LocalizedError {
     case openDirFailed(String, String)
     case openFileFailed(String, String)
     case readFailed(String)
+    case deleteFailed(String, String)
 
     var errorDescription: String? {
         switch self {
@@ -45,6 +46,8 @@ enum NFSError: LocalizedError {
             return ProtocolErrorTranslator.translateNFS(msg, context: "打开 NFS 文件失败 (\(path))")
         case .readFailed(let msg):
             return ProtocolErrorTranslator.translateNFS(msg, context: "读取 NFS 数据失败")
+        case .deleteFailed(let path, let msg):
+            return ProtocolErrorTranslator.translateNFS(msg, context: "删除 NFS 文件失败 (\(path))")
         }
     }
 }
@@ -518,5 +521,27 @@ enum NFSClient {
         defer { handle.close() }
         let len = min(Int(handle.fileSize), maxBytes)
         return try handle.pread(offset: 0, length: len)
+    }
+
+    /// Permanently deletes a single file over NFSv3/v4 (`nfs_unlink`, idempotent on `ENOENT`).
+    static func deleteFile(_ config: NFSConfig, relativePath: String) throws {
+        let safeRel = try RemoteSourceAccess.validateRelativeFilePath(relativePath)
+        let nfs = try connect(config)
+        defer {
+            nfs_umount(nfs)
+            nfs_destroy_context(nfs)
+        }
+        let fullPath = normalizeNFSPath(subpath: config.subpath, relativePath: safeRel)
+        guard fullPath != "/" else {
+            throw NFSError.deleteFailed(relativePath, "文件路径无效")
+        }
+        let rc = nfs_unlink(nfs, fullPath)
+        if rc == 0 || rc == -ENOENT { return }
+        let msg = lastError(nfs)
+        let lower = msg.lowercased()
+        if lower.contains("no such file") || lower.contains("nfs3err_noent") || lower.contains("nfs4err_noent") {
+            return
+        }
+        throw NFSError.deleteFailed(fullPath, msg)
     }
 }

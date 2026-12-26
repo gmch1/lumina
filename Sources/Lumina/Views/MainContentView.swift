@@ -57,9 +57,10 @@ struct MainContentView: View {
                     )
                     .ignoresSafeArea()
 
-                    if let series = selectedSeries {
+                    if let series = selectedSeries,
+                       let liveSeries = library.seriesGroups.first(where: { $0.id == series.id }) {
                         SeriesDetailView(
-                            series: refreshedSeries(series),
+                            series: liveSeries,
                             onBack: { selectedSeries = nil },
                             onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
                             onInspect: { inspectedItem = $0 }
@@ -109,8 +110,23 @@ struct MainContentView: View {
                     },
                     onToggleWatched: {
                         library.toggleWatched(item: item)
+                    },
+                    onDelete: {
+                        let target = refreshedItem(item)
+                        let wasPrivate = library.isPrivateMode
+                        let gen: UInt64? = wasPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+                        inspectedItem = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            guard library.isPrivateMode == wasPrivate else { return }
+                            if let gen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { return }
+                            library.requestDeleteMedia(items: [target])
+                        }
                     }
                 )
+            }
+            .sheet(item: $library.pendingDeleteRequest) { req in
+                DeleteMediaSheet(request: req)
+                    .environmentObject(library)
             }
 
             // Full-bleed Photo Lightbox for Home Photos
@@ -118,7 +134,23 @@ struct MainContentView: View {
                 PhotoLightboxView(
                     photos: lightbox.photos,
                     currentIndex: lightbox.index,
-                    onClose: { activePhotoLightbox = nil }
+                    onClose: { activePhotoLightbox = nil },
+                    onDeletePhoto: { deletedPhoto in
+                        library.requestDeleteMedia(
+                            items: [deletedPhoto],
+                            title: "删除照片「\(deletedPhoto.title)」"
+                        ) { deletedIds in
+                            let delSet = Set(deletedIds)
+                            if let cur = activePhotoLightbox {
+                                let remaining = cur.photos.filter { !delSet.contains($0.id) }
+                                if remaining.isEmpty {
+                                    activePhotoLightbox = nil
+                                } else {
+                                    activePhotoLightbox = (remaining, min(cur.index, remaining.count - 1))
+                                }
+                            }
+                        }
+                    }
                 )
                 .environmentObject(library)
                 .transition(.opacity.animation(.easeInOut(duration: 0.2)))
@@ -145,6 +177,26 @@ struct MainContentView: View {
         }
         .onChange(of: selection) { _, _ in
             selectedSeries = nil
+        }
+        .onChange(of: library.items.map(\.id)) { _, liveIds in
+            let idSet = Set(liveIds)
+            if let cur = selectedSeries, !library.seriesGroups.contains(where: { $0.id == cur.id }) {
+                selectedSeries = nil
+            }
+            if let insp = inspectedItem, !idSet.contains(insp.id) {
+                inspectedItem = nil
+            }
+            if let play = activePlaybackItem, !idSet.contains(play.id) {
+                activePlaybackItem = nil
+            }
+            if let lb = activePhotoLightbox {
+                let remaining = lb.photos.filter { idSet.contains($0.id) }
+                if remaining.isEmpty {
+                    activePhotoLightbox = nil
+                } else if remaining.count != lb.photos.count {
+                    activePhotoLightbox = (remaining, min(lb.index, remaining.count - 1))
+                }
+            }
         }
         .onChange(of: library.isPrivateMode) { wasPrivate, nowPrivate in
             if wasPrivate && !nowPrivate {
@@ -733,6 +785,15 @@ struct MainContentView: View {
                                     }
                                     .contentShape(Rectangle())
                                     .pointingHandCursor()
+                                    .contextMenu {
+                                        Button("查看原图", systemImage: "photo") {
+                                            activePhotoLightbox = (photos, idx)
+                                        }
+                                        Divider()
+                                        Button("删除文件...", systemImage: "trash", role: .destructive) {
+                                            library.requestDeleteMedia(items: [photo], title: "删除照片「\(photo.title)」")
+                                        }
+                                    }
                                     .onTapGesture {
                                         activePhotoLightbox = (photos, idx)
                                     }

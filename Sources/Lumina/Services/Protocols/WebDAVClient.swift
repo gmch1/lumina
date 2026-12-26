@@ -656,6 +656,22 @@ enum WebDAVClient {
         return try handle.pread(offset: 0, length: len)
     }
 
+    /// Permanently deletes a single file over WebDAV (`DELETE`, idempotent on HTTP 404).
+    static func deleteFile(_ config: WebDAVConfig, relativePath: String, isPrivate: Bool = false) throws {
+        let safeRel = try RemoteSourceAccess.validateRelativeFilePath(relativePath)
+        let url = try buildURL(config: config, relativePath: safeRel, isDirectory: false)
+        let session = WebDAVSessionPool.shared.session(for: config, isPrivate: isPrivate)
+        let req = makeRequest(url: url, method: "DELETE", config: config)
+        let (_, http) = try performSync(session: session, request: req)
+        if (200..<300).contains(http.statusCode) || http.statusCode == 404 {
+            return
+        }
+        if http.statusCode == 423 {
+            throw WebDAVError.networkError("文件已被 NAS 锁定，暂时无法删除（HTTP 423）")
+        }
+        throw WebDAVError.httpError(http.statusCode, HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
+    }
+
     private static func extractDecodedPath(from href: String) -> String {
         let rawPath: String
         if let u = URL(string: href), u.scheme != nil {

@@ -48,6 +48,7 @@ enum SMBError: LocalizedError {
     case openDirFailed(String, String)
     case openFileFailed(String, String)
     case readFailed(String)
+    case deleteFailed(String, String)
 
     var errorDescription: String? {
         switch self {
@@ -62,6 +63,8 @@ enum SMBError: LocalizedError {
             return ProtocolErrorTranslator.translateSMB(msg, context: "打开文件失败 (\(path))")
         case .readFailed(let msg):
             return ProtocolErrorTranslator.translateSMB(msg, context: "读取 SMB 数据失败")
+        case .deleteFailed(let path, let msg):
+            return ProtocolErrorTranslator.translateSMB(msg, context: "删除 SMB 文件失败 (\(path))")
         }
     }
 }
@@ -683,5 +686,33 @@ enum SMBClient {
         defer { handle.close() }
         let len = min(Int(handle.fileSize), maxBytes)
         return try handle.pread(offset: 0, length: len)
+    }
+
+    /// Permanently deletes a single file on the SMB2/3 share (idempotent if already missing).
+    static func deleteFile(_ config: SMBConfig, relativePath: String) throws {
+        let safeRel = try RemoteSourceAccess.validateRelativeFilePath(relativePath)
+        let smb = try connect(config)
+        defer {
+            smb2_disconnect_share(smb)
+            smb2_destroy_context(smb)
+        }
+        let smbPath = normalizeSharePath(subpath: config.subpath, relativePath: safeRel)
+        guard !smbPath.isEmpty else {
+            throw SMBError.deleteFailed(relativePath, "文件路径无效")
+        }
+        let rc = smb2_unlink(smb, smbPath)
+        if rc == 0 { return }
+        let errMsg = lastError(smb)
+        let lower = errMsg.lowercased()
+        // Treat already-deleted file as success so orphan library entries clean up cleanly
+        if rc == -ENOENT
+            || lower.contains("status_object_name_not_found")
+            || lower.contains("status_object_path_not_found")
+            || lower.contains("0xc0000034")
+            || lower.contains("0xc000003a")
+            || lower.contains("no such file") {
+            return
+        }
+        throw SMBError.deleteFailed(smbPath, errMsg)
     }
 }
