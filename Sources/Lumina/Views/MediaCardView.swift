@@ -300,9 +300,16 @@ struct MediaCardView: View {
                 }
             }
             Button("查看详情", systemImage: "info.circle", action: onInspect)
-            if let onToggleWatched {
+            if item.isInProgress || onToggleWatched != nil {
                 Divider()
-                Button(item.isWatched ? "标为未看" : "标为已看", systemImage: item.isWatched ? "eye.slash" : "checkmark.circle", action: onToggleWatched)
+                if item.isInProgress {
+                    Button("移出继续观看", systemImage: "minus.circle") {
+                        library.resetPlaybackProgress(item: item)
+                    }
+                }
+                if let onToggleWatched {
+                    Button(item.isWatched ? "标为未看" : "标为已看", systemImage: item.isWatched ? "eye.slash" : "checkmark.circle", action: onToggleWatched)
+                }
             }
             Divider()
             Button("删除文件...", systemImage: "trash", role: .destructive) {

@@ -17,6 +17,7 @@ struct PhotoLightboxView: View {
     @State private var dragBaseOffset: CGSize = .zero
     @State private var isDraggingPan = false
     @State private var pinchBaseZoom: CGFloat? = nil
+    @State private var canvasSize: CGSize = .zero
     @State private var keyMonitor: Any?
 
     private var currentItem: MediaItem? {
@@ -38,7 +39,7 @@ struct PhotoLightboxView: View {
                         .offset(panOffset)
                         .contentShape(Rectangle())
                         .gesture(
-                            DragGesture()
+                            DragGesture(coordinateSpace: .named("photoCanvas"))
                                 .onChanged { val in
                                     guard zoomScale > 1.01 else { return }
                                     if !isDraggingPan {
@@ -49,7 +50,7 @@ struct PhotoLightboxView: View {
                                         width: dragBaseOffset.width + val.translation.width,
                                         height: dragBaseOffset.height + val.translation.height
                                     )
-                                    panOffset = clampedPanOffset(raw, in: geo.size, scale: zoomScale)
+                                    panOffset = clampedPanOffset(raw, in: geo.size, imageSize: fullImage.size, scale: zoomScale)
                                 }
                                 .onEnded { _ in
                                     isDraggingPan = false
@@ -62,7 +63,7 @@ struct PhotoLightboxView: View {
                                     if pinchBaseZoom == nil { pinchBaseZoom = zoomScale }
                                     let next = min(4.0, max(1.0, base * mag))
                                     zoomScale = next
-                                    panOffset = next <= 1.01 ? .zero : clampedPanOffset(panOffset, in: geo.size, scale: next)
+                                    panOffset = next <= 1.01 ? .zero : clampedPanOffset(panOffset, in: geo.size, imageSize: fullImage.size, scale: next)
                                 }
                                 .onEnded { _ in
                                     pinchBaseZoom = nil
@@ -84,7 +85,15 @@ struct PhotoLightboxView: View {
                                 }
                             }
                         }
+                        .onAppear { canvasSize = geo.size }
+                        .onChange(of: geo.size) { _, newSize in
+                            canvasSize = newSize
+                            if zoomScale > 1.01 {
+                                panOffset = clampedPanOffset(panOffset, in: newSize, imageSize: fullImage.size, scale: zoomScale)
+                            }
+                        }
                 }
+                .coordinateSpace(name: "photoCanvas")
                 .padding(.vertical, 64)
                 .clipped()
             } else if isLoading {
@@ -173,7 +182,11 @@ struct PhotoLightboxView: View {
                         Button {
                             withAnimation(.spring(response: 0.22)) {
                                 zoomScale = max(1.0, zoomScale - 0.5)
-                                if zoomScale <= 1.01 { panOffset = .zero }
+                                if zoomScale <= 1.01 {
+                                    panOffset = .zero
+                                } else if let img = fullImage, canvasSize.width > 0 && canvasSize.height > 0 {
+                                    panOffset = clampedPanOffset(panOffset, in: canvasSize, imageSize: img.size, scale: zoomScale)
+                                }
                             }
                         } label: {
                             Image(systemName: "minus.magnifyingglass")
@@ -260,9 +273,17 @@ struct PhotoLightboxView: View {
         currentIndex = next
     }
 
-    private func clampedPanOffset(_ proposed: CGSize, in containerSize: CGSize, scale: CGFloat) -> CGSize {
-        let maxX = max(0, containerSize.width * (scale - 1) / 2)
-        let maxY = max(0, containerSize.height * (scale - 1) / 2)
+    private func clampedPanOffset(_ proposed: CGSize, in containerSize: CGSize, imageSize: CGSize, scale: CGFloat) -> CGSize {
+        guard containerSize.width > 0, containerSize.height > 0,
+              imageSize.width > 0, imageSize.height > 0 else {
+            return .zero
+        }
+        // Compute exact aspect-fitted image rect inside `containerSize` so portrait/panorama images never pan into black bars
+        let fitScale = min(containerSize.width / imageSize.width, containerSize.height / imageSize.height)
+        let fittedW = imageSize.width * fitScale * scale
+        let fittedH = imageSize.height * fitScale * scale
+        let maxX = max(0, (fittedW - containerSize.width) / 2)
+        let maxY = max(0, (fittedH - containerSize.height) / 2)
         return CGSize(
             width: min(maxX, max(-maxX, proposed.width)),
             height: min(maxY, max(-maxY, proposed.height))

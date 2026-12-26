@@ -1329,6 +1329,19 @@ final class LibraryManager: ObservableObject {
         applyExternalPlaybackProgress(itemId: item.id, position: newPos, duration: nil, isWatched: newWatched, playedAt: now)
     }
 
+    /// Resets a single item's playback progress without marking it watched (cleanly removes it from Continue Watching).
+    func resetPlaybackProgress(item: MediaItem) {
+        let now = Date()
+        activeDatabase.updatePlaybackProgress(
+            itemId: item.id,
+            position: 0,
+            duration: nil,
+            isWatched: false,
+            playedAt: now
+        )
+        applyExternalPlaybackProgress(itemId: item.id, position: 0, duration: nil, isWatched: false, playedAt: now)
+    }
+
     func nextEpisode(after item: MediaItem) -> MediaItem? {
         guard item.mediaKind == .episode, let key = item.seriesKey,
               let group = seriesGroups.first(where: { $0.id == key }) else {
@@ -1338,11 +1351,11 @@ final class LibraryManager: ObservableObject {
             ($0.seasonNumber ?? 1, $0.episodeNumber ?? 0, $0.fileName) <
             ($1.seasonNumber ?? 1, $1.episodeNumber ?? 0, $1.fileName)
         }
-        guard let idx = ordered.firstIndex(where: { $0.id == item.id }),
-              idx + 1 < ordered.count else {
+        guard let idx = ordered.firstIndex(where: { $0.id == item.id }) else {
             return nil
         }
-        return ordered[idx + 1]
+        // Skip incomplete / temp-downloading episodes so Up Next & Next Episode never auto-crash into broken files
+        return ordered[(idx + 1)...].first(where: { !$0.isIncompleteDownload })
     }
 
     private func restoreLocalBookmarks() {

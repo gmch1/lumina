@@ -329,8 +329,27 @@
     color: #fff;
     font-size: var(--fs-sub);
     width: 100%;
+    min-width: 0;
   }
+  .search-box input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
   .search-box input::placeholder { color: var(--muted); }
+  .search-clear-btn {
+    display: none;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(255,255,255,0.16);
+    color: rgba(255,255,255,0.85);
+    font-size: 10px;
+    line-height: 1;
+    place-items: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    padding: 0;
+  }
+  .search-clear-btn.show { display: grid; }
+  .search-clear-btn:hover { background: rgba(255,255,255,0.28); color: #fff; }
   .icon-btn {
     width: var(--btn-icon);
     height: var(--btn-icon);
@@ -1390,18 +1409,20 @@
     .toast-bar { bottom: calc(70px + env(safe-area-inset-bottom)); max-width: calc(100vw - 32px); }
   }
 
-  /* Compact Phone Layout (<= 540px) */
-  @media (max-width: 540px) {
+  /* Compact Phone Layout (<= 640px) */
+  @media (max-width: 640px) {
     .topbar { gap: 6px; padding: env(safe-area-inset-top) 12px 0; }
-    .page-title { font-size: 15.5px; }
+    .page-title { font-size: 15.5px; overflow: hidden; }
     .back-btn { padding: 5px 10px; font-size: 12px; }
-    .search-box { width: 112px; transition: width 0.2s ease; }
-    .search-box:focus-within { width: 168px; }
+    .search-box { width: 112px; padding: 0 9px; gap: 5px; transition: width 0.2s ease; flex-shrink: 0; }
+    .search-box:focus-within { width: 152px; }
     .search-box input { font-size: 13px; }
-    .icon-btn { width: 32px; height: 32px; }
-    .add-lib-btn { width: 32px; height: 32px; padding: 0; justify-content: center; }
-    .add-lib-btn span { display: none; }
-    .lock-pill { height: 32px; padding: 0 10px; font-size: 11.5px; }
+    .icon-btn { width: 32px; height: 32px; flex-shrink: 0; }
+    /* Keep mobile topbar clean on 375px phones; add/scrape/refresh remain accessible in drawer & page toolbars */
+    #scrapeBtn, #refreshBtn, #addSourceTopBtn { display: none; }
+    .console-trigger-btn.busy { padding: 0; width: 32px; justify-content: center; }
+    .console-trigger-btn.busy .console-trigger-label { display: none; }
+    .lock-pill { height: 32px; padding: 0 9px; font-size: 11.5px; flex-shrink: 0; }
     .add-source-card { padding: 16px; border-radius: 14px; }
     .as-row-2 { flex-direction: column; gap: 8px; }
     .nav-item .src-more-btn { opacity: 0.85; }
@@ -1432,15 +1453,18 @@
     .play-circle { width: 38px; height: 38px; }
     .play-circle svg { width: 16px; height: 16px; }
     .season-tab { padding: 6px 12px; font-size: 12px; }
+    .player-hud-top { padding: calc(10px + env(safe-area-inset-top)) 12px 22px; gap: 6px; }
+    .player-title-wrap { flex: 1 1 120px; min-width: 0; }
     .player-title { font-size: 14px; }
     .player-subtitle { display: none; }
-    .hud-select { padding: 5px 8px; font-size: 11px; }
+    .hud-select { max-width: 96px; padding: 4px 7px; font-size: 11px; text-overflow: ellipsis; }
     .vol-wrap { display: none; }
     .ctrl-icon-btn { width: 34px; height: 34px; }
     .time-label { font-size: 11.5px; margin-left: 4px; }
     .seekbar-preview { width: 144px; height: 81px; }
     .lightbox { padding: 16px; }
     .lightbox-bar { top: calc(14px + env(safe-area-inset-top)); left: 14px; right: 14px; }
+    .lightbox-nav-btn { display: none; }
   }
 
   /* Card Quick Action Menu & Media Details Modal */
@@ -1941,3 +1965,6 @@
   .lightbox-nav-btn.prev { left: 20px; }
   .lightbox-nav-btn.next { right: 20px; }
   .lightbox-nav-btn.hidden { display: none; }
+  @media (hover: none) and (pointer: coarse) {
+    .lightbox-nav-btn { display: none; }
+  }

@@ -328,6 +328,7 @@
       renderSourceSidebar();
       if (applyRoute) {
         applyRouteFromLocation(false);
+        refreshConsole(true, false);
       } else {
         renderMain();
         syncDocumentTitle();
@@ -375,6 +376,7 @@
         state.selectedSeries = null;
         state.search = '';
         $('searchInput').value = '';
+        syncSearchClearButton();
         closeMobileDrawer();
         pushRoute(buildCurrentBrowsePath());
         updateNavHighlight();
@@ -561,7 +563,7 @@
       });
       if (!res.ok) throw new Error();
       showToast('已开始刮削');
-      refreshConsole(true);
+      refreshConsole(true, true);
       setTimeout(() => loadAll(false), 1800);
       setTimeout(() => loadAll(false), 5000);
     } catch {
@@ -928,11 +930,15 @@
   }
 
   function openCardMenu(item, anchorEl) {
+    closeFolderMenu();
+    closeSourceMenu();
+    closeConsolePopover();
     cardMenuItem = item;
     const menu = $('cardMenu');
     if (!menu) return;
     const isPhoto = item.mediaKind === 'photo';
     $('cmPlayStartBtn').style.display = (isPhoto || item.isTempDownload) ? 'none' : '';
+    $('cmResetProgressBtn').style.display = (!isPhoto && item.isInProgress) ? '' : 'none';
     $('cmToggleWatchedBtn').style.display = isPhoto ? 'none' : '';
     $('cmToggleWatchedBtn').textContent = item.isWatched ? '标为未看' : '标为已看';
     $('cmDetailsBtn').style.display = isPhoto ? 'none' : '';
@@ -944,6 +950,19 @@
     const top = (r.bottom + mh + 8 > window.innerHeight) ? Math.max(8, r.top - mh - 6) : (r.bottom + 6);
     menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
+  }
+
+  async function resetProgressItem(item) {
+    if (!item) return;
+    const url = state.isPrivate ? `/api/private/items/${item.id}/reset-progress` : `/api/items/${item.id}/reset-progress`;
+    try {
+      const res = await fetch(url, { method: 'POST', headers: apiHeaders() });
+      if (!res.ok) throw new Error();
+      showToast('已移出继续观看');
+      await loadAll(false);
+    } catch {
+      showToast('操作失败，请重试', true);
+    }
   }
 
   async function toggleWatchedItem(item) {
@@ -981,6 +1000,8 @@
       playBtn.disabled = !!item.isTempDownload;
       playBtn.textContent = item.isTempDownload ? '文件下载中' : (item.isInProgress ? '继续播放' : '立即播放');
     }
+    const resetBtn = $('infoResetProgressBtn');
+    if (resetBtn) resetBtn.style.display = item.isInProgress ? '' : 'none';
     $('infoToggleWatchedBtn').textContent = item.isWatched ? '标为未看' : '标为已看';
     $('infoModal').classList.add('open');
   }
@@ -990,12 +1011,14 @@
   }
 
   $('cmPlayStartBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) requestPlayItem(it, true); };
+  $('cmResetProgressBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) resetProgressItem(it); };
   $('cmToggleWatchedBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) toggleWatchedItem(it); };
   $('cmDetailsBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) openInfoModal(it); };
   $('cmDeleteBtn').onclick = () => { const it = cardMenuItem; closeCardMenu(); if (it) openDeleteModal([it]); };
   $('infoCloseBtn').onclick = closeInfoModal;
   $('infoModal').onclick = (e) => { if (e.target === $('infoModal')) closeInfoModal(); };
   $('infoPlayBtn').onclick = () => { const it = infoModalItem; closeInfoModal(); if (it) requestPlayItem(it, false); };
+  $('infoResetProgressBtn').onclick = async () => { const it = infoModalItem; closeInfoModal(); if (it) await resetProgressItem(it); };
   $('infoToggleWatchedBtn').onclick = async () => { const it = infoModalItem; closeInfoModal(); if (it) await toggleWatchedItem(it); };
   $('infoDeleteBtn').onclick = () => { const it = infoModalItem; closeInfoModal(); if (it) openDeleteModal([it]); };
 
@@ -1140,6 +1163,8 @@
 
   function openFolderMenu(entry, anchorEl) {
     closeCardMenu();
+    closeSourceMenu();
+    closeConsolePopover();
     folderMenuTarget = entry;
     const menu = $('folderMenu');
     if (!menu) return;
@@ -1197,9 +1222,12 @@
 
   // --- Lightweight Web Console (On-Demand Memory Telemetry & Task Queue) ---
   let consolePollTimer = null;
+  let consoleRetryTimer = null;
   let consoleOpen = false;
 
   function closeConsolePopover() {
+    clearTimeout(consoleRetryTimer);
+    consoleRetryTimer = null;
     if (!consoleOpen) return;
     consoleOpen = false;
     $('consolePopover')?.classList.remove('open');
@@ -1207,7 +1235,7 @@
     consolePollTimer = null;
   }
 
-  async function refreshConsole(trackUntilIdle = false) {
+  async function refreshConsole(trackUntilIdle = false, retryIfIdle = false) {
     const endpoint = state.isPrivate ? '/api/private/console' : '/api/console';
     try {
       const res = await fetch(endpoint, { headers: apiHeaders() });
@@ -1215,6 +1243,8 @@
       const data = await res.json();
       renderConsole(data);
       if (trackUntilIdle && data.hasActiveTasks && !consolePollTimer) {
+        clearTimeout(consoleRetryTimer);
+        consoleRetryTimer = null;
         consolePollTimer = setInterval(async () => {
           const r = await fetch(endpoint, { headers: apiHeaders() }).catch(() => null);
           if (!r || !r.ok) return;
@@ -1226,6 +1256,12 @@
             loadAll(false);
           }
         }, 1500);
+      } else if (trackUntilIdle && retryIfIdle && !data.hasActiveTasks) {
+        clearTimeout(consoleRetryTimer);
+        consoleRetryTimer = setTimeout(() => {
+          consoleRetryTimer = null;
+          refreshConsole(true, false);
+        }, 900);
       }
     } catch {}
   }
@@ -1311,6 +1347,9 @@
 
   $('consoleBtn').onclick = (e) => {
     e.stopPropagation();
+    closeCardMenu();
+    closeFolderMenu();
+    closeSourceMenu();
     if (consoleOpen) {
       closeConsolePopover();
     } else {
@@ -1341,18 +1380,27 @@
     sourceMenuTarget = null;
   }
   function openSourceMenu(src, anchorEl) {
+    closeCardMenu();
+    closeFolderMenu();
+    closeConsolePopover();
     sourceMenuTarget = src;
     const menu = $('sourceMenu');
     if (!menu) return;
     menu.classList.add('open');
     const r = anchorEl.getBoundingClientRect();
-    const mw = menu.offsetWidth || 144;
-    const mh = menu.offsetHeight || 86;
+    const mw = menu.offsetWidth || 156;
+    const mh = menu.offsetHeight || 176;
     const left = Math.max(8, Math.min(window.innerWidth - mw - 8, r.right - mw));
     const top = (r.bottom + mh + 8 > window.innerHeight) ? Math.max(8, r.top - mh - 6) : (r.bottom + 4);
     menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
   }
+
+  $('smEditBtn').onclick = () => {
+    const src = sourceMenuTarget;
+    closeSourceMenu();
+    if (src) openEditSourceModal(src);
+  };
 
   $('smRenameBtn').onclick = async () => {
     const src = sourceMenuTarget;
@@ -1392,6 +1440,7 @@
       const res = await fetch(`${prefix}/sources/${src.id}/scan`, { method: 'POST', headers: apiHeaders() });
       if (!res.ok) throw new Error();
       showToast(`已开始刷新「${src.name}」`);
+      refreshConsole(true, true);
       setTimeout(() => loadAll(false), 1200);
     } catch {
       showToast('刷新失败，请检查 Mac 服务', true);
@@ -1422,6 +1471,8 @@
   const addSrcState = {
     kind: 'smb',
     contentType: 'mixed',
+    editingSourceId: null,
+    editingHasPassword: false,
     busy: false
   };
 
@@ -1487,7 +1538,9 @@
       $('asInsecureWrap').style.display = (k === 'ftps' || $('asUseTls').checked) ? 'inline-flex' : 'none';
       $('asAuthRow').style.display = (k === 'nfs') ? 'none' : 'flex';
       $('asUsername').placeholder = (k === 'smb') ? '留空则访客登录' : '留空则匿名';
-      $('asPassword').placeholder = '输入密码';
+      $('asPassword').placeholder = (addSrcState.editingSourceId && addSrcState.editingHasPassword)
+        ? '留空则保持原密码不变'
+        : '输入密码';
     }
     updateAddSourcePreview();
   }
@@ -1563,6 +1616,8 @@
     closeMobileDrawer();
     addSrcState.kind = 'smb';
     addSrcState.contentType = 'mixed';
+    addSrcState.editingSourceId = null;
+    addSrcState.editingHasPassword = false;
     addSrcState.busy = false;
     $('asModalTitle').textContent = state.isPrivate ? '添加隐私媒体库' : '添加媒体库';
     $('asPrivBadge').style.display = state.isPrivate ? 'inline-block' : 'none';
@@ -1581,6 +1636,38 @@
     $('asSubmitBtn').disabled = false;
     $('asSubmitBtn').textContent = '连接并添加';
     $('asTypeBar').querySelectorAll('.proto-tab').forEach(b => b.classList.toggle('active', b.dataset.ctype === 'mixed'));
+    updateAddSourceFormUI();
+    $('addSourceModal').classList.add('open');
+  }
+
+  function openEditSourceModal(src) {
+    if (!src) return;
+    closeMobileDrawer();
+    const kindRaw = src.kindRaw || 'smb';
+    const ctype = src.contentType || 'mixed';
+    addSrcState.kind = kindRaw;
+    addSrcState.contentType = ctype;
+    addSrcState.editingSourceId = src.id;
+    addSrcState.editingHasPassword = !!src.hasPassword;
+    addSrcState.busy = false;
+    $('asModalTitle').textContent = state.isPrivate ? '编辑隐私媒体库' : '编辑媒体库';
+    $('asPrivBadge').style.display = state.isPrivate ? 'inline-block' : 'none';
+    $('asQuickUrl').value = '';
+    $('asHost').value = src.host || '';
+    const useTls = kindRaw === 'ftps' ? true : !!src.useTLS;
+    $('asUseTls').checked = useTls;
+    $('asAllowInsecure').checked = src.allowInsecureTLS !== false;
+    $('asPort').value = String(src.port > 0 ? src.port : defaultPortForProto(kindRaw, useTls));
+    $('asShare').value = src.share || '';
+    $('asSubpath').value = src.subpath || '';
+    $('asUsername').value = src.username || '';
+    $('asPassword').value = '';
+    $('asLocalPath').value = src.localPath || '';
+    $('asDisplayName').value = src.name || '';
+    $('asError').style.display = 'none';
+    $('asSubmitBtn').disabled = false;
+    $('asSubmitBtn').textContent = '保存修改';
+    $('asTypeBar').querySelectorAll('.proto-tab').forEach(b => b.classList.toggle('active', b.dataset.ctype === ctype));
     updateAddSourceFormUI();
     $('addSourceModal').classList.add('open');
   }
@@ -1687,12 +1774,14 @@
       }
     }
 
+    const isEdit = !!addSrcState.editingSourceId;
     addSrcState.busy = true;
     $('asError').style.display = 'none';
     $('asSubmitBtn').disabled = true;
-    $('asSubmitBtn').textContent = '正在连接并扫描...';
+    $('asSubmitBtn').textContent = isEdit ? '正在保存...' : '正在连接并扫描...';
 
-    const endpoint = state.isPrivate ? '/api/private/sources' : '/api/sources';
+    const prefix = state.isPrivate ? '/api/private' : '/api';
+    const endpoint = isEdit ? `${prefix}/sources/${addSrcState.editingSourceId}/update` : `${prefix}/sources`;
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -1701,12 +1790,16 @@
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) {
-        $('asError').textContent = d.error || `添加失败（HTTP ${res.status}）`;
+        $('asError').textContent = d.error || `${isEdit ? '保存' : '添加'}失败（HTTP ${res.status}）`;
         $('asError').style.display = 'block';
       } else {
         addSrcState.busy = false;
+        addSrcState.editingSourceId = null;
         $('addSourceModal').classList.remove('open');
-        showToast(`已添加「${d.name || '媒体库'}」，共索引 ${d.itemCount ?? 0} 个文件`);
+        showToast(isEdit
+          ? `已保存「${d.name || '媒体库'}」`
+          : `已添加「${d.name || '媒体库'}」，共索引 ${d.itemCount ?? 0} 个文件`);
+        refreshConsole(true, true);
         await loadAll(false);
         // Follow-up refresh to display newly generated background thumbnails
         setTimeout(() => loadAll(false), 3500);
@@ -1718,7 +1811,7 @@
     } finally {
       addSrcState.busy = false;
       $('asSubmitBtn').disabled = false;
-      $('asSubmitBtn').textContent = '连接并添加';
+      $('asSubmitBtn').textContent = addSrcState.editingSourceId ? '保存修改' : '连接并添加';
     }
   };
 
@@ -1864,6 +1957,23 @@
   $('closeLightboxBtn').onclick = closePhotoLightbox;
   $('lightboxPrevBtn').onclick = () => stepPhotoLightbox(-1);
   $('lightboxNextBtn').onclick = () => stepPhotoLightbox(1);
+  let lbTouchStartX = null;
+  let lbTouchStartY = null;
+  $('lightbox').addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1) return;
+    lbTouchStartX = e.touches[0].clientX;
+    lbTouchStartY = e.touches[0].clientY;
+  }, { passive: true });
+  $('lightbox').addEventListener('touchend', (e) => {
+    if (lbTouchStartX === null || e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - lbTouchStartX;
+    const dy = e.changedTouches[0].clientY - lbTouchStartY;
+    lbTouchStartX = null;
+    lbTouchStartY = null;
+    if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+      stepPhotoLightbox(dx < 0 ? 1 : -1);
+    }
+  }, { passive: true });
   $('lightboxDeleteBtn').onclick = () => {
     const it = lightboxItem;
     if (!it) return;
@@ -1879,13 +1989,70 @@
     });
   };
 
-  // --- Web Player ---
+  // --- Web Player (with persisted volume / mute / speed & offset-synced subtitles) ---
+  const WEB_PREF_VOL = 'lumina.web.volume';
+  const WEB_PREF_MUTED = 'lumina.web.muted';
+  const WEB_PREF_SPEED = 'lumina.web.speed';
+
+  function loadWebPlayerPrefs() {
+    try {
+      const v = parseFloat(localStorage.getItem(WEB_PREF_VOL));
+      if (Number.isFinite(v) && v >= 0 && v <= 1) {
+        videoEl.volume = v;
+        $('volSlider').value = String(v);
+      }
+      const m = localStorage.getItem(WEB_PREF_MUTED) === '1';
+      videoEl.muted = m || videoEl.volume === 0;
+      $('muteBtn').innerHTML = videoEl.muted ? ICON_MUTE : ICON_VOL;
+      const spd = localStorage.getItem(WEB_PREF_SPEED);
+      if (spd && Array.from($('speedSelect').options).some(o => o.value === spd)) {
+        $('speedSelect').value = spd;
+        videoEl.playbackRate = Number(spd) || 1;
+      }
+    } catch {}
+  }
+
+  function saveWebAudioPrefs() {
+    try {
+      localStorage.setItem(WEB_PREF_VOL, String(videoEl.volume));
+      localStorage.setItem(WEB_PREF_MUTED, videoEl.muted ? '1' : '0');
+    } catch {}
+  }
+
+  function saveWebSpeedPref(val) {
+    try {
+      localStorage.setItem(WEB_PREF_SPEED, String(val));
+    } catch {}
+  }
+
+  function applySelectedSubtitleTrack() {
+    videoEl.querySelectorAll('track').forEach(t => t.remove());
+    const idx = Number($('subtitleSelect').value);
+    if (!Number.isFinite(idx) || idx < 0) return;
+    const sub = (state.currentSubtitles || []).find(s => s.index === idx);
+    if (!sub) return;
+    const offset = (state.isTranscoded && state.streamOffset > 0.1) ? state.streamOffset.toFixed(2) : '';
+    const sep = sub.url.includes('?') ? '&' : '?';
+    const track = document.createElement('track');
+    track.kind = 'subtitles';
+    track.label = sub.label;
+    track.src = offset ? `${sub.url}${sep}offset=${encodeURIComponent(offset)}` : sub.url;
+    track.default = true;
+    videoEl.appendChild(track);
+    if (videoEl.textTracks[0]) videoEl.textTracks[0].mode = 'showing';
+  }
+
   function findNextEpisode(item) {
     if (item.mediaKind !== 'episode' || !item.seriesKey) return null;
     const s = (state.lib.series || []).find(g => g.id === item.seriesKey);
     if (!s) return null;
     const idx = s.episodes.findIndex(e => e.id === item.id);
-    return (idx >= 0 && idx + 1 < s.episodes.length) ? s.episodes[idx + 1] : null;
+    if (idx < 0) return null;
+    for (let i = idx + 1; i < s.episodes.length; i++) {
+      const candidate = s.episodes[i];
+      if (!candidate.isDownloading && !candidate.isTempDownload) return candidate;
+    }
+    return null;
   }
 
   async function openPlayer(item, fromZero = false, opts = {}) {
@@ -1917,8 +2084,9 @@
 
     const nextEp = findNextEpisode(item);
     $('nextEpBtn').style.display = nextEp ? 'grid' : 'none';
-    $('nextEpBtn').onclick = () => nextEp && openPlayer(nextEp, false, { updateUrl: true, replaceUrl: false });
+    $('nextEpBtn').onclick = () => nextEp && requestPlayItem(nextEp, false);
 
+    loadWebPlayerPrefs();
     $('qualitySelect').value = 'original';
     const startAt = (opts.explicitStartSec !== null && opts.explicitStartSec !== undefined)
       ? Math.max(0, Math.floor(opts.explicitStartSec))
@@ -1994,6 +2162,7 @@
       videoEl.src = `${apiPrefix}/transcode/${item.id}.mp4?ss=${state.streamOffset.toFixed(1)}&q=${encodeURIComponent(q)}${hevcQuery}${ptQuery}`;
     }
     videoEl.playbackRate = Number($('speedSelect').value) || 1;
+    applySelectedSubtitleTrack();
     $('autoplayGate').classList.remove('show');
     $('playerErrorGate').classList.remove('show');
     const playPromise = videoEl.play();
@@ -2206,11 +2375,13 @@
 
   let isHoveringWebHUD = false;
   document.querySelectorAll('.player-hud-top, .player-hud-bottom').forEach(el => {
-    el.addEventListener('mouseenter', () => {
+    el.addEventListener('pointerenter', (e) => {
+      if (e.pointerType !== 'mouse') return;
       isHoveringWebHUD = true;
       clearTimeout(hudTimer);
     });
-    el.addEventListener('mouseleave', () => {
+    el.addEventListener('pointerleave', (e) => {
+      if (e.pointerType !== 'mouse') return;
       isHoveringWebHUD = false;
       revealHUD();
     });
@@ -2246,6 +2417,8 @@
     const side = relX < 0.35 ? 'left' : (relX > 0.65 ? 'right' : 'center');
     if (now - lastTouchTapTime < 280 && side === lastTouchTapSide && (side === 'left' || side === 'right')) {
       e.preventDefault();
+      clearTimeout(pendingVideoClickTimer);
+      pendingVideoClickTimer = null;
       lastTouchTapTime = 0;
       suppressNextVideoClickUntil = now + 450;
       const base = pendingSeekTarget !== null ? pendingSeekTarget : effectiveCurrentTime();
@@ -2272,7 +2445,7 @@
       videoEl.paused ? videoEl.play() : videoEl.pause();
       showWebOSD(willPause ? '已暂停' : '继续播放');
       revealHUD();
-    }, 210);
+    }, 250);
   });
   videoEl.addEventListener('dblclick', () => {
     clearTimeout(pendingVideoClickTimer);
@@ -2528,31 +2701,42 @@
   $('muteBtn').onclick = () => {
     videoEl.muted = !videoEl.muted;
     $('muteBtn').innerHTML = (videoEl.muted || videoEl.volume === 0) ? ICON_MUTE : ICON_VOL;
+    saveWebAudioPrefs();
   };
   $('volSlider').oninput = (e) => {
     videoEl.volume = Number(e.target.value);
     videoEl.muted = videoEl.volume === 0;
     $('muteBtn').innerHTML = videoEl.muted ? ICON_MUTE : ICON_VOL;
+    saveWebAudioPrefs();
   };
-  $('qualitySelect').onchange = () => startStreamAt(effectiveCurrentTime());
-  $('speedSelect').onchange = (e) => { videoEl.playbackRate = Number(e.target.value); };
+  $('qualitySelect').onchange = (e) => {
+    e.target.blur();
+    startStreamAt(effectiveCurrentTime());
+    revealHUD();
+  };
+  $('speedSelect').onchange = (e) => {
+    e.target.blur();
+    videoEl.playbackRate = Number(e.target.value) || 1;
+    saveWebSpeedPref(e.target.value);
+    revealHUD();
+  };
   $('subtitleSelect').onchange = (e) => {
-    videoEl.querySelectorAll('track').forEach(t => t.remove());
-    const idx = Number(e.target.value);
-    const sub = state.currentSubtitles.find(s => s.index === idx);
-    if (sub) {
-      const track = document.createElement('track');
-      track.kind = 'subtitles';
-      track.label = sub.label;
-      track.src = sub.url;
-      track.default = true;
-      videoEl.appendChild(track);
-      if (videoEl.textTracks[0]) videoEl.textTracks[0].mode = 'showing';
-    }
+    e.target.blur();
+    applySelectedSubtitleTrack();
+    revealHUD();
   };
   $('fsBtn').onclick = () => {
-    if (!document.fullscreenElement) $('playerStage').requestFullscreen?.();
-    else document.exitFullscreen?.();
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+    } else if ($('playerStage').requestFullscreen) {
+      $('playerStage').requestFullscreen().catch(() => {
+        if (typeof videoEl.webkitEnterFullscreen === 'function') videoEl.webkitEnterFullscreen();
+      });
+    } else if ($('playerStage').webkitRequestFullscreen) {
+      $('playerStage').webkitRequestFullscreen();
+    } else if (typeof videoEl.webkitEnterFullscreen === 'function') {
+      videoEl.webkitEnterFullscreen();
+    }
   };
 
   // Sidebar, Mobile Drawer & Bottom Nav Events
@@ -2561,6 +2745,11 @@
     $('sidebarBackdrop').classList.toggle('open');
   };
   $('sidebarBackdrop').onclick = closeMobileDrawer;
+
+  function syncSearchClearButton() {
+    const btn = $('searchClearBtn');
+    if (btn) btn.classList.toggle('show', ($('searchInput')?.value || '').length > 0);
+  }
 
   document.querySelectorAll('.nav-item[data-nav], .mobile-nav-item[data-nav]').forEach(el => {
     el.onclick = () => {
@@ -2573,6 +2762,7 @@
       state.homeMediaFolderPath = '';
       state.search = '';
       $('searchInput').value = '';
+      syncSearchClearButton();
       closeMobileDrawer();
       pushRoute(buildCurrentBrowsePath());
       updateNavHighlight();
@@ -2581,7 +2771,28 @@
   });
   $('searchInput').oninput = (e) => {
     state.search = e.target.value;
+    syncSearchClearButton();
     renderMain();
+  };
+  $('searchInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if ($('searchInput').value) {
+        e.preventDefault();
+        $('searchInput').value = '';
+        state.search = '';
+        syncSearchClearButton();
+        renderMain();
+      } else {
+        $('searchInput').blur();
+      }
+    }
+  });
+  $('searchClearBtn').onclick = () => {
+    $('searchInput').value = '';
+    state.search = '';
+    syncSearchClearButton();
+    renderMain();
+    $('searchInput').focus();
   };
   $('scrapeBtn').onclick = () => triggerScrape(null, false);
   $('refreshBtn').onclick = async () => {
@@ -2590,7 +2801,7 @@
       const res = await fetch(endpoint, { method: 'POST', headers: apiHeaders() });
       if (!res.ok) throw new Error();
       showToast('已开始刷新媒体库');
-      refreshConsole(true);
+      refreshConsole(true, true);
       setTimeout(() => loadAll(false), 800);
     } catch {
       showToast('刷新失败，请检查 Mac 连接', true);
@@ -2735,6 +2946,7 @@
         state.selectedSeries = null;
         state.search = '';
         $('searchInput').value = '';
+        syncSearchClearButton();
         closePinModal();
         const targetPrivPath = state.pendingPrivatePath || '/private';
         state.pendingPrivatePath = null;
@@ -2765,6 +2977,9 @@
       videoEl.removeAttribute('src');
       videoEl.load();
       clearInterval(state.progressTimer);
+      clearTimeout(pendingVideoClickTimer);
+      pendingVideoClickTimer = null;
+      isHoveringWebHUD = false;
       $('playerOverlay').classList.remove('open');
       state.playingItem = null;
     }
@@ -2776,6 +2991,7 @@
     closeFolderMenu();
     closeSourceMenu();
     addSrcState.busy = false;
+    addSrcState.editingSourceId = null;
     $('addSourceModal')?.classList.remove('open');
 
     const tok = state.privateToken;
@@ -2793,6 +3009,7 @@
     state.selectedSeries = null;
     state.search = '';
     $('searchInput').value = '';
+    syncSearchClearButton();
     pushRoute('/', true);
 
     fetch('/api/private/lock', {
@@ -2884,6 +3101,7 @@
       videoEl.volume = Math.min(1, Number((videoEl.volume + 0.1).toFixed(2)));
       $('volSlider').value = String(videoEl.volume);
       $('muteBtn').innerHTML = ICON_VOL;
+      saveWebAudioPrefs();
       showWebOSD(`音量 ${Math.round(videoEl.volume * 100)}%`);
     } else if (e.code === 'ArrowDown') {
       e.preventDefault();
@@ -2891,6 +3109,7 @@
       videoEl.muted = videoEl.volume === 0;
       $('volSlider').value = String(videoEl.volume);
       $('muteBtn').innerHTML = videoEl.muted ? ICON_MUTE : ICON_VOL;
+      saveWebAudioPrefs();
       showWebOSD(videoEl.muted ? '已静音' : `音量 ${Math.round(videoEl.volume * 100)}%`);
     } else if (e.key === 'f' || e.key === 'F') $('fsBtn').click();
     else if (e.key === 'm' || e.key === 'M') $('muteBtn').click();
@@ -2900,5 +3119,6 @@
     applyRouteFromLocation(true);
   });
 
+  loadWebPlayerPrefs();
   loadAll(true);
 })();

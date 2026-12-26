@@ -112,6 +112,9 @@ struct MainContentView: View {
                     onToggleWatched: {
                         library.toggleWatched(item: item)
                     },
+                    onResetProgress: {
+                        library.resetPlaybackProgress(item: item)
+                    },
                     onDelete: {
                         let target = refreshedItem(item)
                         let wasPrivate = library.isPrivateMode
@@ -381,6 +384,13 @@ struct MainContentView: View {
                     .textFieldStyle(.plain)
                     .font(.callout)
                     .focused($isSearchFocused)
+                    .onExitCommand {
+                        if !searchText.isEmpty {
+                            searchText = ""
+                        } else {
+                            isSearchFocused = false
+                        }
+                    }
                     .frame(minWidth: 150, idealWidth: 205, maxWidth: 220)
                 if !searchText.isEmpty {
                     Button {
@@ -407,6 +417,8 @@ struct MainContentView: View {
                 .keyboardShortcut("f", modifiers: .command)
                 .opacity(0)
                 .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             )
 
             // Subtle LAN Remote Access indicator pill with instant QR code popover (normal space only)

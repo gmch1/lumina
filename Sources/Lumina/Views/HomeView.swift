@@ -221,6 +221,11 @@ struct HomeView: View {
             }
             Button("媒体详情", systemImage: "info.circle") { onInspect(item) }
             Divider()
+            if item.isInProgress {
+                Button("移出继续观看", systemImage: "minus.circle") {
+                    library.resetPlaybackProgress(item: item)
+                }
+            }
             Button(item.isWatched ? "标为未看" : "标为已看", systemImage: item.isWatched ? "eye.slash" : "checkmark.circle") {
                 library.toggleWatched(item: item)
             }

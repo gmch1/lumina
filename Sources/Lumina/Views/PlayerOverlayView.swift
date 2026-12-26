@@ -69,6 +69,7 @@ struct PlayerOverlayView: View {
                 }
                 .onTapGesture(count: 1) {
                     pendingSingleTapWork?.cancel()
+                    let delay = min(0.28, max(0.20, NSEvent.doubleClickInterval * 0.55))
                     let work = DispatchWorkItem { [self] in
                         pendingSingleTapWork = nil
                         let willPause = player.isPlaying
@@ -77,7 +78,7 @@ struct PlayerOverlayView: View {
                         revealHUD()
                     }
                     pendingSingleTapWork = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.21, execute: work)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
                 }
                 .contextMenu {
                     Button {
@@ -366,7 +367,19 @@ struct PlayerOverlayView: View {
             revealHUD()
         }
         .onChange(of: showHUD) { _, visible in
+            if !visible {
+                isHoveringTopHUD = false
+                isHoveringBottomHUD = false
+            }
             player.updateHUDVisibility(hudVisible: visible, statsVisible: showStats)
+        }
+        .onChange(of: showSubtitleSearchSheet) { _, isOpen in
+            if isOpen {
+                isHoveringTopHUD = false
+                isHoveringBottomHUD = false
+            } else {
+                revealHUD()
+            }
         }
         .onChange(of: showStats) { _, visible in
             player.updateHUDVisibility(hudVisible: showHUD, statsVisible: visible)
@@ -470,6 +483,7 @@ struct PlayerOverlayView: View {
                 Section("画质") {
                     ForEach(PlaybackQuality.userSelectableCases) { q in
                         Button {
+                            resetHUDHoverAndReveal()
                             switchQuality(q)
                         } label: {
                             HStack {
@@ -485,6 +499,7 @@ struct PlayerOverlayView: View {
                 Section("解码") {
                     ForEach(DecodeMode.allCases) { mode in
                         Button {
+                            resetHUDHoverAndReveal()
                             player.setDecodeMode(mode)
                         } label: {
                             HStack {
@@ -500,6 +515,7 @@ struct PlayerOverlayView: View {
                 Section("预读缓冲") {
                     ForEach(BufferPreset.allCases) { preset in
                         Button {
+                            resetHUDHoverAndReveal()
                             player.setBufferPreset(preset)
                         } label: {
                             HStack {
@@ -537,6 +553,7 @@ struct PlayerOverlayView: View {
                 } else {
                     ForEach(player.audioTracks) { track in
                         Button {
+                            resetHUDHoverAndReveal()
                             player.selectAudioTrack(track.id)
                         } label: {
                             HStack {
@@ -560,6 +577,7 @@ struct PlayerOverlayView: View {
             // Subtitle tracks menu
             Menu {
                 Button {
+                    resetHUDHoverAndReveal()
                     player.selectSubtitleTrack(0)
                 } label: {
                     HStack {
@@ -572,6 +590,7 @@ struct PlayerOverlayView: View {
                 Divider()
                 ForEach(player.subtitleTracks) { track in
                     Button {
+                        resetHUDHoverAndReveal()
                         player.selectSubtitleTrack(track.id)
                     } label: {
                         HStack {
@@ -591,19 +610,23 @@ struct PlayerOverlayView: View {
                     }
                 }
                 Button("导入本地外挂字幕 / ZIP...") {
+                    resetHUDHoverAndReveal()
                     pickLocalSubtitle()
                 }
                 Divider()
                 Menu("时间轴偏移（\(String(format: "%+.1fs", player.subDelay))）") {
                     Button("提前 0.5 秒 (Z)") {
+                        resetHUDHoverAndReveal()
                         player.adjustSubDelay(-0.5)
                         showOSD(String(format: "字幕偏移 %+.1fs", player.subDelay))
                     }
                     Button("延后 0.5 秒 (X)") {
+                        resetHUDHoverAndReveal()
                         player.adjustSubDelay(0.5)
                         showOSD(String(format: "字幕偏移 %+.1fs", player.subDelay))
                     }
                     Button("重置偏移 (0s)") {
+                        resetHUDHoverAndReveal()
                         player.setSubDelay(0)
                         showOSD("字幕偏移已重置")
                     }
@@ -611,6 +634,7 @@ struct PlayerOverlayView: View {
                 Menu("字幕字号（\(player.subFontSize)）") {
                     ForEach([("小", 36), ("标准", 46), ("大", 56), ("特大", 66)], id: \.1) { label, sz in
                         Button {
+                            resetHUDHoverAndReveal()
                             player.setSubFontSize(sz)
                         } label: {
                             HStack {
@@ -633,6 +657,7 @@ struct PlayerOverlayView: View {
             Menu {
                 ForEach(speeds, id: \.self) { spd in
                     Button {
+                        resetHUDHoverAndReveal()
                         player.setSpeed(spd)
                     } label: {
                         HStack {
@@ -1305,16 +1330,32 @@ struct PlayerOverlayView: View {
                    for: item,
                    database: library.activeDatabase
                ) {
-                player.addSubtitleFile(url: URL(fileURLWithPath: saved.localPath))
+                let savedURL = URL(fileURLWithPath: saved.localPath)
+                if !cachedExternalSubtitles.contains(savedURL) {
+                    cachedExternalSubtitles.append(savedURL)
+                }
+                player.addSubtitleFile(url: savedURL)
                 showOSD("已加载字幕")
             } else {
+                if !cachedExternalSubtitles.contains(url) {
+                    cachedExternalSubtitles.append(url)
+                }
                 player.addSubtitleFile(url: url)
             }
         }
     }
 
     private func toggleFullscreen() {
+        isHoveringTopHUD = false
+        isHoveringBottomHUD = false
         NSApp.keyWindow?.toggleFullScreen(nil)
+    }
+
+    private func resetHUDHoverAndReveal() {
+        // Native macOS NSMenu popups can swallow SwiftUI `.onHover(false)` when clicking an item outside the bar
+        isHoveringTopHUD = false
+        isHoveringBottomHUD = false
+        revealHUD()
     }
 
     private func revealHUD() {

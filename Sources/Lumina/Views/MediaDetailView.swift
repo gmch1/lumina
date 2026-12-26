@@ -5,6 +5,7 @@ struct MediaDetailView: View {
     let source: MediaSource?
     let onPlay: (Bool) -> Void
     let onToggleWatched: () -> Void
+    var onResetProgress: (() -> Void)? = nil
     var onDelete: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -96,12 +97,23 @@ struct MediaDetailView: View {
                                 triggerPlay(fromStart: true)
                             } label: {
                                 Label("从头播放", systemImage: "arrow.counterclockwise")
-                                    .padding(.horizontal, 16)
+                                    .padding(.horizontal, 14)
                                     .padding(.vertical, 10)
                                     .background(.white.opacity(0.12), in: Capsule())
                             }
                             .buttonStyle(.plain)
                             .pointingHandCursor()
+
+                            if let onResetProgress {
+                                Button(action: onResetProgress) {
+                                    Label("移出继续观看", systemImage: "minus.circle")
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                        .background(.white.opacity(0.12), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .pointingHandCursor()
+                            }
                         }
                     }
 

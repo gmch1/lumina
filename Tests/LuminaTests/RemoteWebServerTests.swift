@@ -57,6 +57,54 @@ final class RemoteWebServerTests: XCTestCase {
         XCTAssertFalse(vttFromASS.contains("\\an8"))
     }
 
+    func testWebVTTShiftDropsPassedCuesClampsOverlapAndPreservesSettings() {
+        let vtt = """
+        WEBVTT
+
+        1
+        00:00:10.000 --> 00:00:25.000
+        早已过去的一句
+
+        2
+        00:00:55.000 --> 00:01:05.500 align:center
+        跨界台词第一行
+        跨界台词第二行
+
+        3
+        01:30.250 --> 01:35.750
+        后续正常台词
+        """
+        let shifted = RemoteWebServer.shiftWebVTT(vtt, offsetSeconds: 60.0)
+        XCTAssertTrue(shifted.hasPrefix("WEBVTT"))
+        XCTAssertFalse(shifted.contains("早已过去的一句"), "Cues ending before seek offset must be dropped")
+        XCTAssertTrue(shifted.contains("00:00:00.000 --> 00:00:05.500 align:center"), "Overlapping cue start should clamp to 00:00:00.000 and preserve cue settings")
+        XCTAssertTrue(shifted.contains("跨界台词第一行\n跨界台词第二行"))
+        XCTAssertTrue(shifted.contains("00:00:30.250 --> 00:00:35.750"), "MM:SS.mmm cues should shift accurately")
+        XCTAssertTrue(shifted.contains("后续正常台词"))
+
+        // Zero offset returns original untouched
+        XCTAssertEqual(RemoteWebServer.shiftWebVTT(vtt, offsetSeconds: 0), vtt)
+    }
+
+    func testSeriesNextUpEpisodeSkipsDownloadingEpisodes() {
+        let srcId = UUID()
+        func makeEp(_ ep: Int, fileName: String, status: ProbeStatus, watched: Bool = false) -> MediaItem {
+            MediaItem(
+                id: UUID(), sourceId: srcId, relativePath: fileName, fileName: fileName,
+                fileSize: 500_000_000, modifiedAt: Date(), title: "Show S01E0\(ep)", secondaryTitle: nil, year: 2026,
+                mediaKind: .episode, seriesName: "Show", seriesKey: "show", seasonNumber: 1, episodeNumber: ep,
+                qualityTags: [], duration: 2400, width: 1920, height: 1080, videoCodec: "H.264", audioCodec: "AAC",
+                frameRate: 24, hdrType: nil, thumbnailPath: nil, probeStatus: status,
+                playbackPosition: 0, isWatched: watched, lastPlayedAt: nil, addedAt: Date()
+            )
+        }
+        let ep1 = makeEp(1, fileName: "Show.S01E01.mkv", status: .done, watched: true)
+        let ep2Downloading = makeEp(2, fileName: "Show.S01E02.mkv.!qB", status: .downloading, watched: false)
+        let ep3Ready = makeEp(3, fileName: "Show.S01E03.mkv", status: .done, watched: false)
+        let group = SeriesGroup(id: "show", title: "Show", secondaryTitle: nil, year: 2026, episodes: [ep1, ep2Downloading, ep3Ready])
+        XCTAssertEqual(group.nextUpEpisode?.id, ep3Ready.id, "nextUpEpisode must skip downloading/temp episodes")
+    }
+
     @MainActor
     func testRemoteServerIPv4EndpointsAndPrivacyIsolation() async throws {
         // Seed a private item to verify Remote API NEVER leaks Private Space data

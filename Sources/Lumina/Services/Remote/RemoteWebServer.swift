@@ -1154,7 +1154,19 @@ final class RemoteWebServer: ObservableObject {
 
         // POST /sources — Add a new media library from Web (supports SMB/WebDAV/FTPS/FTP/NFS/Local in Normal or Private Space)
         if method == "POST" && segments == ["sources"] {
-            await handleCreateSourceFromWeb(body: body, database: db, isPrivate: isPriv, connection: connection)
+            await handleSaveSourceFromWeb(existingSource: nil, body: body, database: db, isPrivate: isPriv, connection: connection)
+            return
+        }
+
+        // PUT /sources/:id or POST /sources/:id/update — Full edit of an existing media library from Web
+        if (method == "PUT" && segments.count == 2 && segments[0] == "sources")
+            || (method == "POST" && segments.count == 3 && segments[0] == "sources" && segments[2] == "update") {
+            guard let sourceId = UUID(uuidString: segments[1]),
+                  let existing = snap.sourcesById[sourceId] else {
+                sendJSON(connection, status: "404 Not Found", payload: ["error": "未找到该媒体库"])
+                return
+            }
+            await handleSaveSourceFromWeb(existingSource: existing, body: body, database: db, isPrivate: isPriv, connection: connection)
             return
         }
 
@@ -1428,8 +1440,45 @@ final class RemoteWebServer: ObservableObject {
             }
             let track = subs[idx]
             let text = String(data: track.utf8Data, encoding: .utf8) ?? ""
-            let vtt = Self.convertToWebVTT(text, ext: track.ext)
+            var vtt = Self.convertToWebVTT(text, ext: track.ext)
+            let rawOffset = Double(queryItems.first(where: { $0.name == "offset" })?.value ?? "0") ?? 0
+            if rawOffset.isFinite && rawOffset > 0.1 {
+                vtt = Self.shiftWebVTT(vtt, offsetSeconds: rawOffset)
+            }
             sendData(connection, status: "200 OK", contentType: "text/vtt; charset=utf-8", data: Data(vtt.utf8), extraHeaders: context.subtitleCacheHeader)
+            return
+        }
+
+        if method == "POST" && segments.count == 3 && segments[0] == "items" && segments[2] == "reset-progress" {
+            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if isPriv && privateGen == nil {
+                sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私空间已锁定"])
+                return
+            }
+            guard let itemId = UUID(uuidString: segments[1]),
+                  snap.item(id: itemId) != nil else {
+                sendJSON(connection, status: "404 Not Found", payload: ["error": "Item not found"])
+                return
+            }
+            let now = Date()
+            db.updatePlaybackProgress(
+                itemId: itemId,
+                position: 0,
+                duration: nil,
+                isWatched: false,
+                playedAt: now
+            )
+            invalidateSnapshotCache(isPrivate: isPriv)
+            if let library, library.isPrivateMode == isPriv {
+                library.applyExternalPlaybackProgress(
+                    itemId: itemId,
+                    position: 0,
+                    duration: nil,
+                    isWatched: false,
+                    playedAt: now
+                )
+            }
+            sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
         }
 
@@ -1879,9 +1928,10 @@ final class RemoteWebServer: ObservableObject {
         )
     }
 
-    // MARK: - Web Source Creation & Headless Space Scan/Probe
+    // MARK: - Web Source Creation / Editing & Headless Space Scan/Probe
 
-    private func handleCreateSourceFromWeb(
+    private func handleSaveSourceFromWeb(
+        existingSource: MediaSource?,
         body: Data,
         database db: DatabaseManager,
         isPrivate isPriv: Bool,
@@ -1898,9 +1948,21 @@ final class RemoteWebServer: ObservableObject {
         let contentType = LibraryContentType(rawValue: contentTypeRaw) ?? .mixed
         let customName = ((json["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let sourceId = UUID()
+        let sourceId = existingSource?.id ?? UUID()
         let candidate: MediaSource
-        let rawPassword = (json["password"] as? String) ?? ""
+        let suppliedPassword = (json["password"] as? String) ?? ""
+        let existingSavedPassword: String? = existingSource?.keychainAccount.flatMap { account in
+            isPriv
+                ? PrivateSpaceManager.shared.loadPrivatePassword(account: account)
+                : KeychainService.loadPassword(account: account)
+        }
+        let effectivePassword: String = {
+            if !suppliedPassword.isEmpty { return suppliedPassword }
+            if existingSource != nil, kind != .local && kind != .nfs {
+                return existingSavedPassword ?? ""
+            }
+            return ""
+        }()
 
         if kind == .local {
             let rawPath = ((json["localPath"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1918,7 +1980,8 @@ final class RemoteWebServer: ObservableObject {
                 name: displayName,
                 kind: .local,
                 contentType: contentType,
-                localPath: expandedPath
+                localPath: expandedPath,
+                lastScannedAt: existingSource?.lastScannedAt
             )
         } else {
             let cleanHost = ((json["host"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1973,7 +2036,7 @@ final class RemoteWebServer: ObservableObject {
             }
 
             let cleanUser = ((json["username"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let keychainAccount = "\(kind.rawValue)-\(sourceId.uuidString)"
+            let keychainAccount = existingSource?.keychainAccount ?? "\(kind.rawValue)-\(sourceId.uuidString)"
             let displayName: String = {
                 if !customName.isEmpty { return customName }
                 if !cleanSubpath.isEmpty { return cleanSubpath.split(separator: "/").last.map(String.init) ?? cleanHost }
@@ -1991,26 +2054,27 @@ final class RemoteWebServer: ObservableObject {
                 smbShare: cleanShareOrExport.isEmpty ? nil : cleanShareOrExport,
                 smbSubpath: cleanSubpath,
                 smbUsername: cleanUser.isEmpty ? nil : cleanUser,
-                keychainAccount: rawPassword.isEmpty ? nil : keychainAccount,
+                keychainAccount: (kind == .nfs || effectivePassword.isEmpty) ? nil : keychainAccount,
                 useTLS: useTLS,
-                allowInsecureTLS: allowInsecureTLS
+                allowInsecureTLS: allowInsecureTLS,
+                lastScannedAt: existingSource?.lastScannedAt
             )
         }
 
-        // Build access with the supplied password (not yet persisted) and test connectivity first
+        // Build access with the effective password and test connectivity first
         let testAccess: RemoteSourceAccess? = {
             switch candidate.kind {
             case .local:
                 return candidate.localPath.map { .local(rootPath: $0) }
             case .smb:
                 guard let h = candidate.smbHost, let sh = candidate.smbShare else { return nil }
-                return .smb(SMBConfig(host: h, port: candidate.smbPort, share: sh, subpath: candidate.smbSubpath, username: candidate.smbUsername, password: rawPassword.isEmpty ? nil : rawPassword))
+                return .smb(SMBConfig(host: h, port: candidate.smbPort, share: sh, subpath: candidate.smbSubpath, username: candidate.smbUsername, password: effectivePassword.isEmpty ? nil : effectivePassword))
             case .webdav:
                 guard let h = candidate.smbHost else { return nil }
-                return .webdav(WebDAVConfig(host: h, port: candidate.smbPort, subpath: candidate.smbSubpath, username: candidate.smbUsername, password: rawPassword.isEmpty ? nil : rawPassword, useTLS: candidate.useTLS, allowInsecureTLS: candidate.allowInsecureTLS))
+                return .webdav(WebDAVConfig(host: h, port: candidate.smbPort, subpath: candidate.smbSubpath, username: candidate.smbUsername, password: effectivePassword.isEmpty ? nil : effectivePassword, useTLS: candidate.useTLS, allowInsecureTLS: candidate.allowInsecureTLS))
             case .ftps, .ftp:
                 guard let h = candidate.smbHost else { return nil }
-                return .ftp(FTPConfig(host: h, port: candidate.smbPort, subpath: candidate.smbSubpath, username: candidate.smbUsername, password: rawPassword.isEmpty ? nil : rawPassword, useTLS: candidate.kind == .ftps || candidate.useTLS, allowInsecureTLS: candidate.allowInsecureTLS))
+                return .ftp(FTPConfig(host: h, port: candidate.smbPort, subpath: candidate.smbSubpath, username: candidate.smbUsername, password: effectivePassword.isEmpty ? nil : effectivePassword, useTLS: candidate.kind == .ftps || candidate.useTLS, allowInsecureTLS: candidate.allowInsecureTLS))
             case .nfs:
                 guard let h = candidate.smbHost else { return nil }
                 return .nfs(NFSConfig(host: h, port: candidate.smbPort, exportPath: candidate.smbShare ?? "/", subpath: candidate.smbSubpath))
@@ -2022,31 +2086,61 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        do {
-            _ = try await Task.detached(priority: .userInitiated) {
-                try access.testConnection()
-            }.value
+        let connectionChanged: Bool = {
+            guard let old = existingSource else { return true }
+            return old.kind != candidate.kind
+                || old.localPath != candidate.localPath
+                || old.smbHost != candidate.smbHost
+                || old.smbPort != candidate.smbPort
+                || old.smbShare != candidate.smbShare
+                || old.smbSubpath != candidate.smbSubpath
+                || old.smbUsername != candidate.smbUsername
+                || old.useTLS != candidate.useTLS
+                || old.allowInsecureTLS != candidate.allowInsecureTLS
+                || !suppliedPassword.isEmpty
+        }()
 
-            if !rawPassword.isEmpty, let account = candidate.keychainAccount {
+        do {
+            if connectionChanged {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try access.testConnection()
+                }.value
+            }
+
+            if !suppliedPassword.isEmpty, let account = candidate.keychainAccount {
                 if isPriv {
-                    try PrivateSpaceManager.shared.savePrivatePassword(rawPassword, account: account)
+                    try PrivateSpaceManager.shared.savePrivatePassword(suppliedPassword, account: account)
                 } else {
-                    try KeychainService.savePassword(rawPassword, account: account)
+                    try KeychainService.savePassword(suppliedPassword, account: account)
+                }
+            } else if candidate.keychainAccount == nil, let oldAccount = existingSource?.keychainAccount {
+                if isPriv {
+                    PrivateSpaceManager.shared.deletePrivatePassword(account: oldAccount)
+                } else {
+                    KeychainService.deletePassword(account: oldAccount)
                 }
             }
 
             var savedSource = candidate
-            savedSource.lastScannedAt = Date()
-            db.saveSource(savedSource)
-
-            let scannedItems = try await LibraryManager.scanItems(for: savedSource, access: access)
-            db.upsertScannedItems(sourceId: savedSource.id, items: scannedItems)
+            let itemCount: Int
+            if connectionChanged {
+                savedSource.lastScannedAt = Date()
+                db.saveSource(savedSource)
+                let scannedItems = try await LibraryManager.scanItems(for: savedSource, access: access)
+                db.upsertScannedItems(sourceId: savedSource.id, items: scannedItems)
+                itemCount = scannedItems.count
+            } else {
+                db.saveSource(savedSource)
+                itemCount = db.fetchAllItems().filter { $0.sourceId == savedSource.id }.count
+            }
             invalidateSnapshotCache(isPrivate: isPriv)
 
             if let library, library.isPrivateMode == isPriv {
                 library.reloadFromDatabase()
-                library.startBackgroundProbing()
-            } else {
+                if connectionChanged {
+                    library.startBackgroundProbing()
+                }
+            } else if connectionChanged {
                 Task { await self.probePendingHeadless(source: savedSource, database: db, isPrivate: isPriv) }
             }
 
@@ -2054,7 +2148,8 @@ final class RemoteWebServer: ObservableObject {
                 "ok": true,
                 "id": savedSource.id.uuidString,
                 "name": savedSource.name,
-                "itemCount": scannedItems.count
+                "itemCount": itemCount,
+                "updated": existingSource != nil
             ])
         } catch {
             sendJSON(connection, status: "502 Bad Gateway", payload: ["error": error.localizedDescription])
@@ -2285,8 +2380,18 @@ final class RemoteWebServer: ObservableObject {
                 "id": src.id.uuidString,
                 "name": src.name,
                 "kind": src.kind.shortBadge,
+                "kindRaw": src.kind.rawValue,
                 "contentType": src.contentType.rawValue,
                 "contentTypeLabel": src.contentType.label,
+                "localPath": src.localPath ?? "",
+                "host": src.smbHost ?? "",
+                "port": src.smbPort,
+                "share": src.smbShare ?? "",
+                "subpath": src.smbSubpath,
+                "username": src.smbUsername ?? "",
+                "useTLS": src.useTLS,
+                "allowInsecureTLS": src.allowInsecureTLS,
+                "hasPassword": src.keychainAccount != nil,
                 "itemCount": srcItems.count,
                 "videoCount": videoCount,
                 "photoCount": photoCount,
@@ -2696,6 +2801,79 @@ final class RemoteWebServer: ObservableObject {
         let s = String(secParts.first ?? "00")
         let cs = secParts.count > 1 ? String(secParts[1]).padding(toLength: 3, withPad: "0", startingAt: 0) : "000"
         return "\(h):\(m):\(s).\(cs)"
+    }
+
+    /// Shifts all WebVTT cue timestamps backward by `offsetSeconds` so subtitles stay locked in sync
+    /// when a transcoded/remuxed fMP4 stream starts at `ss = offsetSeconds` (`video.currentTime == 0`).
+    nonisolated static func shiftWebVTT(_ vtt: String, offsetSeconds: Double) -> String {
+        guard offsetSeconds > 0.05 else { return vtt }
+        let normalized = vtt
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let blocks = normalized.components(separatedBy: "\n\n")
+        var outBlocks: [String] = []
+        outBlocks.reserveCapacity(blocks.count)
+
+        for (index, rawBlock) in blocks.enumerated() {
+            let trimmed = rawBlock.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            if index == 0 && trimmed.hasPrefix("WEBVTT") {
+                outBlocks.append(trimmed)
+                continue
+            }
+            let lines = rawBlock.components(separatedBy: "\n")
+            guard let arrowIdx = lines.firstIndex(where: { $0.contains("-->") }) else {
+                if trimmed.hasPrefix("STYLE") || trimmed.hasPrefix("NOTE") || trimmed.hasPrefix("REGION") {
+                    outBlocks.append(trimmed)
+                }
+                continue
+            }
+            let timingLine = lines[arrowIdx]
+            let arrowParts = timingLine.components(separatedBy: "-->")
+            guard arrowParts.count == 2 else { continue }
+            let startToken = arrowParts[0].trimmingCharacters(in: .whitespaces)
+            let rightTrimmed = arrowParts[1].trimmingCharacters(in: .whitespaces)
+            let rightParts = rightTrimmed.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard let endTokenSub = rightParts.first,
+                  let startSec = parseVTTTimestamp(startToken),
+                  let endSec = parseVTTTimestamp(String(endTokenSub)) else {
+                continue
+            }
+            let shiftedEnd = endSec - offsetSeconds
+            if shiftedEnd <= 0.01 { continue }
+            let shiftedStart = max(0, startSec - offsetSeconds)
+            let cueSettings = rightParts.count > 1 ? " " + String(rightParts[1]) : ""
+            var rebuilt = lines
+            rebuilt[arrowIdx] = "\(formatVTTTimestamp(shiftedStart)) --> \(formatVTTTimestamp(shiftedEnd))\(cueSettings)"
+            outBlocks.append(rebuilt.joined(separator: "\n"))
+        }
+
+        if outBlocks.isEmpty || !outBlocks[0].hasPrefix("WEBVTT") {
+            outBlocks.insert("WEBVTT", at: 0)
+        }
+        return outBlocks.joined(separator: "\n\n") + "\n"
+    }
+
+    nonisolated private static func parseVTTTimestamp(_ token: String) -> Double? {
+        let clean = token.replacingOccurrences(of: ",", with: ".")
+        let parts = clean.split(separator: ":")
+        if parts.count == 3 {
+            guard let h = Double(parts[0]), let m = Double(parts[1]), let s = Double(parts[2]) else { return nil }
+            return h * 3600 + m * 60 + s
+        } else if parts.count == 2 {
+            guard let m = Double(parts[0]), let s = Double(parts[1]) else { return nil }
+            return m * 60 + s
+        }
+        return nil
+    }
+
+    nonisolated private static func formatVTTTimestamp(_ seconds: Double) -> String {
+        let totalMs = max(0, Int((seconds * 1000.0).rounded()))
+        let h = totalMs / 3_600_000
+        let m = (totalMs % 3_600_000) / 60_000
+        let s = (totalMs % 60_000) / 1000
+        let ms = totalMs % 1000
+        return String(format: "%02d:%02d:%02d.%03d", h, m, s, ms)
     }
 
     private func cleanSubtitleLabel(_ fileName: String) -> String {

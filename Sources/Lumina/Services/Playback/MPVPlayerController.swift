@@ -253,9 +253,15 @@ final class MPVPlayerController: ObservableObject {
     @Published var transcodeUntil: Double = 0
     @Published var transcodeSpeed: String = ""
     @Published var speedHistoryMBps: [Double] = []
-    @Published var volume: Double = 100
-    @Published var isMuted = false
-    @Published var playbackSpeed: Double = 1.0
+    @Published var volume: Double = {
+        let d = UserDefaults.standard
+        return d.object(forKey: "lumina.player.volume") != nil ? min(max(d.double(forKey: "lumina.player.volume"), 0), 150) : 100
+    }()
+    @Published var isMuted: Bool = UserDefaults.standard.bool(forKey: "lumina.player.muted")
+    @Published var playbackSpeed: Double = {
+        let s = UserDefaults.standard.double(forKey: "lumina.player.speed")
+        return (s >= 0.5 && s <= 2.0) ? s : 1.0
+    }()
     @Published var decodeMode: DecodeMode = .auto
     @Published var bufferPreset: BufferPreset = .large
     @Published var audioTracks: [PlayerTrack] = []
@@ -263,7 +269,10 @@ final class MPVPlayerController: ObservableObject {
     @Published var selectedAudioId: Int = 0
     @Published var selectedSubId: Int = 0
     @Published var subDelay: Double = 0
-    @Published var subFontSize: Int = 46
+    @Published var subFontSize: Int = {
+        let sz = UserDefaults.standard.integer(forKey: "lumina.player.subFontSize")
+        return (sz >= 24 && sz <= 76) ? sz : 46
+    }()
     @Published var stats = PlayerStats()
     @Published var errorMessage: String?
     @Published var reachedEOF = false
@@ -380,16 +389,19 @@ final class MPVPlayerController: ObservableObject {
         setOption("http-proxy", "")
         setOption("stream-lavf-o", "multiple_requests=0,reconnect=1,reconnect_delay_max=3")
 
-        // Subtitle & Audio defaults
+        // Subtitle & Audio defaults (restored from UserDefaults)
         setOption("slang", "zh,chi,zho,chs,cht,sc,tc,en,eng")
         setOption("alang", "zh,chi,zho,en,eng,ja,jpn")
         setOption("sub-auto", "fuzzy")
         setOption("sub-font", "PingFang SC")
-        setOption("sub-font-size", "46")
+        setOption("sub-font-size", "\(subFontSize)")
         setOption("sub-border-size", "2.5")
         setOption("sub-shadow-offset", "1.5")
         setOption("sub-margin-y", "36")
         setOption("audio-channels", "stereo")
+        setOption("volume", String(format: "%.1f", volume))
+        setOption("mute", isMuted ? "yes" : "no")
+        setOption("speed", String(format: "%.2f", playbackSpeed))
 
         mpv_request_log_messages(handle, "warn")
 
@@ -722,6 +734,7 @@ final class MPVPlayerController: ObservableObject {
 
     func setVolume(_ value: Double) {
         let clamped = min(max(value, 0), 150)
+        UserDefaults.standard.set(clamped, forKey: "lumina.player.volume")
         DispatchQueue.main.async { self.volume = clamped }
         mpvQueue.async { [weak self] in
             guard let mpv = self?.mpv, self?.isShuttingDown == false else { return }
@@ -731,12 +744,15 @@ final class MPVPlayerController: ObservableObject {
     }
 
     func toggleMute() {
+        let nextMuted = !isMuted
+        UserDefaults.standard.set(nextMuted, forKey: "lumina.player.muted")
         mpvQueue.async { [weak self] in
             self?.runCommand(["cycle", "mute"])
         }
     }
 
     func setSpeed(_ speed: Double) {
+        UserDefaults.standard.set(speed, forKey: "lumina.player.speed")
         DispatchQueue.main.async { self.playbackSpeed = speed }
         mpvQueue.async { [weak self] in
             guard let mpv = self?.mpv, self?.isShuttingDown == false else { return }
@@ -775,6 +791,7 @@ final class MPVPlayerController: ObservableObject {
 
     func setSubFontSize(_ size: Int) {
         let clamped = min(max(size, 24), 76)
+        UserDefaults.standard.set(clamped, forKey: "lumina.player.subFontSize")
         DispatchQueue.main.async { self.subFontSize = clamped }
         mpvQueue.async { [weak self] in
             self?.setProperty("sub-font-size", "\(clamped)")
