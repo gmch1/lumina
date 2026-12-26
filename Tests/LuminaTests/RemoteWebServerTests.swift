@@ -105,6 +105,80 @@ final class RemoteWebServerTests: XCTestCase {
         XCTAssertEqual(group.nextUpEpisode?.id, ep3Ready.id, "nextUpEpisode must skip downloading/temp episodes")
     }
 
+    func testSnapshotInPlaceProgressPatchAdvancesVersionAndUpdatesContinueWatching() {
+        let srcId = UUID()
+        let src = MediaSource(id: srcId, name: "Movies", kind: .local, contentType: .movies, localPath: "/tmp")
+        let itemId = UUID()
+        let item = MediaItem(
+            id: itemId, sourceId: srcId, relativePath: "Film.mp4", fileName: "Film.mp4",
+            fileSize: 2_000_000_000, modifiedAt: Date(), title: "Film", secondaryTitle: nil, year: 2026,
+            mediaKind: .movie, seriesName: nil, seriesKey: nil, seasonNumber: nil, episodeNumber: nil,
+            qualityTags: [], duration: 7200, width: 3840, height: 2160, videoCodec: "HEVC", audioCodec: "AAC",
+            frameRate: 24, hdrType: "HDR10", thumbnailPath: nil, probeStatus: .done,
+            playbackPosition: 0, isWatched: false, lastPlayedAt: nil, addedAt: Date()
+        )
+        let snap1 = RemoteWebServer.NormalLibrarySnapshot(dataVersion: 10, sources: [src], items: [item])
+        XCTAssertTrue(snap1.continueWatchingItems.isEmpty)
+
+        let now = Date()
+        let snap2 = snap1.patchingProgress(itemId: itemId, position: 1200, duration: nil, isWatched: false, playedAt: now, newVersion: 11)
+        XCTAssertNotNil(snap2)
+        XCTAssertEqual(snap2?.dataVersion, 11)
+        XCTAssertEqual(snap2?.continueWatchingItems.count, 1)
+        XCTAssertEqual(snap2?.item(id: itemId)?.playbackPosition, 1200)
+    }
+
+    func testBatchUpdateProbeResultsCommitsAtomicallyInIsolatedDB() {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("lumina-batch-test-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let db = DatabaseManager(baseDirectory: tmpDir, dbFileName: "batch.sqlite", isPrivate: false)
+        defer { db.close() }
+
+        let srcId = UUID()
+        let id1 = UUID()
+        let id2 = UUID()
+        db.saveSource(MediaSource(id: srcId, name: "Test", kind: .local, localPath: tmpDir.path))
+        db.upsertScannedItems(sourceId: srcId, items: [
+            MediaItem(
+                id: id1, sourceId: srcId, relativePath: "A.mkv", fileName: "A.mkv",
+                fileSize: 1000, modifiedAt: Date(), title: "A", secondaryTitle: nil, year: nil,
+                mediaKind: .movie, seriesName: nil, seriesKey: nil, seasonNumber: nil, episodeNumber: nil,
+                qualityTags: [], duration: 0, width: 0, height: 0, videoCodec: nil, audioCodec: nil,
+                frameRate: nil, hdrType: nil, thumbnailPath: nil, probeStatus: .pending,
+                playbackPosition: 0, isWatched: false, lastPlayedAt: nil, addedAt: Date()
+            ),
+            MediaItem(
+                id: id2, sourceId: srcId, relativePath: "B.mkv", fileName: "B.mkv",
+                fileSize: 2000, modifiedAt: Date(), title: "B", secondaryTitle: nil, year: nil,
+                mediaKind: .movie, seriesName: nil, seriesKey: nil, seasonNumber: nil, episodeNumber: nil,
+                qualityTags: [], duration: 0, width: 0, height: 0, videoCodec: nil, audioCodec: nil,
+                frameRate: nil, hdrType: nil, thumbnailPath: nil, probeStatus: .pending,
+                playbackPosition: 0, isWatched: false, lastPlayedAt: nil, addedAt: Date()
+            )
+        ])
+
+        db.batchUpdateProbeResults([
+            DatabaseManager.ProbeUpdateBatchItem(
+                itemId: id1, duration: 3600, width: 3840, height: 2160, videoCodec: "HEVC", audioCodec: "AAC",
+                frameRate: 24, hdrType: "HDR10", thumbnailPath: nil, status: .done,
+                needsTimelineFix: false, timelineIssue: nil, capturedAt: nil, cameraModel: nil
+            ),
+            DatabaseManager.ProbeUpdateBatchItem(
+                itemId: id2, duration: 0, width: 0, height: 0, videoCodec: nil, audioCodec: nil,
+                frameRate: nil, hdrType: nil, thumbnailPath: nil, status: .downloading,
+                needsTimelineFix: false, timelineIssue: nil, capturedAt: nil, cameraModel: nil
+            )
+        ])
+
+        let fetched = Dictionary(uniqueKeysWithValues: db.fetchAllItems().map { ($0.id, $0) })
+        XCTAssertEqual(fetched[id1]?.probeStatus, .done)
+        XCTAssertEqual(fetched[id1]?.width, 3840)
+        XCTAssertEqual(fetched[id1]?.hdrType, "HDR10")
+        XCTAssertEqual(fetched[id2]?.probeStatus, .downloading)
+    }
+
     @MainActor
     func testRemoteServerIPv4EndpointsAndPrivacyIsolation() async throws {
         // Seed a private item to verify Remote API NEVER leaks Private Space data

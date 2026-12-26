@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ImageIO
 
 /// Bounded in-memory LRU cache for Normal Space thumbnails so LazyVGrid scrolling
 /// never re-reads or re-decodes JPEGs from SSD (0ms, zero flicker).
@@ -9,7 +10,35 @@ final class ThumbnailMemoryCache: @unchecked Sendable {
 
     private init() {
         cache.countLimit = 400
-        cache.totalCostLimit = 64 * 1024 * 1024 // 64 MB RAM cap
+        cache.totalCostLimit = 128 * 1024 * 1024 // 128 MB RAM cap for pre-decoded RGBA thumbnails
+    }
+
+    /// Eagerly decodes and scales a thumbnail JPEG off-main-thread via ImageIO so SwiftUI scrolling
+    /// never triggers synchronous JPEG decompression on the main thread.
+    static func decodeEagerly(fromFile path: String, maxPixelSize: Int = 560) -> NSImage? {
+        let url = URL(fileURLWithPath: path)
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return NSImage(contentsOfFile: path)
+        }
+        return decodeEagerly(fromSource: src, maxPixelSize: maxPixelSize) ?? NSImage(contentsOfFile: path)
+    }
+
+    static func decodeEagerly(fromData data: Data, maxPixelSize: Int = 560) -> NSImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return NSImage(data: data)
+        }
+        return decodeEagerly(fromSource: src, maxPixelSize: maxPixelSize) ?? NSImage(data: data)
+    }
+
+    private static func decodeEagerly(fromSource src: CGImageSource, maxPixelSize: Int) -> NSImage? {
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
     func image(for path: String) -> NSImage? {
@@ -86,7 +115,7 @@ struct LocalThumbnailImage: View {
                 if path.hasSuffix(".enc") {
                     return PrivateSpaceManager.shared.loadDecryptedThumbnail(at: path)
                 }
-                guard let img = NSImage(contentsOfFile: path) else { return nil }
+                guard let img = ThumbnailMemoryCache.decodeEagerly(fromFile: path) else { return nil }
                 ThumbnailMemoryCache.shared.store(img, for: path)
                 return img
             }.value

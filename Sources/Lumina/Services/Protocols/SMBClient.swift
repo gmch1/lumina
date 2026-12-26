@@ -219,8 +219,8 @@ final class SMBReadHandle {
     }
 
     private func preadSingle(ctx: OpaquePointer, fh: OpaquePointer, offset: UInt64, length: Int) throws -> Data {
-        var chunk = [UInt8](repeating: 0, count: length)
-        let bytesRead: Int32 = chunk.withUnsafeMutableBytes { rawBuf in
+        var data = Data(count: length)
+        let bytesRead: Int32 = data.withUnsafeMutableBytes { rawBuf in
             guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                 return -1
             }
@@ -230,7 +230,10 @@ final class SMBReadHandle {
             isHealthy = false
             throw SMBError.readFailed(SMBClient.lastError(ctx))
         }
-        return Data(chunk[0..<Int(bytesRead)])
+        if Int(bytesRead) < length {
+            data.count = Int(bytesRead)
+        }
+        return data
     }
 
     private final class AsyncPipelineState {
@@ -261,7 +264,7 @@ final class SMBReadHandle {
     ) throws -> Data {
         let sliceCount = (length + sliceSize - 1) / sliceSize
         let maxInFlight = 4
-        var buffer = [UInt8](repeating: 0, count: length)
+        var buffer = Data(count: length)
         let state = AsyncPipelineState(sliceCount: sliceCount)
 
         var serviceError: SMBError?
@@ -375,7 +378,10 @@ final class SMBReadHandle {
             let expected = min(sliceSize, length - idx * sliceSize)
             if r < expected { break }
         }
-        return Data(buffer[0..<totalBytes])
+        if totalBytes < length {
+            buffer.count = totalBytes
+        }
+        return buffer
     }
 
     /// Fires multiple scattered fixed-size reads (e.g. 17 × 4 KB zero-hole completeness checks)

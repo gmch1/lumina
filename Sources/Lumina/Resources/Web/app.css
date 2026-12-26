@@ -568,7 +568,11 @@
   .btn-secondary:hover { background: rgba(255,255,255,0.22); }
 
   /* Shelves & Grids */
-  .section { margin-bottom: 34px; }
+  .section {
+    margin-bottom: 34px;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 300px;
+  }
   .section-head {
     display: flex;
     align-items: baseline;
@@ -757,19 +761,12 @@
     aspect-ratio: 16 / 9;
     border-radius: var(--radius);
     overflow: hidden;
-    background: linear-gradient(110deg, #171c29 25%, #202738 48%, #171c29 72%);
-    background-size: 220% 100%;
-    animation: cardShimmer 1.6s ease-in-out infinite;
+    background: linear-gradient(135deg, #1a2030, #111520);
     border: 1px solid var(--border);
     box-shadow: 0 8px 22px rgba(0,0,0,0.34);
   }
   .card-thumb.img-ready {
-    animation: none;
     background: linear-gradient(135deg, #1d2333, #111520);
-  }
-  @keyframes cardShimmer {
-    0% { background-position: 100% 0; }
-    100% { background-position: -100% 0; }
   }
   .card:hover .card-thumb { border-color: var(--border-hover); box-shadow: 0 14px 32px rgba(0,0,0,0.52); }
   .card-thumb img {
@@ -786,14 +783,13 @@
     height: 26px;
     border-radius: 50%;
     border: 1px solid rgba(255,255,255,0.22);
-    background: rgba(0,0,0,0.62);
+    background: rgba(10,13,20,0.78);
     color: #fff;
     display: grid;
     place-items: center;
     cursor: pointer;
     opacity: 0;
     transition: opacity 0.15s, background 0.15s;
-    backdrop-filter: blur(8px);
     padding: 0;
     z-index: 4;
   }
@@ -859,9 +855,8 @@
     width: 48px;
     height: 48px;
     border-radius: 50%;
-    background: rgba(0,0,0,0.56);
+    background: rgba(10,13,20,0.72);
     border: 1px solid rgba(255,255,255,0.45);
-    backdrop-filter: blur(10px);
     display: grid;
     place-items: center;
   }
@@ -1975,4 +1970,130 @@
   .lightbox-nav-btn.hidden { display: none; }
   @media (hover: none) and (pointer: coarse) {
     .lightbox-nav-btn { display: none; }
+  }
+
+  /* Web Player Playback Mode Badge, Right-Click Menu & Stats Overlay */
+  .player-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .play-mode-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2.5px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: rgba(255,255,255,0.94);
+    border: 1px solid rgba(255,255,255,0.2);
+    background: rgba(255,255,255,0.12);
+    cursor: pointer;
+    flex-shrink: 0;
+    white-space: nowrap;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+  .play-mode-pill:hover { filter: brightness(1.12); }
+  .play-mode-pill .mode-dot, .ws-title-wrap .mode-dot {
+    width: 6.5px;
+    height: 6.5px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: #22c55e;
+  }
+  .play-mode-pill.direct { background: rgba(34, 197, 94, 0.22); border-color: rgba(34, 197, 94, 0.45); }
+  .play-mode-pill.direct .mode-dot { background: #4ade80; }
+  .play-mode-pill.remux { background: rgba(56, 189, 248, 0.22); border-color: rgba(56, 189, 248, 0.48); }
+  .play-mode-pill.remux .mode-dot { background: #38bdf8; }
+  .play-mode-pill.transcode { background: rgba(249, 115, 22, 0.22); border-color: rgba(249, 115, 22, 0.48); }
+  .play-mode-pill.transcode .mode-dot { background: #fb923c; }
+  .hud-icon-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.2);
+    background: rgba(15, 19, 28, 0.72);
+    color: #fff;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .hud-icon-btn:hover, .hud-icon-btn.active {
+    background: rgba(56, 189, 248, 0.25);
+    border-color: rgba(56, 189, 248, 0.55);
+  }
+  .web-stats-panel {
+    position: absolute;
+    top: 70px;
+    left: 22px;
+    width: min(368px, calc(100vw - 32px));
+    padding: 13px 14px;
+    border-radius: 13px;
+    background: rgba(10, 13, 20, 0.84);
+    border: 1px solid rgba(255,255,255,0.16);
+    box-shadow: 0 18px 46px rgba(0,0,0,0.62);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    z-index: 25;
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    color: rgba(255,255,255,0.92);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    line-height: 1.45;
+  }
+  .web-stats-panel.open { display: flex; }
+  .ws-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 7px;
+    border-bottom: 1px solid rgba(255,255,255,0.12);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    font-size: 12.5px;
+    font-weight: 700;
+  }
+  .ws-title-wrap { display: flex; align-items: center; gap: 7px; }
+  .ws-actions { display: flex; align-items: center; gap: 6px; }
+  .ws-icon-btn {
+    border: 1px solid rgba(255,255,255,0.16);
+    background: rgba(255,255,255,0.08);
+    color: rgba(255,255,255,0.88);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ws-icon-btn:hover { background: rgba(255,255,255,0.18); color: #fff; }
+  .ws-body { display: flex; flex-direction: column; gap: 5px; }
+  .ws-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .ws-k { color: rgba(255,255,255,0.52); flex-shrink: 0; }
+  .ws-v { text-align: right; word-break: break-word; color: rgba(255,255,255,0.92); }
+  .ws-sep { height: 1px; background: rgba(255,255,255,0.10); margin: 2px 0; }
+  .web-player-menu {
+    position: absolute;
+    min-width: 196px;
+    background: rgba(18, 22, 32, 0.96);
+    border: 1px solid rgba(255,255,255,0.16);
+    border-radius: 12px;
+    padding: 5px;
+    box-shadow: 0 18px 46px rgba(0,0,0,0.68);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    z-index: 30;
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .web-player-menu.open { display: flex; }
+  .wpm-sep { height: 1px; background: rgba(255,255,255,0.10); margin: 3px 6px; }
+  @media (max-width: 640px) {
+    .play-mode-pill { font-size: 10px; padding: 2px 6px; }
+    .hud-icon-btn { width: 28px; height: 28px; }
+    .web-stats-panel { top: 64px; left: 12px; width: calc(100vw - 24px); font-size: 11px; }
   }

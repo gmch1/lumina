@@ -36,6 +36,7 @@ final class PrivateThumbnailCache {
 
     private init() {
         cache.countLimit = 250
+        cache.totalCostLimit = 64 * 1024 * 1024 // 64 MB cap for pre-decoded private thumbnails
     }
 
     func image(forPath path: String) -> NSImage? {
@@ -43,7 +44,9 @@ final class PrivateThumbnailCache {
     }
 
     func store(_ image: NSImage, forPath path: String) {
-        cache.setObject(image, forKey: path as NSString)
+        let rep = image.representations.first
+        let cost = max(1, (rep?.pixelsWide ?? Int(image.size.width)) * (rep?.pixelsHigh ?? Int(image.size.height)) * 4)
+        cache.setObject(image, forKey: path as NSString, cost: cost)
     }
 
     func remove(forPath path: String) {
@@ -368,7 +371,7 @@ final class PrivateSpaceManager: ObservableObject {
         }
         guard let raw = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let plain = decryptData(raw),
-              let img = NSImage(data: plain) else {
+              let img = ThumbnailMemoryCache.decodeEagerly(fromData: plain) else {
             return nil
         }
         // Re-verify session generation atomically under lock so a concurrent `lock()` cannot be re-populated!

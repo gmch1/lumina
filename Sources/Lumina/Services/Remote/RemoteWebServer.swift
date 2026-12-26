@@ -2,6 +2,7 @@ import Foundation
 import Network
 import Darwin
 import IOKit.pwr_mgt
+import SystemConfiguration
 
 struct LocalIPv4Address: Identifiable, Hashable {
     let interfaceName: String
@@ -116,6 +117,7 @@ final class RemoteWebServer: ObservableObject {
     @Published var allowWebPrivateAccess: Bool {
         didSet {
             UserDefaults.standard.set(allowWebPrivateAccess, forKey: Self.allowWebPrivateKey)
+            apiState.setAllowWebPrivateAccess(allowWebPrivateAccess)
             if !allowWebPrivateAccess {
                 revokeAllPrivateSessions()
             }
@@ -125,23 +127,18 @@ final class RemoteWebServer: ObservableObject {
     private weak var library: LibraryManager?
     private let listenerQueue = DispatchQueue(label: "com.lumina.remote.web.listener", qos: .userInitiated)
     private var listener: NWListener?
-    private let transcoderRegistry = RemoteProcessRegistry()
-    private let privateTranscoderRegistry = RemoteProcessRegistry()
+    nonisolated private let transcoderRegistry = RemoteProcessRegistry()
+    nonisolated private let privateTranscoderRegistry = RemoteProcessRegistry()
     private var sleepAssertionID: IOPMAssertionID = 0
     private var wasRunningBeforeSleep = false
     private var wakeResumeTask: Task<Void, Never>?
-    /// In-memory per-browser-tab session tokens for Web Private Space (never persisted to disk).
-    private var privateSessionTokens: Set<String> = []
-    private var webPrivateDatabase: DatabaseManager?
-    private var cachedNormalSnapshot: (version: Int64, snap: NormalLibrarySnapshot)?
-    private var cachedPrivateSnapshot: (version: Int64, snap: NormalLibrarySnapshot)?
-    private var cachedNormalLibraryJSON: (version: Int64, data: Data, gzip: Data?)?
-    private var cachedPrivateLibraryJSON: (version: Int64, token: String, data: Data, gzip: Data?)?
+
+    /// Lock-guarded off-MainActor state store for high-concurrency LAN HTTP APIs,
+    /// snapshot/JSON caching, and Private Space session tokens (never blocks Mac UI / MPV rendering!).
+    nonisolated private let apiState = RemoteAPIStateStore()
 
     /// Active HTTP/1.1 Keep-Alive connection sessions (fixed-length responses only; detached for streaming).
     nonisolated private let httpSessionRegistry = HTTPConnectionSessionRegistry()
-    /// Deduplicates concurrent headless probe runs per source ID.
-    private var activeHeadlessProbeSourceIds: Set<UUID> = []
 
     nonisolated private static let cssETag: String = makeStaticETag(RemoteWebUI.appCSSData)
     nonisolated private static let jsETag: String = makeStaticETag(RemoteWebUI.appJSData)
@@ -174,7 +171,13 @@ final class RemoteWebServer: ObservableObject {
         } else {
             self.allowWebPrivateAccess = UserDefaults.standard.bool(forKey: Self.allowWebPrivateKey)
         }
-        self.lanAddresses = NetworkInterfaceHelper.activeLANIPv4Addresses()
+        let initialAddrs = NetworkInterfaceHelper.activeLANIPv4Addresses()
+        self.lanAddresses = initialAddrs
+        self.apiState.syncConfig(
+            allowWebPrivateAccess: self.allowWebPrivateAccess,
+            activePort: self.activePort,
+            lanAddresses: initialAddrs
+        )
         // Activate macOS AC/Battery + Low Power + Lid-Close/Sleep monitoring immediately
         _ = PowerStateMonitor.shared
     }
@@ -194,7 +197,9 @@ final class RemoteWebServer: ObservableObject {
     }
 
     func refreshAddresses() {
-        lanAddresses = NetworkInterfaceHelper.activeLANIPv4Addresses()
+        let addrs = NetworkInterfaceHelper.activeLANIPv4Addresses()
+        lanAddresses = addrs
+        apiState.setAddresses(addrs, activePort: activePort)
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -340,15 +345,12 @@ final class RemoteWebServer: ObservableObject {
 
     /// Immediately revokes all browser Private Space sessions, kills private web transcoders, and closes web private DB handle.
     func revokeAllPrivateSessions() {
-        privateSessionTokens.removeAll()
+        let closedDB = apiState.revokeAllPrivateSessions()
         privateTranscoderRegistry.terminateAll()
         SeekThumbnailService.shared.purgePrivateCache()
         SubtitleService.purgePrivateCache()
         BackgroundTaskCenter.shared.purgePrivateTasks()
-        cachedPrivateSnapshot = nil
-        cachedPrivateLibraryJSON = nil
-        webPrivateDatabase?.close()
-        webPrivateDatabase = nil
+        closedDB?.close()
         if !(library?.isPrivateMode ?? false) {
             SMBStreamingServer.shared.purgePrivateTargets()
             PrivateSpaceManager.shared.lock()
@@ -683,18 +685,20 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        // Route API calls
+        // Route API calls completely off @MainActor so LAN browsing/thumbs/streaming NEVER stall Mac UI or MPV OpenGL!
         let privateTokenHeader = parseHeader(headerText, name: "x-lumina-private-token")
-        Task { @MainActor [weak self] in
+        let rangeHeader = parseHeader(headerText, name: "range")
+        let apiSegments = Array(segments.dropFirst())
+        Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else {
                 connection.cancel()
                 return
             }
             await self.handleAPI(
                 method: method,
-                segments: Array(segments.dropFirst()),
+                segments: apiSegments,
                 queryItems: queryItems,
-                rangeHeader: self.parseHeader(headerText, name: "range"),
+                rangeHeader: rangeHeader,
                 ifNoneMatch: ifNoneMatch,
                 privateTokenHeader: privateTokenHeader,
                 body: body,
@@ -704,14 +708,22 @@ final class RemoteWebServer: ObservableObject {
         }
     }
 
-    // MARK: - Normal-Space Snapshot (Strictly Isolated from Private Space)
+    // MARK: - Normal-Space Snapshot (Precomputed Sections, Strictly Isolated from Private Space)
 
-    private struct NormalLibrarySnapshot {
+    struct NormalLibrarySnapshot: @unchecked Sendable {
         let dataVersion: Int64
         let sources: [MediaSource]
         let items: [MediaItem]
         let sourcesById: [UUID: MediaSource]
         let itemsById: [UUID: MediaItem]
+        let homeMediaSourceIds: Set<UUID>
+        let cinemaItems: [MediaItem]
+        let homeMediaItems: [MediaItem]
+        let continueWatchingItems: [MediaItem]
+        let recentlyAddedItems: [MediaItem]
+        let movieItems: [MediaItem]
+        let seriesGroups: [SeriesGroup]
+        let heroItem: MediaItem?
 
         init(dataVersion: Int64, sources: [MediaSource], items: [MediaItem]) {
             self.dataVersion = dataVersion
@@ -719,49 +731,27 @@ final class RemoteWebServer: ObservableObject {
             self.items = items
             self.sourcesById = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0) })
             self.itemsById = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-        }
-
-        func item(id: UUID) -> MediaItem? { itemsById[id] }
-        func source(for item: MediaItem) -> MediaSource? { sourcesById[item.sourceId] }
-
-        var homeMediaSourceIds: Set<UUID> {
-            Set(sources.filter { $0.contentType == .homeMedia }.map(\.id))
-        }
-
-        var cinemaItems: [MediaItem] {
-            let homeIds = homeMediaSourceIds
-            return items.filter { !homeIds.contains($0.sourceId) && $0.mediaKind != .photo }
-        }
-
-        var homeMediaItems: [MediaItem] {
-            let homeIds = homeMediaSourceIds
-            return items
+            let homeIds = Set(sources.filter { $0.contentType == .homeMedia }.map(\.id))
+            self.homeMediaSourceIds = homeIds
+            let cinema = items.filter { !homeIds.contains($0.sourceId) && $0.mediaKind != .photo }
+            self.cinemaItems = cinema
+            self.homeMediaItems = items
                 .filter { homeIds.contains($0.sourceId) || $0.mediaKind == .photo }
                 .sorted { ($0.capturedAt ?? $0.modifiedAt) > ($1.capturedAt ?? $1.modifiedAt) }
-        }
-
-        var continueWatchingItems: [MediaItem] {
-            cinemaItems
+            let cw = cinema
                 .filter(\.isInProgress)
                 .sorted { ($0.lastPlayedAt ?? .distantPast) > ($1.lastPlayedAt ?? .distantPast) }
-        }
-
-        var recentlyAddedItems: [MediaItem] {
-            cinemaItems.sorted { $0.modifiedAt > $1.modifiedAt }
-        }
-
-        var movieItems: [MediaItem] {
-            cinemaItems
+            self.continueWatchingItems = cw
+            let recent = cinema.sorted { $0.modifiedAt > $1.modifiedAt }
+            self.recentlyAddedItems = recent
+            self.movieItems = cinema
                 .filter { $0.mediaKind != .episode }
                 .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-        }
-
-        var seriesGroups: [SeriesGroup] {
-            let episodes = cinemaItems.filter { $0.mediaKind == .episode }
+            let episodes = cinema.filter { $0.mediaKind == .episode }
             let grouped = Dictionary(grouping: episodes) { item in
                 item.seriesKey ?? item.seriesName?.lowercased() ?? item.title.lowercased()
             }
-            return grouped.compactMap { key, eps -> SeriesGroup? in
+            self.seriesGroups = grouped.compactMap { key, eps -> SeriesGroup? in
                 guard let first = eps.first else { return nil }
                 let sortedEps = eps.sorted {
                     ($0.seasonNumber ?? 1, $0.episodeNumber ?? 0, $0.fileName) <
@@ -775,73 +765,84 @@ final class RemoteWebServer: ObservableObject {
                     episodes: sortedEps
                 )
             }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+
+            if let c = cw.first(where: { !$0.isIncompleteDownload }) {
+                self.heroItem = c
+            } else if let withThumb = recent.first(where: { $0.thumbnailPath != nil && !$0.isIncompleteDownload }) {
+                self.heroItem = withThumb
+            } else {
+                self.heroItem = recent.first(where: { !$0.isIncompleteDownload }) ?? recent.first
+            }
         }
 
-        var heroItem: MediaItem? {
-            if let cw = continueWatchingItems.first(where: { !$0.isIncompleteDownload }) { return cw }
-            if let withThumb = recentlyAddedItems.first(where: { $0.thumbnailPath != nil && !$0.isIncompleteDownload }) { return withThumb }
-            return recentlyAddedItems.first(where: { !$0.isIncompleteDownload }) ?? recentlyAddedItems.first
-        }
+        func item(id: UUID) -> MediaItem? { itemsById[id] }
+        func source(for item: MediaItem) -> MediaSource? { sourcesById[item.sourceId] }
 
         func items(for sourceId: UUID) -> [MediaItem] {
             items
                 .filter { $0.sourceId == sourceId }
                 .sorted { $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending }
         }
+
+        /// Returns a new snapshot with a single item's playback progress patched in-memory (zero SQLite table scan!).
+        func patchingProgress(
+            itemId: UUID,
+            position: Double,
+            duration: Double?,
+            isWatched: Bool,
+            playedAt: Date,
+            newVersion: Int64
+        ) -> NormalLibrarySnapshot? {
+            guard let idx = items.firstIndex(where: { $0.id == itemId }) else { return nil }
+            var updated = items
+            updated[idx].playbackPosition = position
+            if let duration, duration > 1 {
+                updated[idx].duration = duration
+            }
+            updated[idx].isWatched = isWatched
+            updated[idx].lastPlayedAt = playedAt
+            return NormalLibrarySnapshot(dataVersion: newVersion, sources: sources, items: updated)
+        }
     }
 
-    /// Always reads strictly from Normal Space (`DatabaseManager.shared`), NEVER touching Private Space.
-    /// Uses SQLite `currentDataVersion()` to serve O(1) RAM snapshots without full-table scans or AES re-decryption!
-    func terminateTranscoders(itemIds: [UUID], isPrivate: Bool) {
+    nonisolated func terminateTranscoders(itemIds: [UUID], isPrivate: Bool) {
         let registry = isPrivate ? privateTranscoderRegistry : transcoderRegistry
         registry.terminate(itemIds: Set(itemIds))
     }
 
-    func invalidateSnapshotCache(isPrivate isPriv: Bool) {
-        if isPriv {
-            cachedPrivateSnapshot = nil
-            cachedPrivateLibraryJSON = nil
-        } else {
-            cachedNormalSnapshot = nil
-            cachedNormalLibraryJSON = nil
-        }
+    nonisolated func invalidateSnapshotCache(isPrivate isPriv: Bool) {
+        apiState.invalidateSnapshotCache(isPrivate: isPriv)
     }
 
-    private func normalSnapshot() -> NormalLibrarySnapshot {
+    nonisolated private func normalSnapshot() -> NormalLibrarySnapshot {
         let db = DatabaseManager.shared
         let ver = db.currentDataVersion()
-        if let cached = cachedNormalSnapshot, cached.version == ver {
-            return cached.snap
+        if let cached = apiState.cachedSnapshot(isPrivate: false, expectedVersion: ver) {
+            return cached
         }
         let snap = NormalLibrarySnapshot(dataVersion: ver, sources: db.fetchSources(), items: db.fetchAllItems())
-        cachedNormalSnapshot = (ver, snap)
+        apiState.storeSnapshot(snap, isPrivate: false, privateGen: nil)
         return snap
     }
 
-    private func resolvePrivateDatabase() -> DatabaseManager? {
-        guard PrivateSpaceManager.shared.isUnlocked else { return nil }
-        if let webPrivateDatabase { return webPrivateDatabase }
-        let db = DatabaseManager(
-            baseDirectory: PrivateSpaceManager.shared.privateRootDirectory,
-            dbFileName: "private.sqlite",
-            isPrivate: true
-        )
-        webPrivateDatabase = db
-        return db
+    nonisolated private func resolvePrivateDatabase(privateGen: UInt64) -> DatabaseManager? {
+        guard PrivateSpaceManager.shared.isSessionValid(generation: privateGen) else { return nil }
+        return apiState.resolvePrivateDatabase(privateGen: privateGen)
     }
 
-    private func privateSnapshot() -> NormalLibrarySnapshot? {
-        guard let db = resolvePrivateDatabase() else { return nil }
+    nonisolated private func privateSnapshot(privateGen: UInt64) -> NormalLibrarySnapshot? {
+        guard let db = resolvePrivateDatabase(privateGen: privateGen) else { return nil }
         let ver = db.currentDataVersion()
-        if let cached = cachedPrivateSnapshot, cached.version == ver {
-            return cached.snap
+        if let cached = apiState.cachedSnapshot(isPrivate: true, expectedVersion: ver) {
+            return cached
         }
         let snap = NormalLibrarySnapshot(dataVersion: ver, sources: db.fetchSources(), items: db.fetchAllItems())
-        cachedPrivateSnapshot = (ver, snap)
+        guard PrivateSpaceManager.shared.isSessionValid(generation: privateGen) else { return nil }
+        apiState.storeSnapshot(snap, isPrivate: true, privateGen: privateGen)
         return snap
     }
 
-    private func buildRemoteAccess(for source: MediaSource, isPrivate: Bool) -> RemoteSourceAccess? {
+    nonisolated private func buildRemoteAccess(for source: MediaSource, isPrivate: Bool) -> RemoteSourceAccess? {
         let password = source.keychainAccount.flatMap { account in
             isPrivate
                 ? PrivateSpaceManager.shared.loadPrivatePassword(account: account)
@@ -866,7 +867,7 @@ final class RemoteWebServer: ObservableObject {
         }
     }
 
-    private func bridgeInputString(for item: MediaItem, source: MediaSource, isPrivate: Bool) -> String? {
+    nonisolated private func bridgeInputString(for item: MediaItem, source: MediaSource, isPrivate: Bool) -> String? {
         guard let access = buildRemoteAccess(for: source, isPrivate: isPrivate) else { return nil }
         switch access {
         case .local(let base):
@@ -886,17 +887,16 @@ final class RemoteWebServer: ObservableObject {
         }
     }
 
-    private func generateSessionToken() -> String {
+    nonisolated private func generateSessionToken() -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    private func isValidPrivateToken(_ token: String?) -> Bool {
-        guard allowWebPrivateAccess,
-              PrivateSpaceManager.shared.isUnlocked,
-              let token, !token.isEmpty else { return false }
-        return privateSessionTokens.contains(token)
+    nonisolated private func isValidPrivateToken(_ token: String?) -> Bool {
+        guard let token, !token.isEmpty else { return false }
+        guard PrivateSpaceManager.shared.currentSessionGeneration() != nil else { return false }
+        return apiState.isValidPrivateToken(token)
     }
 
     private struct SpaceAPIContext {
@@ -904,6 +904,7 @@ final class RemoteWebServer: ObservableObject {
         let database: DatabaseManager
         let isPrivate: Bool
         let privateToken: String?
+        let privateGen: UInt64?
 
         var apiPrefix: String { isPrivate ? "/api/private" : "/api" }
         var mediaCacheHeader: String { isPrivate ? "Cache-Control: no-store, private\r\n" : "Cache-Control: public, max-age=86400\r\n" }
@@ -911,7 +912,7 @@ final class RemoteWebServer: ObservableObject {
         var subtitleCacheHeader: String { isPrivate ? "Cache-Control: no-store, private\r\n" : "" }
     }
 
-    private func handleAPI(
+    nonisolated private func handleAPI(
         method: String,
         segments: [String],
         queryItems: [URLQueryItem],
@@ -944,14 +945,14 @@ final class RemoteWebServer: ObservableObject {
 
         // GET /api/info
         if method == "GET" && segments == ["info"] {
-            let hostName = Host.current().localizedName ?? "Mac"
+            let cfg = apiState.infoConfigSnapshot()
             let payload: [String: Any] = [
                 "name": "Lumina",
-                "hostName": hostName,
+                "hostName": cfg.hostName,
                 "version": AppVersions.appVersion,
-                "port": activePort,
-                "webPrivateEnabled": allowWebPrivateAccess,
-                "ipv4Addresses": lanAddresses.map { ["interface": $0.interfaceName, "label": $0.displayLabel, "ip": $0.ip, "url": $0.urlString(port: activePort)] },
+                "port": cfg.activePort,
+                "webPrivateEnabled": cfg.allowWebPrivateAccess,
+                "ipv4Addresses": cfg.lanAddresses.map { ["interface": $0.interfaceName, "label": $0.displayLabel, "ip": $0.ip, "url": $0.urlString(port: cfg.activePort)] },
                 "counts": [
                     "sources": snap.sources.count,
                     "movies": snap.movieItems.count,
@@ -966,14 +967,16 @@ final class RemoteWebServer: ObservableObject {
 
         // POST /api/scan
         if method == "POST" && segments == ["scan"] {
-            if let library, !library.isPrivateMode {
-                library.rescanAll()
+            await MainActor.run {
+                if let library, !library.isPrivateMode {
+                    library.rescanAll()
+                }
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
         }
 
-        let ctx = SpaceAPIContext(snapshot: snap, database: .shared, isPrivate: false, privateToken: nil)
+        let ctx = SpaceAPIContext(snapshot: snap, database: .shared, isPrivate: false, privateToken: nil, privateGen: nil)
         await handleSpaceMediaAPI(
             context: ctx,
             method: method,
@@ -988,7 +991,7 @@ final class RemoteWebServer: ObservableObject {
     }
 
     /// Unified media endpoint handler shared by Normal Space (`/api/...`) and Private Space (`/api/private/...`).
-    private func handleSpaceMediaAPI(
+    nonisolated private func handleSpaceMediaAPI(
         context: SpaceAPIContext,
         method: String,
         segments: [String],
@@ -1011,21 +1014,33 @@ final class RemoteWebServer: ObservableObject {
             }
             let data: Data
             let gzipData: Data?
-            if !isPriv, let cached = cachedNormalLibraryJSON, cached.version == snap.dataVersion {
-                data = cached.data
-                gzipData = cached.gzip
-            } else if isPriv, let tok = context.privateToken, let cached = cachedPrivateLibraryJSON,
-                      cached.version == snap.dataVersion && cached.token == tok {
+            if let cached = apiState.cachedLibraryJSON(isPrivate: isPriv, version: snap.dataVersion, token: context.privateToken) {
                 data = cached.data
                 gzipData = cached.gzip
             } else {
                 let payload = buildLibraryPayload(snap: snap, privateToken: context.privateToken)
                 data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{}".utf8)
                 gzipData = GzipCompressor.compress(data)
-                if isPriv, let tok = context.privateToken {
-                    cachedPrivateLibraryJSON = (snap.dataVersion, tok, data, gzipData)
-                } else if !isPriv {
-                    cachedNormalLibraryJSON = (snap.dataVersion, data, gzipData)
+                if isPriv {
+                    guard let gen = context.privateGen,
+                          let tok = context.privateToken,
+                          PrivateSpaceManager.shared.isSessionValid(generation: gen),
+                          apiState.isValidPrivateToken(tok) else {
+                        sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                        return
+                    }
+                    apiState.storeLibraryJSON(data: data, gzip: gzipData, isPrivate: true, version: snap.dataVersion, token: tok, privateGen: gen)
+                } else {
+                    apiState.storeLibraryJSON(data: data, gzip: gzipData, isPrivate: false, version: snap.dataVersion, token: nil, privateGen: nil)
+                }
+            }
+            if isPriv {
+                guard let gen = context.privateGen,
+                      let tok = context.privateToken,
+                      PrivateSpaceManager.shared.isSessionValid(generation: gen),
+                      apiState.isValidPrivateToken(tok) else {
+                    sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                    return
                 }
             }
             let hdrs = isPriv ? "Cache-Control: no-store, private\r\n" : "Cache-Control: no-cache\r\nETag: \(etag)\r\n"
@@ -1036,8 +1051,10 @@ final class RemoteWebServer: ObservableObject {
         if method == "POST" && segments == ["clear-progress"] {
             StorageManager.clearPlaybackHistory(database: db)
             invalidateSnapshotCache(isPrivate: isPriv)
-            if let library, library.isPrivateMode == isPriv {
-                library.reloadFromDatabase()
+            await MainActor.run {
+                if let library, library.isPrivateMode == isPriv {
+                    library.reloadFromDatabase()
+                }
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
@@ -1045,86 +1062,96 @@ final class RemoteWebServer: ObservableObject {
 
         // GET /console — Live on-demand memory/runtime telemetry & space-isolated task queue
         if method == "GET" && segments == ["console"] {
-            let res = BackgroundTaskCenter.shared.sampleResources(isPrivate: isPriv)
-            let tasks = BackgroundTaskCenter.shared.tasks(isPrivate: isPriv)
-            let serializedTasks: [[String: Any]] = tasks.prefix(10).map { t in
-                var d: [String: Any] = [
-                    "id": t.id.uuidString,
-                    "kind": t.kind.rawValue,
-                    "shortLabel": t.kind.shortLabel,
-                    "title": t.title,
-                    "status": t.status.rawValue,
-                    "statusLabel": t.statusLabel,
-                    "isActive": t.isActive,
-                    "completedUnits": t.completedUnits,
-                    "totalUnits": t.totalUnits,
-                    "failedUnits": t.failedUnits,
-                    "detail": t.currentDetail
+            let payload: [String: Any] = await MainActor.run {
+                let res = BackgroundTaskCenter.shared.sampleResources(isPrivate: isPriv)
+                let tasks = BackgroundTaskCenter.shared.tasks(isPrivate: isPriv)
+                let serializedTasks: [[String: Any]] = tasks.prefix(10).map { t in
+                    var d: [String: Any] = [
+                        "id": t.id.uuidString,
+                        "kind": t.kind.rawValue,
+                        "shortLabel": t.kind.shortLabel,
+                        "title": t.title,
+                        "status": t.status.rawValue,
+                        "statusLabel": t.statusLabel,
+                        "isActive": t.isActive,
+                        "completedUnits": t.completedUnits,
+                        "totalUnits": t.totalUnits,
+                        "failedUnits": t.failedUnits,
+                        "detail": t.currentDetail
+                    ]
+                    if let p = t.progress { d["progress"] = p }
+                    return d
+                }
+                return [
+                    "memory": [
+                        "appBytes": res.appMemoryBytes,
+                        "appFormatted": res.appMemoryFormatted,
+                        "systemBytes": res.systemTotalMemoryBytes,
+                        "systemFormatted": res.systemMemoryFormatted
+                    ],
+                    "runtime": [
+                        "networkBytesPerSec": res.networkBytesPerSec,
+                        "networkFormatted": res.networkSpeedFormatted,
+                        "activeTranscodes": res.activeTranscodes,
+                        "transcodeLabel": res.transcodeLabel,
+                        "webServiceLabel": res.webServiceLabel,
+                        "webServerRunning": res.webServerRunning,
+                        "pooledSMBHandles": res.pooledSMBHandles,
+                        "activeSeekExtracts": res.activeSeekExtracts,
+                        "powerLabel": res.powerLabel,
+                        "isOnACPower": res.isOnACPower,
+                        "isLowPowerMode": res.isLowPowerMode,
+                        "isPreventingSleep": res.isPreventingSleep
+                    ],
+                    "tasks": serializedTasks,
+                    "hasActiveTasks": tasks.contains(where: \.isActive)
                 ]
-                if let p = t.progress { d["progress"] = p }
-                return d
             }
-            let payload: [String: Any] = [
-                "memory": [
-                    "appBytes": res.appMemoryBytes,
-                    "appFormatted": res.appMemoryFormatted,
-                    "systemBytes": res.systemTotalMemoryBytes,
-                    "systemFormatted": res.systemMemoryFormatted
-                ],
-                "runtime": [
-                    "networkBytesPerSec": res.networkBytesPerSec,
-                    "networkFormatted": res.networkSpeedFormatted,
-                    "activeTranscodes": res.activeTranscodes,
-                    "transcodeLabel": res.transcodeLabel,
-                    "webServiceLabel": res.webServiceLabel,
-                    "webServerRunning": res.webServerRunning,
-                    "pooledSMBHandles": res.pooledSMBHandles,
-                    "activeSeekExtracts": res.activeSeekExtracts,
-                    "powerLabel": res.powerLabel,
-                    "isOnACPower": res.isOnACPower,
-                    "isLowPowerMode": res.isLowPowerMode,
-                    "isPreventingSleep": res.isPreventingSleep
-                ],
-                "tasks": serializedTasks,
-                "hasActiveTasks": tasks.contains(where: \.isActive)
-            ]
             sendJSON(connection, status: "200 OK", payload: payload)
             return
         }
 
         // POST /tasks/cancel — Cancels active scan/scrape tasks in the current space
         if method == "POST" && segments == ["tasks", "cancel"] {
-            BackgroundTaskCenter.shared.cancelActiveTasks(isPrivate: isPriv)
+            await MainActor.run { BackgroundTaskCenter.shared.cancelActiveTasks(isPrivate: isPriv) }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
         }
 
         // POST /tasks/clear — Clears completed task history in the current space
         if method == "POST" && segments == ["tasks", "clear"] {
-            BackgroundTaskCenter.shared.clearCompletedHistory(isPrivate: isPriv)
+            await MainActor.run { BackgroundTaskCenter.shared.clearCompletedHistory(isPrivate: isPriv) }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
         }
 
         // POST /console/trim-memory — Releases non-essential RAM caches cleanly
         if method == "POST" && segments == ["console", "trim-memory"] {
-            BackgroundTaskCenter.shared.trimMemoryCaches(isPrivate: isPriv)
-            let res = BackgroundTaskCenter.shared.sampleResources(isPrivate: isPriv)
+            let (formatted, bytes) = await MainActor.run { () -> (String, UInt64) in
+                BackgroundTaskCenter.shared.trimMemoryCaches(isPrivate: isPriv)
+                let res = BackgroundTaskCenter.shared.sampleResources(isPrivate: isPriv)
+                return (res.appMemoryFormatted, res.appMemoryBytes)
+            }
             sendJSON(connection, status: "200 OK", payload: [
                 "ok": true,
-                "appFormatted": res.appMemoryFormatted,
-                "appBytes": res.appMemoryBytes
+                "appFormatted": formatted,
+                "appBytes": bytes
             ])
             return
         }
 
         // POST /scan (works in both Normal Space and Private Space)
         if method == "POST" && segments == ["scan"] {
-            if let library, library.isPrivateMode == isPriv {
-                library.rescanAll()
-            } else {
+            let handledByActiveLibrary = await MainActor.run { () -> Bool in
+                if let library, library.isPrivateMode == isPriv {
+                    library.rescanAll()
+                    return true
+                }
+                return false
+            }
+            if !handledByActiveLibrary {
                 let allSources = db.fetchSources()
-                Task {
+                Task.detached(priority: .utility) {
                     for src in allSources {
                         await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: false)
                     }
@@ -1138,11 +1165,16 @@ final class RemoteWebServer: ObservableObject {
         if method == "POST" && segments == ["scrape"] {
             let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
             let force = (json["force"] as? Bool) ?? false
-            if let library, library.isPrivateMode == isPriv {
-                library.scrapeAll(forceRefresh: force)
-            } else {
+            let handledByActiveLibrary = await MainActor.run { () -> Bool in
+                if let library, library.isPrivateMode == isPriv {
+                    library.scrapeAll(forceRefresh: force)
+                    return true
+                }
+                return false
+            }
+            if !handledByActiveLibrary {
                 let allSources = db.fetchSources()
-                Task {
+                Task.detached(priority: .utility) {
                     for src in allSources {
                         await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: force)
                     }
@@ -1190,8 +1222,10 @@ final class RemoteWebServer: ObservableObject {
             src.name = trimmed
             db.saveSource(src)
             invalidateSnapshotCache(isPrivate: isPriv)
-            if let library, library.isPrivateMode == isPriv {
-                library.reloadFromDatabase()
+            await MainActor.run {
+                if let library, library.isPrivateMode == isPriv {
+                    library.reloadFromDatabase()
+                }
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true, "name": trimmed])
             return
@@ -1206,10 +1240,15 @@ final class RemoteWebServer: ObservableObject {
             }
             let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
             let force = (segments[2] == "scrape") ? ((json["force"] as? Bool) ?? false) : false
-            if let library, library.isPrivateMode == isPriv {
-                library.scrapeSource(src, forceRefresh: force)
-            } else {
-                Task { await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: force) }
+            let handledByActiveLibrary = await MainActor.run { () -> Bool in
+                if let library, library.isPrivateMode == isPriv {
+                    library.scrapeSource(src, forceRefresh: force)
+                    return true
+                }
+                return false
+            }
+            if !handledByActiveLibrary {
+                Task.detached(priority: .utility) { await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: force) }
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
@@ -1223,9 +1262,14 @@ final class RemoteWebServer: ObservableObject {
                 sendJSON(connection, status: "404 Not Found", payload: ["error": "未找到该媒体库"])
                 return
             }
-            if let library, library.isPrivateMode == isPriv {
-                library.removeSource(src)
-            } else {
+            let handledByActiveLibrary = await MainActor.run { () -> Bool in
+                if let library, library.isPrivateMode == isPriv {
+                    library.removeSource(src)
+                    return true
+                }
+                return false
+            }
+            if !handledByActiveLibrary {
                 if let account = src.keychainAccount {
                     if isPriv {
                         PrivateSpaceManager.shared.deletePrivatePassword(account: account)
@@ -1461,6 +1505,7 @@ final class RemoteWebServer: ObservableObject {
                 return
             }
             let now = Date()
+            let verBefore = db.currentDataVersion()
             db.updatePlaybackProgress(
                 itemId: itemId,
                 position: 0,
@@ -1468,21 +1513,39 @@ final class RemoteWebServer: ObservableObject {
                 isWatched: false,
                 playedAt: now
             )
-            invalidateSnapshotCache(isPrivate: isPriv)
-            if let library, library.isPrivateMode == isPriv {
-                library.applyExternalPlaybackProgress(
-                    itemId: itemId,
-                    position: 0,
-                    duration: nil,
-                    isWatched: false,
-                    playedAt: now
-                )
+            let verAfter = db.currentDataVersion()
+            apiState.patchProgressOrInvalidate(
+                isPrivate: isPriv,
+                privateGen: privateGen,
+                itemId: itemId,
+                position: 0,
+                duration: nil,
+                isWatched: false,
+                playedAt: now,
+                verBefore: verBefore,
+                verAfter: verAfter
+            )
+            await MainActor.run {
+                if let library, library.isPrivateMode == isPriv {
+                    library.applyExternalPlaybackProgress(
+                        itemId: itemId,
+                        position: 0,
+                        duration: nil,
+                        isWatched: false,
+                        playedAt: now
+                    )
+                }
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
         }
 
         if method == "POST" && segments.count == 3 && segments[0] == "items" && segments[2] == "progress" {
+            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if isPriv && privateGen == nil {
+                sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私空间已锁定"])
+                return
+            }
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.item(id: itemId),
                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
@@ -1494,6 +1557,7 @@ final class RemoteWebServer: ObservableObject {
             let watched = dur > 10 && (pos / dur) >= 0.94
             let storedPos = watched ? 0 : pos
             let now = Date()
+            let verBefore = db.currentDataVersion()
             db.updatePlaybackProgress(
                 itemId: itemId,
                 position: storedPos,
@@ -1501,20 +1565,39 @@ final class RemoteWebServer: ObservableObject {
                 isWatched: watched,
                 playedAt: now
             )
-            if let library, library.isPrivateMode == isPriv {
-                library.applyExternalPlaybackProgress(
-                    itemId: itemId,
-                    position: storedPos,
-                    duration: dur > 1 ? dur : nil,
-                    isWatched: watched,
-                    playedAt: now
-                )
+            let verAfter = db.currentDataVersion()
+            apiState.patchProgressOrInvalidate(
+                isPrivate: isPriv,
+                privateGen: privateGen,
+                itemId: itemId,
+                position: storedPos,
+                duration: dur > 1 ? dur : nil,
+                isWatched: watched,
+                playedAt: now,
+                verBefore: verBefore,
+                verAfter: verAfter
+            )
+            await MainActor.run {
+                if let library, library.isPrivateMode == isPriv {
+                    library.applyExternalPlaybackProgress(
+                        itemId: itemId,
+                        position: storedPos,
+                        duration: dur > 1 ? dur : nil,
+                        isWatched: watched,
+                        playedAt: now
+                    )
+                }
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
         }
 
         if method == "POST" && segments.count == 3 && segments[0] == "items" && segments[2] == "watched" {
+            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if isPriv && privateGen == nil {
+                sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私空间已锁定"])
+                return
+            }
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.item(id: itemId) else {
                 sendJSON(connection, status: "404 Not Found", payload: ["error": "Item not found"])
@@ -1523,6 +1606,7 @@ final class RemoteWebServer: ObservableObject {
             let newWatched = !item.isWatched
             let newPos = newWatched ? 0 : item.playbackPosition
             let now = Date()
+            let verBefore = db.currentDataVersion()
             db.updatePlaybackProgress(
                 itemId: itemId,
                 position: newPos,
@@ -1530,14 +1614,28 @@ final class RemoteWebServer: ObservableObject {
                 isWatched: newWatched,
                 playedAt: now
             )
-            if let library, library.isPrivateMode == isPriv {
-                library.applyExternalPlaybackProgress(
-                    itemId: itemId,
-                    position: newPos,
-                    duration: nil,
-                    isWatched: newWatched,
-                    playedAt: now
-                )
+            let verAfter = db.currentDataVersion()
+            apiState.patchProgressOrInvalidate(
+                isPrivate: isPriv,
+                privateGen: privateGen,
+                itemId: itemId,
+                position: newPos,
+                duration: nil,
+                isWatched: newWatched,
+                playedAt: now,
+                verBefore: verBefore,
+                verAfter: verAfter
+            )
+            await MainActor.run {
+                if let library, library.isPrivateMode == isPriv {
+                    library.applyExternalPlaybackProgress(
+                        itemId: itemId,
+                        position: newPos,
+                        duration: nil,
+                        isWatched: newWatched,
+                        playedAt: now
+                    )
+                }
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true, "isWatched": newWatched])
             return
@@ -1641,7 +1739,10 @@ final class RemoteWebServer: ObservableObject {
 
             if !outcome.deleted.isEmpty {
                 invalidateSnapshotCache(isPrivate: isPriv)
-                library?.applyExternalItemDeletion(ids: outcome.deleted, isPrivate: isPriv)
+                let delIds = outcome.deleted
+                await MainActor.run {
+                    self.library?.applyExternalItemDeletion(ids: delIds, isPrivate: isPriv)
+                }
             }
 
             let payload: [String: Any] = [
@@ -1680,6 +1781,7 @@ final class RemoteWebServer: ObservableObject {
                     self?.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
                     return
                 }
+                let directDiagHeaders = "X-Lumina-Play-Mode: direct\r\nX-Lumina-Transcode-Reason: direct_play\r\n"
                 switch access {
                 case .smb(let cfg):
                     // Reuse SMBStreamingServer's idle SMB2 handle pool, Head/Tail RAM edge cache, and double-buffered read-ahead!
@@ -1690,6 +1792,7 @@ final class RemoteWebServer: ObservableObject {
                         fileName: fileName,
                         isPrivate: isPriv,
                         rangeHeader: rangeHeader,
+                        extraHeaders: directDiagHeaders,
                         connection: connection,
                         queue: queue
                     )
@@ -1703,6 +1806,7 @@ final class RemoteWebServer: ObservableObject {
                         fileName: fileName,
                         isPrivate: isPriv,
                         rangeHeader: rangeHeader,
+                        extraHeaders: directDiagHeaders,
                         connection: connection,
                         queue: queue
                     )
@@ -1715,6 +1819,22 @@ final class RemoteWebServer: ObservableObject {
                         fileName: fileName,
                         isPrivate: isPriv,
                         rangeHeader: rangeHeader,
+                        extraHeaders: directDiagHeaders,
+                        connection: connection,
+                        queue: queue
+                    )
+                    return
+                case .ftp(let cfg):
+                    // Continuous range streaming over single FTP/FTPS session (no reconnect every 4 MB!)
+                    SMBStreamingServer.shared.serveFTPDirectRange(
+                        method: method,
+                        config: cfg,
+                        relativePath: relPath,
+                        knownFileSize: knownSize,
+                        fileName: fileName,
+                        isPrivate: isPriv,
+                        rangeHeader: rangeHeader,
+                        extraHeaders: directDiagHeaders,
                         connection: connection,
                         queue: queue
                     )
@@ -1730,6 +1850,7 @@ final class RemoteWebServer: ObservableObject {
                     fileName: fileName,
                     isPrivate: isPriv,
                     rangeHeader: rangeHeader,
+                    extraHeaders: directDiagHeaders,
                     connection: connection,
                     queue: queue
                 )
@@ -1769,8 +1890,19 @@ final class RemoteWebServer: ObservableObject {
                 }
             }()
             let isHTTPInput = inputSource.hasPrefix("http://")
+            let srcWidth = item.width
             let srcHeight = item.height
             let srcFPS = item.frameRate ?? 30
+            let playModeHeader = canRemuxVideo ? "remux" : "transcode"
+            let transcodeReasonHeader: String = {
+                if canRemuxVideo { return isHEVCRemux ? "remux_hevc" : "remux_h264" }
+                if qualityParam != "original" && qualityParam != "auto" { return "quality_limit" }
+                if item.needsTimelineFix { return "timeline_fix" }
+                if Self.isDolbyVision(item.hdrType) { return "dolby_vision" }
+                if (item.frameRate ?? 30) > 65 { return "high_fps" }
+                if Self.isHEVCVideoCodec(item.videoCodec) && !clientSupportsHEVC { return "hevc_fallback" }
+                return "codec_unsupported"
+            }()
             if method == "GET" {
                 SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: inputSource, duration: item.duration, isPrivate: isPriv)
             }
@@ -1788,11 +1920,14 @@ final class RemoteWebServer: ObservableObject {
                     isHTTPInput: isHTTPInput,
                     remuxVideoCopy: canRemuxVideo,
                     isHEVCRemux: isHEVCRemux,
+                    sourceWidth: srcWidth,
                     sourceHeight: srcHeight,
                     sourceFPS: srcFPS,
                     maxHeight: maxH,
                     bitrateKbps: bitrateKbps,
                     startSeconds: startSec,
+                    playModeHeader: playModeHeader,
+                    transcodeReasonHeader: transcodeReasonHeader,
                     isPrivate: isPriv,
                     privateGen: privateGen,
                     connection: connection,
@@ -1807,7 +1942,7 @@ final class RemoteWebServer: ObservableObject {
 
     // MARK: - Isolated Web Private Space API (/api/private/...) — Zero Logs, Per-Tab Token Gated
 
-    private func handlePrivateAPI(
+    nonisolated private func handlePrivateAPI(
         method: String,
         subSegments: [String],
         queryItems: [URLQueryItem],
@@ -1818,17 +1953,20 @@ final class RemoteWebServer: ObservableObject {
         connection: NWConnection,
         queue: DispatchQueue
     ) async {
-        guard allowWebPrivateAccess else {
+        guard apiState.allowWebPrivateAccess else {
             sendJSON(connection, status: "403 Forbidden", payload: ["error": "Mac 端已关闭网页隐私空间访问"])
             return
         }
 
         // GET /api/private/status
         if method == "GET" && subSegments == ["status"] {
-            PrivateSpaceManager.shared.refreshConfiguredState()
+            let configured = await MainActor.run { () -> Bool in
+                PrivateSpaceManager.shared.refreshConfiguredState()
+                return PrivateSpaceManager.shared.isConfigured
+            }
             sendJSON(connection, status: "200 OK", payload: [
-                "enabled": allowWebPrivateAccess,
-                "configured": PrivateSpaceManager.shared.isConfigured,
+                "enabled": apiState.allowWebPrivateAccess,
+                "configured": configured,
                 "cooldownSeconds": PrivateSpaceManager.shared.remainingCooldownSeconds(),
                 "unlocked": isValidPrivateToken(token)
             ])
@@ -1837,7 +1975,8 @@ final class RemoteWebServer: ObservableObject {
 
         // POST /api/private/setup { "pin": "1234" }
         if method == "POST" && subSegments == ["setup"] {
-            guard !PrivateSpaceManager.shared.isConfigured else {
+            let configured = await MainActor.run { PrivateSpaceManager.shared.isConfigured }
+            guard !configured else {
                 sendJSON(connection, status: "409 Conflict", payload: ["error": "隐私空间已初始化，请直接输入密码解锁"])
                 return
             }
@@ -1851,9 +1990,13 @@ final class RemoteWebServer: ObservableObject {
                     try PrivateSpaceManager.shared.setupNewSpace(pin: pin)
                 }.value
                 let newToken = generateSessionToken()
-                privateSessionTokens.insert(newToken)
-                _ = resolvePrivateDatabase()
-                sendJSON(connection, status: "200 OK", payload: ["ok": true, "token": newToken])
+                if let gen = PrivateSpaceManager.shared.currentSessionGeneration() {
+                    apiState.insertPrivateToken(newToken)
+                    _ = resolvePrivateDatabase(privateGen: gen)
+                    sendJSON(connection, status: "200 OK", payload: ["ok": true, "token": newToken])
+                } else {
+                    sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私空间已锁定，请重新输入密码"])
+                }
             } catch {
                 sendJSON(connection, status: "400 Bad Request", payload: ["error": error.localizedDescription])
             }
@@ -1872,9 +2015,13 @@ final class RemoteWebServer: ObservableObject {
                     try PrivateSpaceManager.shared.unlock(pin: pin)
                 }.value
                 let newToken = generateSessionToken()
-                privateSessionTokens.insert(newToken)
-                _ = resolvePrivateDatabase()
-                sendJSON(connection, status: "200 OK", payload: ["ok": true, "token": newToken])
+                if let gen = PrivateSpaceManager.shared.currentSessionGeneration() {
+                    apiState.insertPrivateToken(newToken)
+                    _ = resolvePrivateDatabase(privateGen: gen)
+                    sendJSON(connection, status: "200 OK", payload: ["ok": true, "token": newToken])
+                } else {
+                    sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私空间已锁定，请重新输入密码"])
+                }
             } catch let err as PrivatePinError {
                 if case .lockedOut(let secs) = err {
                     sendJSON(connection, status: "429 Too Many Requests", payload: ["error": err.localizedDescription, "cooldownSeconds": secs])
@@ -1889,17 +2036,18 @@ final class RemoteWebServer: ObservableObject {
 
         // POST /api/private/lock
         if method == "POST" && subSegments == ["lock"] {
-            if let token {
-                privateSessionTokens.remove(token)
-            }
-            if privateSessionTokens.isEmpty {
+            let (isEmpty, dbToClose) = apiState.removePrivateToken(token)
+            if isEmpty {
                 privateTranscoderRegistry.terminateAll()
                 SeekThumbnailService.shared.purgePrivateCache()
                 SubtitleService.purgePrivateCache()
-                invalidateSnapshotCache(isPrivate: true)
-                webPrivateDatabase?.close()
-                webPrivateDatabase = nil
-                if !(library?.isPrivateMode ?? false) {
+                dbToClose?.close()
+                let macInPrivate = await MainActor.run { self.library?.isPrivateMode ?? false }
+                // Re-check token count after MainActor hop in case another browser tab unlocked concurrently.
+                if !macInPrivate && !apiState.hasPrivateTokens {
+                    await MainActor.run {
+                        BackgroundTaskCenter.shared.purgePrivateTasks()
+                    }
                     SMBStreamingServer.shared.purgePrivateTargets()
                     PrivateSpaceManager.shared.lock()
                 }
@@ -1908,13 +2056,18 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        // All endpoints below require a valid in-memory browser session token!
-        guard isValidPrivateToken(token), let validToken = token, let snap = privateSnapshot(), let privDB = resolvePrivateDatabase() else {
+        // All endpoints below require a valid in-memory browser session token & live session generation!
+        guard let validToken = token,
+              let privateGen = PrivateSpaceManager.shared.currentSessionGeneration(),
+              apiState.isValidPrivateToken(validToken),
+              let snap = privateSnapshot(privateGen: privateGen),
+              let privDB = resolvePrivateDatabase(privateGen: privateGen),
+              PrivateSpaceManager.shared.isSessionValid(generation: privateGen) else {
             sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私空间未解锁或会话已失效"])
             return
         }
 
-        let ctx = SpaceAPIContext(snapshot: snap, database: privDB, isPrivate: true, privateToken: validToken)
+        let ctx = SpaceAPIContext(snapshot: snap, database: privDB, isPrivate: true, privateToken: validToken, privateGen: privateGen)
         await handleSpaceMediaAPI(
             context: ctx,
             method: method,
@@ -1930,7 +2083,7 @@ final class RemoteWebServer: ObservableObject {
 
     // MARK: - Web Source Creation / Editing & Headless Space Scan/Probe
 
-    private func handleSaveSourceFromWeb(
+    nonisolated private func handleSaveSourceFromWeb(
         existingSource: MediaSource?,
         body: Data,
         database db: DatabaseManager,
@@ -2135,13 +2288,18 @@ final class RemoteWebServer: ObservableObject {
             }
             invalidateSnapshotCache(isPrivate: isPriv)
 
-            if let library, library.isPrivateMode == isPriv {
-                library.reloadFromDatabase()
-                if connectionChanged {
-                    library.startBackgroundProbing()
+            let handledByActiveLibrary = await MainActor.run { () -> Bool in
+                if let library, library.isPrivateMode == isPriv {
+                    library.reloadFromDatabase()
+                    if connectionChanged {
+                        library.startBackgroundProbing()
+                    }
+                    return true
                 }
-            } else if connectionChanged {
-                Task { await self.probePendingHeadless(source: savedSource, database: db, isPrivate: isPriv) }
+                return false
+            }
+            if !handledByActiveLibrary && connectionChanged {
+                Task.detached(priority: .utility) { await self.probePendingHeadless(source: savedSource, database: db, isPrivate: isPriv) }
             }
 
             sendJSON(connection, status: "200 OK", payload: [
@@ -2156,7 +2314,7 @@ final class RemoteWebServer: ObservableObject {
         }
     }
 
-    private func scanAndProbeHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool, forceRefresh: Bool = false) async {
+    nonisolated private func scanAndProbeHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool, forceRefresh: Bool = false) async {
         if forceRefresh {
             db.resetProbeCache(sourceId: source.id)
             WebThumbnailByteCache.shared.clear(isPrivate: isPriv)
@@ -2168,33 +2326,38 @@ final class RemoteWebServer: ObservableObject {
             invalidateSnapshotCache(isPrivate: isPriv)
         }
         guard let access = buildRemoteAccess(for: source, isPrivate: isPriv) else { return }
-        let scanTaskId = BackgroundTaskCenter.shared.registerTask(
-            kind: forceRefresh ? .forceScrape : .scan,
-            title: "\(forceRefresh ? "重刮" : "扫描")「\(source.name)」",
-            isPrivate: isPriv,
-            status: .running,
-            detail: "正在扫描目录..."
-        )
+        let scanTaskId = await MainActor.run {
+            BackgroundTaskCenter.shared.registerTask(
+                kind: forceRefresh ? .forceScrape : .scan,
+                title: "\(forceRefresh ? "重刮" : "扫描")「\(source.name)」",
+                isPrivate: isPriv,
+                status: .running,
+                detail: "正在扫描目录..."
+            )
+        }
         if let scanned = try? await LibraryManager.scanItems(for: source, access: access) {
             db.updateSourceLastScannedAt(id: source.id, date: Date())
             db.upsertScannedItems(sourceId: source.id, items: scanned)
             invalidateSnapshotCache(isPrivate: isPriv)
-            BackgroundTaskCenter.shared.finishTask(id: scanTaskId, isPrivate: isPriv, status: .completed, detail: "共索引 \(scanned.count) 项")
+            await MainActor.run {
+                BackgroundTaskCenter.shared.finishTask(id: scanTaskId, isPrivate: isPriv, status: .completed, detail: "共索引 \(scanned.count) 项")
+            }
             await probePendingHeadless(source: source, database: db, isPrivate: isPriv)
         } else {
-            BackgroundTaskCenter.shared.finishTask(id: scanTaskId, isPrivate: isPriv, status: .failed, detail: "扫描失败")
+            await MainActor.run {
+                BackgroundTaskCenter.shared.finishTask(id: scanTaskId, isPrivate: isPriv, status: .failed, detail: "扫描失败")
+            }
         }
     }
 
-    private func probePendingHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool) async {
-        guard !activeHeadlessProbeSourceIds.contains(source.id) else { return }
-        activeHeadlessProbeSourceIds.insert(source.id)
-        defer { activeHeadlessProbeSourceIds.remove(source.id) }
+    nonisolated private func probePendingHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool) async {
+        let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+        if isPriv && privateGen == nil { return }
+        guard apiState.beginHeadlessProbe(sourceId: source.id) else { return }
+        defer { apiState.endHeadlessProbe(sourceId: source.id) }
 
         let sourceId = source.id
-        let pending: [MediaItem] = await Task.detached(priority: .utility) {
-            db.fetchAllItems().filter { $0.sourceId == sourceId && $0.probeStatus == .pending }
-        }.value
+        let pending: [MediaItem] = db.fetchAllItems().filter { $0.sourceId == sourceId && $0.probeStatus == .pending }
         guard !pending.isEmpty else { return }
         let access = buildRemoteAccess(for: source, isPrivate: isPriv)
         let workItems: [(MediaItem, String)] = pending.compactMap { item in
@@ -2204,15 +2367,17 @@ final class RemoteWebServer: ObservableObject {
         guard !workItems.isEmpty else { return }
 
         let cancelled = AtomicFlag()
-        let taskId = BackgroundTaskCenter.shared.registerTask(
-            kind: .probe,
-            title: "解析「\(source.name)」",
-            isPrivate: isPriv,
-            status: .running,
-            totalUnits: workItems.count,
-            detail: "待处理 \(workItems.count) 项"
-        ) {
-            cancelled.set()
+        let taskId = await MainActor.run {
+            BackgroundTaskCenter.shared.registerTask(
+                kind: .probe,
+                title: "解析「\(source.name)」",
+                isPrivate: isPriv,
+                status: .running,
+                totalUnits: workItems.count,
+                detail: "待处理 \(workItems.count) 项"
+            ) {
+                cancelled.set()
+            }
         }
 
         let maxConcurrency = PowerStateMonitor.canRunBackgroundWorkNow ? 3 : 1
@@ -2223,15 +2388,20 @@ final class RemoteWebServer: ObservableObject {
         await withTaskGroup(of: (MediaItem, MediaProbeResult?).self) { group in
             var nextIdx = 0
 
+            func isSpaceStillValid() -> Bool {
+                guard let gen = privateGen else { return true }
+                return PrivateSpaceManager.shared.isSessionValid(generation: gen) && apiState.isCurrentPrivateDatabase(db)
+            }
+
             func enqueueNext() {
-                guard nextIdx < workItems.count, !cancelled.isSet, (!isPriv || PrivateSpaceManager.shared.isUnlocked) else { return }
+                guard nextIdx < workItems.count, !cancelled.isSet, isSpaceStillValid() else { return }
                 let (item, input) = workItems[nextIdx]
                 nextIdx += 1
                 group.addTask(priority: .utility) {
                     // Run blocking ffmpeg/SMB I/O on GCD utility queue so Swift's cooperative pool is never starved
                     let res: MediaProbeResult? = await withCheckedContinuation { cont in
                         blockingQueue.async {
-                            if cancelled.isSet || (isPriv && !PrivateSpaceManager.shared.isUnlocked) {
+                            if cancelled.isSet || !isSpaceStillValid() {
                                 cont.resume(returning: nil)
                                 return
                             }
@@ -2263,14 +2433,13 @@ final class RemoteWebServer: ObservableObject {
             }
 
             for await (item, result) in group {
-                let dbStillValid = !isPriv || (PrivateSpaceManager.shared.isUnlocked && self.webPrivateDatabase === db)
-                if cancelled.isSet || !dbStillValid {
+                if cancelled.isSet || !isSpaceStillValid() {
                     group.cancelAll()
                     break
                 }
                 done += 1
                 if let result {
-                    await Task.detached(priority: .utility) {
+                    if isSpaceStillValid() {
                         db.updateProbeResult(
                             itemId: item.id, duration: result.duration, width: result.width, height: result.height,
                             videoCodec: result.videoCodec, audioCodec: result.audioCodec, frameRate: result.frameRate,
@@ -2279,7 +2448,7 @@ final class RemoteWebServer: ObservableObject {
                             needsTimelineFix: result.needsTimelineFix, timelineIssue: result.timelineIssue,
                             capturedAt: result.capturedAt, cameraModel: result.cameraModel
                         )
-                    }.value
+                    }
                     if let tp = result.thumbnailPath {
                         if isPriv {
                             PrivateThumbnailCache.shared.remove(forPath: tp)
@@ -2291,24 +2460,32 @@ final class RemoteWebServer: ObservableObject {
                 } else {
                     failed += 1
                 }
-                BackgroundTaskCenter.shared.updateTask(
-                    id: taskId, isPrivate: isPriv, completedUnits: done, totalUnits: workItems.count, failedUnits: failed, detail: item.title
-                )
+                let doneSnap = done
+                let failedSnap = failed
+                await MainActor.run {
+                    BackgroundTaskCenter.shared.updateTask(
+                        id: taskId, isPrivate: isPriv, completedUnits: doneSnap, totalUnits: workItems.count, failedUnits: failedSnap, detail: item.title
+                    )
+                }
                 enqueueNext()
             }
         }
 
-        BackgroundTaskCenter.shared.finishTask(
-            id: taskId,
-            isPrivate: isPriv,
-            status: cancelled.isSet ? .cancelled : .completed,
-            detail: cancelled.isSet ? "已取消" : "已处理 \(done) 项"
-        )
+        let finalDone = done
+        let wasCancelled = cancelled.isSet
+        await MainActor.run {
+            BackgroundTaskCenter.shared.finishTask(
+                id: taskId,
+                isPrivate: isPriv,
+                status: wasCancelled ? .cancelled : .completed,
+                detail: wasCancelled ? "已取消" : "已处理 \(finalDone) 项"
+            )
+        }
     }
 
     // MARK: - Library JSON Serialization (Zero Credentials Exposed)
 
-    private func buildLibraryPayload(snap: NormalLibrarySnapshot, privateToken: String? = nil) -> [String: Any] {
+    nonisolated private func buildLibraryPayload(snap: NormalLibrarySnapshot, privateToken: String? = nil) -> [String: Any] {
         let sourceMap = Dictionary(uniqueKeysWithValues: snap.sources.map { ($0.id, $0) })
 
         func thumbURL(for itemId: UUID) -> String {
@@ -2434,17 +2611,17 @@ final class RemoteWebServer: ObservableObject {
         return root
     }
 
-    static func isHEVCVideoCodec(_ codec: String?) -> Bool {
+    nonisolated static func isHEVCVideoCodec(_ codec: String?) -> Bool {
         let vc = (codec ?? "").uppercased()
         return vc == "HEVC" || vc == "H.265" || vc == "H265" || vc == "X265"
     }
 
-    static func isDolbyVision(_ hdrType: String?) -> Bool {
+    nonisolated static func isDolbyVision(_ hdrType: String?) -> Bool {
         let hdr = (hdrType ?? "").uppercased()
         return hdr == "DV" || hdr.contains("DOLBY")
     }
 
-    static func isBrowserDirectPlayable(item: MediaItem, supportsHEVC: Bool = false) -> Bool {
+    nonisolated static func isBrowserDirectPlayable(item: MediaItem, supportsHEVC: Bool = false) -> Bool {
         if item.needsTimelineFix { return false }
         let ext = URL(fileURLWithPath: item.fileName).pathExtension.lowercased()
         guard ext == "mp4" || ext == "m4v" || ext == "webm" else { return false }
@@ -2458,7 +2635,7 @@ final class RemoteWebServer: ObservableObject {
 
     /// True when video stream can be copied losslessly (`-c:v copy`, ~0% CPU) into Fragmented MP4 while transcoding only incompatible audio (DTS/EAC3/AC3 -> AAC).
     /// Supports both H.264 and non-Dolby-Vision HEVC (`-tag:v hvc1`) when the client browser advertises native HEVC decoding.
-    static func isBrowserVideoRemuxable(item: MediaItem, supportsHEVC: Bool = false) -> Bool {
+    nonisolated static func isBrowserVideoRemuxable(item: MediaItem, supportsHEVC: Bool = false) -> Bool {
         if item.needsTimelineFix { return false }
         let ext = URL(fileURLWithPath: item.fileName).pathExtension.lowercased()
         let vc = (item.videoCodec ?? "").uppercased()
@@ -2480,6 +2657,7 @@ final class RemoteWebServer: ObservableObject {
         fileName: String,
         isPrivate: Bool = false,
         rangeHeader: String?,
+        extraHeaders: String = "",
         connection: NWConnection,
         queue: DispatchQueue
     ) {
@@ -2504,6 +2682,7 @@ final class RemoteWebServer: ObservableObject {
         if isPartial {
             header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
         }
+        header += extraHeaders
         header += "Connection: close\r\n\r\n"
 
         if method == "HEAD" {
@@ -2575,17 +2754,20 @@ final class RemoteWebServer: ObservableObject {
         isHTTPInput: Bool,
         remuxVideoCopy: Bool,
         isHEVCRemux: Bool = false,
+        sourceWidth: Int = 0,
         sourceHeight: Int,
         sourceFPS: Double,
         maxHeight: Int,
         bitrateKbps: Int,
         startSeconds: Double,
+        playModeHeader: String = "transcode",
+        transcodeReasonHeader: String = "codec_unsupported",
         isPrivate: Bool = false,
         privateGen: UInt64? = nil,
         connection: NWConnection,
         queue: DispatchQueue
     ) {
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-store\r\nX-Lumina-Play-Mode: \(playModeHeader)\r\nX-Lumina-Transcode-Reason: \(transcodeReasonHeader)\r\nConnection: close\r\n\r\n"
         if method == "HEAD" {
             connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
             return
@@ -2628,9 +2810,13 @@ final class RemoteWebServer: ObservableObject {
                 args += ["-tag:v", "hvc1"]
             }
         } else {
-            // Skip redundant CPU software scaling when source resolution & FPS already fit target tier!
+            // Skip redundant CPU software scaling when source resolution is even & fits target tier!
             var vfParts: [String] = []
-            if sourceHeight <= 0 || sourceHeight > maxHeight {
+            let dimsEvenAndFit = sourceWidth > 0 && sourceHeight > 0
+                && sourceHeight <= maxHeight
+                && (sourceWidth % 2 == 0)
+                && (sourceHeight % 2 == 0)
+            if !dimsEvenAndFit {
                 vfParts.append("scale=-2:'min(ih,\(maxHeight))':flags=fast_bilinear")
             }
             if sourceFPS > 60.5 {
@@ -2671,7 +2857,11 @@ final class RemoteWebServer: ObservableObject {
         let procId = UUID()
         do {
             try process.run()
+            // Close parent-side write end immediately so EOF propagates cleanly on child exit
+            try? pipe.fileHandleForWriting.close()
         } catch {
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
             sendPlain(connection, status: "500 Internal Server Error", body: "Failed to start transcoder")
             return
         }
@@ -2690,12 +2880,26 @@ final class RemoteWebServer: ObservableObject {
 
         let cancelled = RemoteFlag()
         let cleanedUp = RemoteFlag()
-        let cleanup: () -> Void = {
+        let streamerLock = NSLock()
+        var activeStreamer: NonBlockingPipeStreamer?
+
+        let cleanupProcess: () -> Void = {
             if !cancelled.isSet { cancelled.set() }
             guard cleanedUp.claimOnce() else { return }
             if process.isRunning { process.terminate() }
-            try? pipe.fileHandleForReading.close()
             registry.unregister(id: procId)
+        }
+
+        let cleanup: () -> Void = {
+            cleanupProcess()
+            streamerLock.lock()
+            let s = activeStreamer
+            activeStreamer = nil
+            streamerLock.unlock()
+            if let s {
+                // NonBlockingPipeStreamer's cancelHandler owns closing `readHandle` exclusively
+                s.stop()
+            }
         }
 
         connection.stateUpdateHandler = { state in
@@ -2709,50 +2913,30 @@ final class RemoteWebServer: ObservableObject {
             }
         }
 
-        connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
+        connection.send(content: Data(header.utf8), completion: .contentProcessed { error in
             if error != nil || cancelled.isSet {
-                cleanup()
+                cleanupProcess()
+                try? pipe.fileHandleForReading.close()
                 connection.cancel()
                 return
             }
-            self?.streamProcessPipeLoop(
-                connection: connection,
+            let streamer = NonBlockingPipeStreamer(
                 readHandle: pipe.fileHandleForReading,
-                cancelled: cancelled,
-                cleanup: cleanup,
-                queue: queue
+                connection: connection,
+                queue: queue,
+                onBytesSent: { n in SMBStreamingServer.shared.recordExternalTransferBytes(n) },
+                onFinish: cleanupProcess
             )
-        })
-    }
-
-    nonisolated private func streamProcessPipeLoop(
-        connection: NWConnection,
-        readHandle: FileHandle,
-        cancelled: RemoteFlag,
-        cleanup: @escaping () -> Void,
-        queue: DispatchQueue
-    ) {
-        if cancelled.isSet {
-            cleanup()
-            connection.cancel()
-            return
-        }
-        let chunk = (try? readHandle.read(upToCount: 131_072)) ?? Data()
-        if chunk.isEmpty || cancelled.isSet {
-            cleanup()
-            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
-            return
-        }
-        SMBStreamingServer.shared.recordExternalTransferBytes(chunk.count)
-        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
-            if error != nil || cancelled.isSet {
-                cleanup()
+            streamerLock.lock()
+            if cancelled.isSet {
+                streamerLock.unlock()
+                streamer.stop()
                 connection.cancel()
                 return
             }
-            queue.async {
-                self?.streamProcessPipeLoop(connection: connection, readHandle: readHandle, cancelled: cancelled, cleanup: cleanup, queue: queue)
-            }
+            activeStreamer = streamer
+            streamerLock.unlock()
+            streamer.start()
         })
     }
 
@@ -2876,7 +3060,7 @@ final class RemoteWebServer: ObservableObject {
         return String(format: "%02d:%02d:%02d.%03d", h, m, s, ms)
     }
 
-    private func cleanSubtitleLabel(_ fileName: String) -> String {
+    nonisolated private func cleanSubtitleLabel(_ fileName: String) -> String {
         var name = fileName
         for prefix in ["local-", "smb-", "webdav-", "ftp-", "ftps-", "nfs-"] {
             if name.hasPrefix(prefix) {
@@ -3154,5 +3338,254 @@ private final class RemoteProcessRegistry: @unchecked Sendable {
         for proc in procs where proc.isRunning {
             proc.terminate()
         }
+    }
+}
+
+/// Lock-guarded off-MainActor state store for `RemoteWebServer` HTTP APIs, snapshot/JSON caches,
+/// and Private Space session tokens — keeps all LAN API traffic completely off `@MainActor`.
+private final class RemoteAPIStateStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _allowWebPrivateAccess = true
+    private var _activePort: UInt16 = 8096
+    private var _lanAddresses: [LocalIPv4Address] = []
+    private let cachedHostName: String
+
+    private var privateSessionTokens: Set<String> = []
+    private var webPrivateDatabase: DatabaseManager?
+    private var cachedNormalSnapshot: (version: Int64, snap: RemoteWebServer.NormalLibrarySnapshot)?
+    private var cachedPrivateSnapshot: (version: Int64, snap: RemoteWebServer.NormalLibrarySnapshot)?
+    private var cachedNormalLibraryJSON: (version: Int64, data: Data, gzip: Data?)?
+    private var cachedPrivateLibraryJSON: (version: Int64, token: String, data: Data, gzip: Data?)?
+    private var activeHeadlessProbeSourceIds: Set<UUID> = []
+
+    init() {
+        // Read macOS computer name via SystemConfiguration (0ms, never stalls on mDNS/DNS like Host.current().localizedName!)
+        if let cfName = SCDynamicStoreCopyComputerName(nil, nil) as String?, !cfName.isEmpty {
+            self.cachedHostName = cfName
+        } else {
+            self.cachedHostName = ProcessInfo.processInfo.hostName
+        }
+    }
+
+    var allowWebPrivateAccess: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _allowWebPrivateAccess
+    }
+
+    func setAllowWebPrivateAccess(_ allow: Bool) {
+        lock.lock()
+        _allowWebPrivateAccess = allow
+        lock.unlock()
+    }
+
+    func syncConfig(allowWebPrivateAccess: Bool, activePort: UInt16, lanAddresses: [LocalIPv4Address]) {
+        lock.lock()
+        _allowWebPrivateAccess = allowWebPrivateAccess
+        _activePort = activePort
+        _lanAddresses = lanAddresses
+        lock.unlock()
+    }
+
+    func setAddresses(_ addresses: [LocalIPv4Address], activePort: UInt16) {
+        lock.lock()
+        _lanAddresses = addresses
+        _activePort = activePort
+        lock.unlock()
+    }
+
+    func infoConfigSnapshot() -> (hostName: String, activePort: UInt16, allowWebPrivateAccess: Bool, lanAddresses: [LocalIPv4Address]) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (cachedHostName, _activePort, _allowWebPrivateAccess, _lanAddresses)
+    }
+
+    func insertPrivateToken(_ token: String) {
+        lock.lock()
+        privateSessionTokens.insert(token)
+        lock.unlock()
+    }
+
+    var hasPrivateTokens: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !privateSessionTokens.isEmpty
+    }
+
+    func isValidPrivateToken(_ token: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _allowWebPrivateAccess && privateSessionTokens.contains(token)
+    }
+
+    func removePrivateToken(_ token: String?) -> (isEmpty: Bool, dbToClose: DatabaseManager?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let token {
+            privateSessionTokens.remove(token)
+        }
+        if privateSessionTokens.isEmpty {
+            cachedPrivateSnapshot = nil
+            cachedPrivateLibraryJSON = nil
+            let db = webPrivateDatabase
+            webPrivateDatabase = nil
+            return (true, db)
+        }
+        return (false, nil)
+    }
+
+    func revokeAllPrivateSessions() -> DatabaseManager? {
+        lock.lock()
+        defer { lock.unlock() }
+        privateSessionTokens.removeAll()
+        cachedPrivateSnapshot = nil
+        cachedPrivateLibraryJSON = nil
+        let db = webPrivateDatabase
+        webPrivateDatabase = nil
+        return db
+    }
+
+    func resolvePrivateDatabase(privateGen: UInt64) -> DatabaseManager? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard PrivateSpaceManager.shared.isSessionValid(generation: privateGen) else { return nil }
+        if let existing = webPrivateDatabase { return existing }
+        let db = DatabaseManager(
+            baseDirectory: PrivateSpaceManager.shared.privateRootDirectory,
+            dbFileName: "private.sqlite",
+            isPrivate: true
+        )
+        webPrivateDatabase = db
+        return db
+    }
+
+    func isCurrentPrivateDatabase(_ db: DatabaseManager) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return webPrivateDatabase === db
+    }
+
+    func invalidateSnapshotCache(isPrivate: Bool) {
+        lock.lock()
+        if isPrivate {
+            cachedPrivateSnapshot = nil
+            cachedPrivateLibraryJSON = nil
+        } else {
+            cachedNormalSnapshot = nil
+            cachedNormalLibraryJSON = nil
+        }
+        lock.unlock()
+    }
+
+    func cachedSnapshot(isPrivate: Bool, expectedVersion: Int64) -> RemoteWebServer.NormalLibrarySnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        if isPrivate {
+            if let c = cachedPrivateSnapshot, c.version == expectedVersion { return c.snap }
+            return nil
+        } else {
+            if let c = cachedNormalSnapshot, c.version == expectedVersion { return c.snap }
+            return nil
+        }
+    }
+
+    func storeSnapshot(_ snap: RemoteWebServer.NormalLibrarySnapshot, isPrivate: Bool, privateGen: UInt64?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if isPrivate {
+            guard let gen = privateGen, PrivateSpaceManager.shared.isSessionValid(generation: gen), !privateSessionTokens.isEmpty else {
+                return
+            }
+            if let cur = cachedPrivateSnapshot, cur.version > snap.dataVersion { return }
+            cachedPrivateSnapshot = (snap.dataVersion, snap)
+        } else {
+            if let cur = cachedNormalSnapshot, cur.version > snap.dataVersion { return }
+            cachedNormalSnapshot = (snap.dataVersion, snap)
+        }
+    }
+
+    /// Patches a single item's playback progress directly in RAM and advances `version` atomically
+    /// when `verAfter == verBefore + 1` (eliminating full-table SQLite scans every 25 seconds!).
+    func patchProgressOrInvalidate(
+        isPrivate: Bool,
+        privateGen: UInt64?,
+        itemId: UUID,
+        position: Double,
+        duration: Double?,
+        isWatched: Bool,
+        playedAt: Date,
+        verBefore: Int64,
+        verAfter: Int64
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        if isPrivate {
+            cachedPrivateLibraryJSON = nil
+            guard let gen = privateGen,
+                  PrivateSpaceManager.shared.isSessionValid(generation: gen),
+                  verAfter == verBefore + 1,
+                  let existing = cachedPrivateSnapshot,
+                  existing.version == verBefore,
+                  let patched = existing.snap.patchingProgress(
+                      itemId: itemId, position: position, duration: duration,
+                      isWatched: isWatched, playedAt: playedAt, newVersion: verAfter
+                  ) else {
+                cachedPrivateSnapshot = nil
+                return
+            }
+            cachedPrivateSnapshot = (verAfter, patched)
+        } else {
+            cachedNormalLibraryJSON = nil
+            guard verAfter == verBefore + 1,
+                  let existing = cachedNormalSnapshot,
+                  existing.version == verBefore,
+                  let patched = existing.snap.patchingProgress(
+                      itemId: itemId, position: position, duration: duration,
+                      isWatched: isWatched, playedAt: playedAt, newVersion: verAfter
+                  ) else {
+                cachedNormalSnapshot = nil
+                return
+            }
+            cachedNormalSnapshot = (verAfter, patched)
+        }
+    }
+
+    func cachedLibraryJSON(isPrivate: Bool, version: Int64, token: String?) -> (data: Data, gzip: Data?)? {
+        lock.lock()
+        defer { lock.unlock() }
+        if isPrivate {
+            guard let tok = token, let c = cachedPrivateLibraryJSON, c.version == version && c.token == tok else { return nil }
+            return (c.data, c.gzip)
+        } else {
+            guard let c = cachedNormalLibraryJSON, c.version == version else { return nil }
+            return (c.data, c.gzip)
+        }
+    }
+
+    func storeLibraryJSON(data: Data, gzip: Data?, isPrivate: Bool, version: Int64, token: String?, privateGen: UInt64?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if isPrivate {
+            guard let gen = privateGen, let tok = token,
+                  PrivateSpaceManager.shared.isSessionValid(generation: gen),
+                  privateSessionTokens.contains(tok) else {
+                return
+            }
+            cachedPrivateLibraryJSON = (version, tok, data, gzip)
+        } else {
+            cachedNormalLibraryJSON = (version, data, gzip)
+        }
+    }
+
+    func beginHeadlessProbe(sourceId: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeHeadlessProbeSourceIds.insert(sourceId).inserted
+    }
+
+    func endHeadlessProbe(sourceId: UUID) {
+        lock.lock()
+        activeHeadlessProbeSourceIds.remove(sourceId)
+        lock.unlock()
     }
 }

@@ -113,19 +113,20 @@ final class SeekThumbnailService: @unchecked Sendable {
 
     func purgeItems(_ itemIds: [UUID], isPrivate: Bool) {
         guard !itemIds.isEmpty else { return }
-        if isPrivate {
-            privateCache.removeAllObjects()
-        } else {
-            normalCache.removeAllObjects()
-        }
+        let cache = isPrivate ? privateCache : normalCache
         let prefix = isPrivate ? "prv:" : "pub:"
-        let idSet = Set(itemIds.map { prefix + $0.uuidString })
         lock.lock()
         var toTerminate: [Process] = []
         var sessionsToClose: [PersistentAVPreviewSession] = []
-        for key in idSet {
+        var keysToRemove: [String] = []
+        for itemId in itemIds {
+            let key = prefix + itemId.uuidString
             prewarmTokens.removeValue(forKey: key)
-            cachedBucketsByItem.removeValue(forKey: key)
+            if let buckets = cachedBucketsByItem.removeValue(forKey: key) {
+                for b in buckets {
+                    keysToRemove.append(cacheKey(itemId: itemId, bucket: b, isPrivate: isPrivate))
+                }
+            }
             latestInteractiveBucketByItem.removeValue(forKey: key)
             if let sess = avSessionsByItem.removeValue(forKey: key) {
                 sessionsToClose.append(sess.session)
@@ -138,6 +139,9 @@ final class SeekThumbnailService: @unchecked Sendable {
             }
         }
         lock.unlock()
+        for ck in keysToRemove {
+            cache.removeObject(forKey: ck as NSString)
+        }
         for s in sessionsToClose { s.close() }
         for p in toTerminate where p.isRunning { p.terminate() }
     }
@@ -428,8 +432,7 @@ final class SeekThumbnailService: @unchecked Sendable {
                     return PrivateSpaceManager.shared.isSessionValid(generation: gen)
                 }
 
-                // Skip decoding if mouse has already moved far past this bucket while waiting on queue
-                let isSuperseded: Bool = {
+                let checkSuperseded: () -> Bool = {
                     guard cancelPrevious else { return false }
                     self.lock.lock()
                     defer { self.lock.unlock() }
@@ -437,7 +440,8 @@ final class SeekThumbnailService: @unchecked Sendable {
                         return true
                     }
                     return false
-                }()
+                }
+                let isSuperseded = checkSuperseded()
 
                 let result: Data?
                 if !isPrivateStillValid() {
@@ -449,7 +453,10 @@ final class SeekThumbnailService: @unchecked Sendable {
                 } else {
                     // Primary fast path: persistent in-process CLibAV session (~30–80ms, zero fork/exec!)
                     let session = self.sessionFor(itemKey: itemKey, input: input)
-                    if let fastJPEG = session.extractFrameSync(at: Double(bucket)) {
+                    if let fastJPEG = session.extractFrameSync(
+                        at: Double(bucket),
+                        shouldAbort: { !isPrivateStillValid() || checkSuperseded() }
+                    ) {
                         if isPrivateStillValid() {
                             self.storeCachedJPEG(fastJPEG, itemId: itemId, itemKey: itemKey, bucket: bucket, isPrivate: isPrivate)
                             if !isPrivateStillValid() {
@@ -462,9 +469,9 @@ final class SeekThumbnailService: @unchecked Sendable {
                             if isPrivate { self.purgePrivateCache() }
                             result = nil
                         }
-                    } else if !isPrivateStillValid() {
-                        // Never spawn external ffmpeg CLI fallback if Private Space locked while CLibAV was running!
-                        if isPrivate { self.purgePrivateCache() }
+                    } else if !isPrivateStillValid() || checkSuperseded() {
+                        // Never spawn external ffmpeg CLI fallback if Private Space locked or mouse moved past!
+                        if isPrivate && !isPrivateStillValid() { self.purgePrivateCache() }
                         result = nil
                     } else if let fallbackJPEG = self.extractFrameSync(
                         itemKey: itemKey,

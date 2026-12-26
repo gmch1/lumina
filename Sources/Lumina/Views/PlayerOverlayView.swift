@@ -14,7 +14,11 @@ struct PlayerOverlayView: View {
     @State private var selectedQuality: PlaybackQuality = .original
     @State private var detectedNeedsTimelineFix: Bool = false
     @State private var detectedTimelineIssue: String?
+    @State private var didFallbackToTranscode: Bool = false
     @State private var cachedExternalSubtitles: [URL] = []
+    @State private var cachedNextEpisode: MediaItem? = nil
+    @State private var cachedOriginalInput: String? = nil
+    @State private var lastMouseRevealAt: CFAbsoluteTime = 0
 
     private var effectiveNeedsTimelineFix: Bool {
         item.needsTimelineFix || detectedNeedsTimelineFix
@@ -207,25 +211,12 @@ struct PlayerOverlayView: View {
                     .transition(.opacity.animation(.easeOut(duration: 0.22)))
             }
 
-            // Buffering / loading indicator with live speed, percentage, and transcode speed
+            // Buffering / loading indicator isolated in its own telemetry-observing view
             if player.isBuffering && player.errorMessage == nil && seekBlurPreviewImage == nil {
-                VStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.large)
-                        .tint(.white)
-                    Text(bufferingHeadline)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.95))
-                    if let sub = bufferingSubline {
-                        Text(sub)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.72))
-                    }
-                }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 18)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.white.opacity(0.15), lineWidth: 0.8))
+                PlayerBufferingOverlayView(
+                    telemetry: player.telemetry,
+                    selectedQuality: selectedQuality
+                )
             }
 
             // Lightweight Apple TV OSD feedback pill (volume, seek, play/pause)
@@ -262,6 +253,7 @@ struct PlayerOverlayView: View {
                     HStack(spacing: 10) {
                         Button {
                             selectedQuality = .original
+                            didFallbackToTranscode = false
                             player.setDecodeMode(.auto)
                             reloadStream(at: player.currentTime, quality: .original)
                         } label: {
@@ -471,6 +463,35 @@ struct PlayerOverlayView: View {
                             .padding(.vertical, 1.5)
                             .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
                     }
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            showStats.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(selectedQuality.isTranscoded ? Color.orange : Color.green)
+                                .frame(width: 6, height: 6)
+                            Text(selectedQuality.isTranscoded ? (player.decodeMode == .software ? "软件转码" : "硬件转码") : "原画直解")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            (selectedQuality.isTranscoded ? Color.orange : Color.green).opacity(0.22),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().stroke(
+                                (selectedQuality.isTranscoded ? Color.orange : Color.green).opacity(0.42),
+                                lineWidth: 0.7
+                            )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .pointingHandCursor()
+                    .help("\(transcodeReasonText)（点击查看详细播放统计）")
                 }
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.78))
@@ -715,179 +736,27 @@ struct PlayerOverlayView: View {
 
     private var bottomHUD: some View {
         VStack(spacing: 12) {
-            // Jellyfin / Apple TV dual-layer timeline:
-            // Layer 1: Track background
-            // Layer 2: Transcoded / Buffered range bar (cyan tint for transcode, soft white for direct buffer)
-            // Layer 3: Active playback bar + hover timestamp tooltip
-            VStack(spacing: 7) {
-                GeometryReader { geo in
-                    let effectiveTime = isDraggingScrubber ? dragProgress * player.duration : player.currentTime
-                    let playRatio = player.duration > 0 ? min(max(effectiveTime / player.duration, 0), 1) : 0
-                    let loadedStart = selectedQuality.isTranscoded ? player.bufferedFrom : 0
-                    let loadedEnd = selectedQuality.isTranscoded
-                        ? max(player.bufferedUntil, player.transcodeUntil)
-                        : player.bufferedUntil
-                    let startRatio = player.duration > 0 ? min(max(loadedStart / player.duration, 0), 1) : 0
-                    let loadedRatio = player.duration > 0 ? min(max(loadedEnd / player.duration, playRatio), 1) : playRatio
-                    let barHeight: CGFloat = (isDraggingScrubber || hoverScrubRatio != nil) ? 7 : 5
-
-                    ZStack(alignment: .leading) {
-                        // Track background
-                        Capsule()
-                            .fill(.white.opacity(0.20))
-                            .frame(height: barHeight)
-
-                        // Buffered / Transcoded progress bar (accurately anchored to RAM cache window)
-                        if loadedRatio > startRatio + 0.001 {
-                            Capsule()
-                                .fill(selectedQuality.isTranscoded ? Color.cyan.opacity(0.55) : Color.white.opacity(0.45))
-                                .frame(width: max(0, geo.size.width * (loadedRatio - startRatio)), height: barHeight)
-                                .offset(x: geo.size.width * startRatio)
-                        }
-
-                        // Played progress bar
-                        Capsule()
-                            .fill(.white)
-                            .frame(width: max(0, geo.size.width * playRatio), height: barHeight)
-
-                        // Scrubber thumb
-                        Circle()
-                            .fill(.white)
-                            .frame(width: isDraggingScrubber ? 15 : 11, height: isDraggingScrubber ? 15 : 11)
-                            .shadow(radius: 4)
-                            .offset(x: max(0, min(geo.size.width - 12, geo.size.width * playRatio - 6)))
-
-                        // Hover / Drag thumbnail preview card + timestamp bubble (YouTube / Apple TV style)
-                        let isCenterBufferingVisible = (player.isBuffering && player.errorMessage == nil && seekBlurPreviewImage == nil)
-                        if let activeRatio = isDraggingScrubber ? dragProgress : hoverScrubRatio, player.duration > 0 {
-                            let previewTime = activeRatio * player.duration
-                            let cardW: CGFloat = 176
-                            let cardH: CGFloat = 99
-                            let clampedX = max(cardW / 2, min(geo.size.width - cardW / 2, geo.size.width * activeRatio))
-
-                            let isFetchingNewBucket = (hoverRequestedBucket >= 0 && hoverRequestedBucket != hoverPreviewBucket)
-                            VStack(spacing: 4) {
-                                ZStack(alignment: .bottom) {
-                                    if let img = hoverPreviewImage {
-                                        Image(nsImage: img)
-                                            .resizable()
-                                            .scaledToFill()
-                                            .frame(width: cardW, height: cardH)
-                                            .clipped()
-                                            .opacity(isFetchingNewBucket ? 0.45 : 1.0)
-                                            .blur(radius: isFetchingNewBucket ? 1.5 : 0)
-                                    } else {
-                                        Color(red: 0.1, green: 0.11, blue: 0.15)
-                                            .frame(width: cardW, height: cardH)
-                                            .overlay {
-                                                // Never show a second spinner if the central buffering spinner is already visible
-                                                if !isCenterBufferingVisible {
-                                                    ProgressView().controlSize(.small).tint(.white.opacity(0.6))
-                                                }
-                                            }
-                                    }
-
-                                    HStack(spacing: 4) {
-                                        // Only show pill spinner when an existing preview image is dimming for a new bucket (never stack 2 spinners!)
-                                        if hoverPreviewImage != nil && isFetchingNewBucket && !isCenterBufferingVisible {
-                                            ProgressView().controlSize(.mini).tint(.white)
-                                                .scaleEffect(0.75)
-                                        }
-                                        Text(formatTime(previewTime))
-                                            .font(.caption2.monospacedDigit().weight(.semibold))
-                                            .foregroundStyle(.white)
-                                    }
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(.black.opacity(0.78), in: Capsule())
-                                    .padding(.bottom, 6)
-                                }
-                                .frame(width: cardW, height: cardH)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .stroke(.white.opacity(0.28), lineWidth: 1)
-                                )
-                                .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
-                            }
-                            .position(x: clampedX, y: -(cardH / 2 + 22))
-                            .allowsHitTesting(false)
-                        }
-                    }
-                    .frame(maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .pointingHandCursor()
-                    .onContinuousHover { phase in
-                        switch phase {
-                        case .active(let loc):
-                            // Keep preview bubble cleanly dismissed right after click-to-seek until user moves mouse intentionally
-                            if let committedX = seekCommittedPointerX {
-                                guard abs(loc.x - committedX) >= 4 else { return }
-                                seekCommittedPointerX = nil
-                            }
-                            let r = min(max(loc.x / max(1, geo.size.width), 0), 1)
-                            hoverScrubRatio = r
-                            if player.duration > 0 {
-                                requestHoverPreview(at: r * player.duration)
-                            }
-                        case .ended:
-                            hoverScrubRatio = nil
-                            seekCommittedPointerX = nil
-                            hoverPreviewWorkItem?.cancel()
-                        }
-                    }
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { val in
-                                // Only show preview card on actual drag (>= 3pt), not a quick click-to-seek tap
-                                if abs(val.translation.width) >= 3 || isDraggingScrubber {
-                                    isDraggingScrubber = true
-                                    seekCommittedPointerX = nil
-                                    let r = min(max(val.location.x / max(1, geo.size.width), 0), 1)
-                                    dragProgress = r
-                                    if player.duration > 0 {
-                                        requestHoverPreview(at: r * player.duration)
-                                    }
-                                }
-                                revealHUD()
-                            }
-                            .onEnded { val in
-                                let finalRatio = min(max(val.location.x / max(1, geo.size.width), 0), 1)
-                                isDraggingScrubber = false
-                                hoverScrubRatio = nil
-                                hoverPreviewWorkItem?.cancel()
-                                seekCommittedPointerX = val.location.x
-                                if player.duration > 0 {
-                                    seekPlayback(to: finalRatio * player.duration, immediate: true)
-                                }
-                                revealHUD()
-                            }
-                    )
-                }
-                .frame(height: 20)
-
-                // Clean time row: left = elapsed, right = total duration (click to toggle remaining time)
-                HStack {
-                    let displayCur = isDraggingScrubber ? dragProgress * player.duration : player.currentTime
-                    Text(formatTime(displayCur))
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(.white.opacity(0.9))
-
-                    Spacer()
-
-                    let remaining = max(0, player.duration - displayCur)
-                    Button {
-                        showRemainingTime.toggle()
-                    } label: {
-                        Text(showRemainingTime ? "剩余 \(formatTime(remaining))" : formatTime(player.duration))
-                            .font(.caption.monospacedDigit().weight(.medium))
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                    .buttonStyle(.plain)
-                    .pointingHandCursor()
-                    .help("点击切换总时长 / 剩余时长")
-                }
-            }
+            // Isolated timeline scrubber observing `player.telemetry` directly (zero whole-view redraws!)
+            PlayerTimelineScrubberView(
+                telemetry: player.telemetry,
+                duration: player.duration,
+                isBuffering: player.isBuffering,
+                hasError: player.errorMessage != nil,
+                hasSeekBlur: seekBlurPreviewImage != nil,
+                selectedQuality: selectedQuality,
+                isDraggingScrubber: $isDraggingScrubber,
+                dragProgress: $dragProgress,
+                hoverScrubRatio: $hoverScrubRatio,
+                hoverPreviewImage: hoverPreviewImage,
+                hoverPreviewBucket: hoverPreviewBucket,
+                hoverRequestedBucket: hoverRequestedBucket,
+                seekCommittedPointerX: $seekCommittedPointerX,
+                showRemainingTime: $showRemainingTime,
+                onRequestPreview: { requestHoverPreview(at: $0) },
+                onCancelPreview: { hoverPreviewWorkItem?.cancel() },
+                onSeekCommit: { seekPlayback(to: $0, immediate: true) },
+                onRevealHUD: { revealHUD() }
+            )
 
             // Transport controls row
             HStack(spacing: 20) {
@@ -954,7 +823,7 @@ struct PlayerOverlayView: View {
 
                 HStack {
                     Spacer()
-                    if let nextEp = library.nextEpisode(after: item) {
+                    if let nextEp = cachedNextEpisode {
                         Button {
                             onPlayNext(nextEp)
                         } label: {
@@ -991,6 +860,9 @@ struct PlayerOverlayView: View {
         if !selectedQuality.isTranscoded {
             return "无需转码 · 本地硬件/软件直解"
         }
+        if didFallbackToTranscode {
+            return "原画解码失败，已自动降级为兼容硬件转码流"
+        }
         if selectedQuality == .timelineFix || effectiveNeedsTimelineFix {
             return detectedTimelineIssue ?? item.timelineIssue ?? "检测到 B 帧缺 ctts 时间戳表，已自动重建时间轴"
         }
@@ -1002,6 +874,7 @@ struct PlayerOverlayView: View {
             item: item,
             sourceStreamDescription: library.source(for: item)?.kind.streamDescription ?? "本地直读",
             player: player,
+            telemetry: player.telemetry,
             selectedQuality: selectedQuality,
             transcodeReason: transcodeReasonText,
             onCopyFeedback: { showOSD("已复制播放诊断信息") },
@@ -1027,16 +900,20 @@ struct PlayerOverlayView: View {
     private func startPlayback() {
         let startPos = startFromZero ? 0 : (item.isInProgress ? item.playbackPosition : 0)
         let currentItem = item
+        didFallbackToTranscode = false
         detectedNeedsTimelineFix = currentItem.needsTimelineFix
         detectedTimelineIssue = currentItem.timelineIssue
         selectedQuality = currentItem.needsTimelineFix ? .timelineFix : .original
+        cachedNextEpisode = library.nextEpisode(after: currentItem)
+        let origInput = library.mediaInputString(for: currentItem, quality: .original)
+        cachedOriginalInput = origInput
 
         Task {
             // Fast silent pre-play timeline check if MP4/MOV hasn't been probed yet
             if !currentItem.needsTimelineFix,
                currentItem.probeStatus != .done,
                MP4TimelineInspector.isCandidateExtension(currentItem.fileName),
-               let inputStr = library.mediaInputString(for: currentItem, quality: .original) {
+               let inputStr = origInput {
                 let remoteInfo: (RemoteSourceAccess, String, Int64)? = library.source(for: currentItem)
                     .flatMap { library.remoteAccess(for: $0) }
                     .map { ($0, currentItem.relativePath, currentItem.fileSize) }
@@ -1060,7 +937,7 @@ struct PlayerOverlayView: View {
             let subs = await library.findExternalSubtitles(for: currentItem)
             cachedExternalSubtitles = subs
             reloadStream(at: startPos, quality: selectedQuality)
-            if let origInput = library.mediaInputString(for: currentItem, quality: .original) {
+            if let origInput {
                 SeekThumbnailService.shared.prewarmTimeline(
                     itemId: currentItem.id,
                     input: origInput,
@@ -1073,6 +950,7 @@ struct PlayerOverlayView: View {
 
     func switchQuality(_ quality: PlaybackQuality) {
         let resumePos = player.currentTime
+        didFallbackToTranscode = false
         let effectiveQuality: PlaybackQuality = (quality == .original && effectiveNeedsTimelineFix) ? .timelineFix : quality
         selectedQuality = effectiveQuality
         reloadStream(at: resumePos, quality: effectiveQuality)
@@ -1102,6 +980,7 @@ struct PlayerOverlayView: View {
             knownDuration: item.duration,
             externalSubtitles: cachedExternalSubtitles,
             onFallbackToCompatibleStream: { resumePos in
+                didFallbackToTranscode = true
                 selectedQuality = .q1080
                 reloadStream(at: resumePos, quality: .q1080)
             }
@@ -1141,7 +1020,7 @@ struct PlayerOverlayView: View {
             }
         }
 
-        guard let inputStr = library.mediaInputString(for: item, quality: .original) else { return }
+        guard let inputStr = cachedOriginalInput ?? library.mediaInputString(for: item, quality: .original) else { return }
         let itemId = item.id
         let dispatchFetch = {
             lastHoverDispatchAt = Date()
@@ -1188,7 +1067,7 @@ struct PlayerOverlayView: View {
             }
             // 2. Outside RAM cache window -> show soft-blurred keyframe preview immediately ("blur -> sharp").
             //    Click / drag-release fires immediately (0ms); rapid keyboard taps debounce (260ms).
-            player.currentTime = clamped
+            player.telemetry.currentTime = clamped
 
             let dur = player.duration > 1 ? player.duration : item.duration
             let isPriv = library.isPrivateMode
@@ -1197,7 +1076,7 @@ struct PlayerOverlayView: View {
                 ?? SeekThumbnailService.shared.nearestCachedJPEG(itemId: item.id, seconds: clamped, maxDeltaSeconds: 90, isPrivate: isPriv)?.data,
                let img = NSImage(data: cached) {
                 seekBlurPreviewImage = img
-            } else if let inputStr = library.mediaInputString(for: item, quality: .original) {
+            } else if let inputStr = cachedOriginalInput ?? library.mediaInputString(for: item, quality: .original) {
                 let itemId = item.id
                 Task {
                     if let data = await SeekThumbnailService.shared.fetchPreviewJPEG(
@@ -1458,7 +1337,11 @@ struct PlayerOverlayView: View {
         }
 
         mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { event in
-            revealHUD()
+            let now = CFAbsoluteTimeGetCurrent()
+            if !showHUD || (now - lastMouseRevealAt) >= 0.25 {
+                lastMouseRevealAt = now
+                revealHUD()
+            }
             return event
         }
     }
@@ -1472,35 +1355,242 @@ struct PlayerOverlayView: View {
         mouseMonitor = nil
     }
 
-    private var bufferingHeadline: String {
+    private func formatTime(_ seconds: Double) -> String {
+        TimeFormatHelper.format(seconds)
+    }
+}
+
+/// Isolated buffering indicator observing high-frequency `PlaybackTelemetryModel` directly.
+private struct PlayerBufferingOverlayView: View {
+    @ObservedObject var telemetry: PlaybackTelemetryModel
+    let selectedQuality: PlaybackQuality
+
+    private var headline: String {
         if selectedQuality.isTranscoded {
             return "正在加载 (\(selectedQuality.shortBadge))..."
         }
-        if player.bufferingPercent > 0 && player.bufferingPercent < 100 {
-            return "正在缓冲 \(player.bufferingPercent)%"
+        if telemetry.bufferingPercent > 0 && telemetry.bufferingPercent < 100 {
+            return "正在缓冲 \(telemetry.bufferingPercent)%"
         }
         return "正在缓冲..."
     }
 
-    private var bufferingSubline: String? {
+    private var subline: String? {
         var parts: [String] = []
-        if let speed = formattedSpeed(player.cacheSpeedBytesPerSec) {
+        if let speed = PlayerStatsHUD.formatSpeed(telemetry.cacheSpeedBytesPerSec) {
             parts.append("加载速度 \(speed)")
         }
-        if selectedQuality.isTranscoded && !player.transcodeSpeed.isEmpty {
-            parts.append("转码倍速 \(player.transcodeSpeed)")
+        if selectedQuality.isTranscoded && !telemetry.transcodeSpeed.isEmpty {
+            parts.append("转码倍速 \(telemetry.transcodeSpeed)")
         }
-        if player.bufferAheadSeconds >= 1 {
-            parts.append("已缓冲 \(Int(player.bufferAheadSeconds))s")
+        if telemetry.bufferAheadSeconds >= 1 {
+            parts.append("已缓冲 \(Int(telemetry.bufferAheadSeconds))s")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    private func formattedSpeed(_ bytesPerSec: Double) -> String? {
-        PlayerStatsHUD.formatSpeed(bytesPerSec)
+    var body: some View {
+        VStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.large)
+                .tint(.white)
+            Text(headline)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.white.opacity(0.95))
+            if let sub = subline {
+                Text(sub)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.72))
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 18)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.white.opacity(0.15), lineWidth: 0.8))
     }
+}
 
-    private func formatTime(_ seconds: Double) -> String {
-        TimeFormatHelper.format(seconds)
+/// Isolated timeline scrubber observing `PlaybackTelemetryModel` so 4Hz progress ticks
+/// never trigger whole-PlayerOverlayView SwiftUI body redraws.
+private struct PlayerTimelineScrubberView: View {
+    @ObservedObject var telemetry: PlaybackTelemetryModel
+    let duration: Double
+    let isBuffering: Bool
+    let hasError: Bool
+    let hasSeekBlur: Bool
+    let selectedQuality: PlaybackQuality
+    @Binding var isDraggingScrubber: Bool
+    @Binding var dragProgress: Double
+    @Binding var hoverScrubRatio: Double?
+    let hoverPreviewImage: NSImage?
+    let hoverPreviewBucket: Int
+    let hoverRequestedBucket: Int
+    @Binding var seekCommittedPointerX: CGFloat?
+    @Binding var showRemainingTime: Bool
+    let onRequestPreview: (Double) -> Void
+    let onCancelPreview: () -> Void
+    let onSeekCommit: (Double) -> Void
+    let onRevealHUD: () -> Void
+
+    var body: some View {
+        VStack(spacing: 7) {
+            GeometryReader { geo in
+                let effectiveTime = isDraggingScrubber ? dragProgress * duration : telemetry.currentTime
+                let playRatio = duration > 0 ? min(max(effectiveTime / duration, 0), 1) : 0
+                let loadedStart = selectedQuality.isTranscoded ? telemetry.bufferedFrom : 0
+                let loadedEnd = selectedQuality.isTranscoded
+                    ? max(telemetry.bufferedUntil, telemetry.transcodeUntil)
+                    : telemetry.bufferedUntil
+                let startRatio = duration > 0 ? min(max(loadedStart / duration, 0), 1) : 0
+                let loadedRatio = duration > 0 ? min(max(loadedEnd / duration, playRatio), 1) : playRatio
+                let barHeight: CGFloat = (isDraggingScrubber || hoverScrubRatio != nil) ? 7 : 5
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(.white.opacity(0.20))
+                        .frame(height: barHeight)
+
+                    if loadedRatio > startRatio + 0.001 {
+                        Capsule()
+                            .fill(selectedQuality.isTranscoded ? Color.cyan.opacity(0.55) : Color.white.opacity(0.45))
+                            .frame(width: max(0, geo.size.width * (loadedRatio - startRatio)), height: barHeight)
+                            .offset(x: geo.size.width * startRatio)
+                    }
+
+                    Capsule()
+                        .fill(.white)
+                        .frame(width: max(0, geo.size.width * playRatio), height: barHeight)
+
+                    Circle()
+                        .fill(.white)
+                        .frame(width: isDraggingScrubber ? 15 : 11, height: isDraggingScrubber ? 15 : 11)
+                        .shadow(radius: 4)
+                        .offset(x: max(0, min(geo.size.width - 12, geo.size.width * playRatio - 6)))
+
+                    let isCenterBufferingVisible = (isBuffering && !hasError && !hasSeekBlur)
+                    if let activeRatio = isDraggingScrubber ? dragProgress : hoverScrubRatio, duration > 0 {
+                        let previewTime = activeRatio * duration
+                        let cardW: CGFloat = 176
+                        let cardH: CGFloat = 99
+                        let clampedX = max(cardW / 2, min(geo.size.width - cardW / 2, geo.size.width * activeRatio))
+                        let isFetchingNewBucket = (hoverRequestedBucket >= 0 && hoverRequestedBucket != hoverPreviewBucket)
+
+                        VStack(spacing: 4) {
+                            ZStack(alignment: .bottom) {
+                                if let img = hoverPreviewImage {
+                                    Image(nsImage: img)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: cardW, height: cardH)
+                                        .clipped()
+                                        .opacity(isFetchingNewBucket ? 0.45 : 1.0)
+                                        .blur(radius: isFetchingNewBucket ? 1.5 : 0)
+                                } else {
+                                    Color(red: 0.1, green: 0.11, blue: 0.15)
+                                        .frame(width: cardW, height: cardH)
+                                        .overlay {
+                                            if !isCenterBufferingVisible {
+                                                ProgressView().controlSize(.small).tint(.white.opacity(0.6))
+                                            }
+                                        }
+                                }
+
+                                HStack(spacing: 4) {
+                                    if hoverPreviewImage != nil && isFetchingNewBucket && !isCenterBufferingVisible {
+                                        ProgressView().controlSize(.mini).tint(.white)
+                                            .scaleEffect(0.75)
+                                    }
+                                    Text(TimeFormatHelper.format(previewTime))
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(.white)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(.black.opacity(0.78), in: Capsule())
+                                .padding(.bottom, 6)
+                            }
+                            .frame(width: cardW, height: cardH)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(.white.opacity(0.28), lineWidth: 1)
+                            )
+                            .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
+                        }
+                        .position(x: clampedX, y: -(cardH / 2 + 22))
+                        .allowsHitTesting(false)
+                    }
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .pointingHandCursor()
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let loc):
+                        if let committedX = seekCommittedPointerX {
+                            guard abs(loc.x - committedX) >= 4 else { return }
+                            seekCommittedPointerX = nil
+                        }
+                        let r = min(max(loc.x / max(1, geo.size.width), 0), 1)
+                        hoverScrubRatio = r
+                        if duration > 0 {
+                            onRequestPreview(r * duration)
+                        }
+                    case .ended:
+                        hoverScrubRatio = nil
+                        seekCommittedPointerX = nil
+                        onCancelPreview()
+                    }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { val in
+                            if abs(val.translation.width) >= 3 || isDraggingScrubber {
+                                isDraggingScrubber = true
+                                seekCommittedPointerX = nil
+                                let r = min(max(val.location.x / max(1, geo.size.width), 0), 1)
+                                dragProgress = r
+                                if duration > 0 {
+                                    onRequestPreview(r * duration)
+                                }
+                            }
+                            onRevealHUD()
+                        }
+                        .onEnded { val in
+                            let finalRatio = min(max(val.location.x / max(1, geo.size.width), 0), 1)
+                            isDraggingScrubber = false
+                            hoverScrubRatio = nil
+                            onCancelPreview()
+                            seekCommittedPointerX = val.location.x
+                            if duration > 0 {
+                                onSeekCommit(finalRatio * duration)
+                            }
+                            onRevealHUD()
+                        }
+                )
+            }
+            .frame(height: 20)
+
+            HStack {
+                let displayCur = isDraggingScrubber ? dragProgress * duration : telemetry.currentTime
+                Text(TimeFormatHelper.format(displayCur))
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.white.opacity(0.9))
+
+                Spacer()
+
+                let remaining = max(0, duration - displayCur)
+                Button {
+                    showRemainingTime.toggle()
+                } label: {
+                    Text(showRemainingTime ? "剩余 \(TimeFormatHelper.format(remaining))" : TimeFormatHelper.format(duration))
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                .buttonStyle(.plain)
+                .pointingHandCursor()
+                .help("点击切换总时长 / 剩余时长")
+            }
+        }
     }
 }

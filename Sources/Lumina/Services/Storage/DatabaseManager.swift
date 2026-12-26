@@ -46,6 +46,27 @@ final class DatabaseManager {
         let lastPlayedAt: Double?
     }
 
+    struct ProbeUpdateBatchItem {
+        let itemId: UUID
+        let duration: Double
+        let width: Int
+        let height: Int
+        let videoCodec: String?
+        let audioCodec: String?
+        let frameRate: Double?
+        let hdrType: String?
+        let thumbnailPath: String?
+        let status: ProbeStatus
+        let needsTimelineFix: Bool
+        let timelineIssue: String?
+        let capturedAt: Date?
+        let cameraModel: String?
+    }
+
+    // Reused exclusively inside `self.queue.sync` (eliminates thousands of per-row allocator churns)
+    private let jsonDecoder = JSONDecoder()
+    private let jsonEncoder = JSONEncoder()
+
     private let queue: DispatchQueue
     private var db: OpaquePointer?
 
@@ -1016,6 +1037,62 @@ final class DatabaseManager {
         }
     }
 
+    /// Commits a batch of probe updates inside a single SQLite `BEGIN IMMEDIATE ... COMMIT` transaction
+    /// to eliminate per-item WAL fsync write amplification during large library scans.
+    func batchUpdateProbeResults(_ updates: [ProbeUpdateBatchItem]) {
+        guard !updates.isEmpty else { return }
+        queue.sync {
+            guard db != nil else { return }
+            let began = sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK
+            defer {
+                if began {
+                    execute("COMMIT;")
+                }
+            }
+
+            let sql = """
+            UPDATE media_items
+            SET duration = ?, width = ?, height = ?, video_codec = ?, audio_codec = ?,
+                frame_rate = ?, hdr_type = ?, thumbnail_path = ?, probe_status = ?, thumbnail_version = ?,
+                needs_timeline_fix = ?, timeline_issue = ?, captured_at = ?, camera_model = ?
+            WHERE id = ?;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+
+            for u in updates {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_double(stmt, 1, u.duration)
+                sqlite3_bind_int(stmt, 2, Int32(u.width))
+                sqlite3_bind_int(stmt, 3, Int32(u.height))
+                bindOptionalText(stmt, 4, u.videoCodec)
+                bindOptionalText(stmt, 5, u.audioCodec)
+                if let fps = u.frameRate {
+                    sqlite3_bind_double(stmt, 6, fps)
+                } else {
+                    sqlite3_bind_null(stmt, 6)
+                }
+                bindOptionalText(stmt, 7, u.hdrType)
+                bindOptionalText(stmt, 8, u.thumbnailPath)
+                bindText(stmt, 9, u.status.rawValue)
+                sqlite3_bind_int(stmt, 10, Int32(u.status == .done ? AppVersions.thumbnailVersion : 0))
+                sqlite3_bind_int(stmt, 11, u.needsTimelineFix ? 1 : 0)
+                bindOptionalText(stmt, 12, encOptPrivateOnly(u.timelineIssue))
+                if let capturedAt = u.capturedAt {
+                    sqlite3_bind_double(stmt, 13, capturedAt.timeIntervalSince1970)
+                } else {
+                    sqlite3_bind_null(stmt, 13)
+                }
+                bindOptionalText(stmt, 14, encOptPrivateOnly(u.cameraModel))
+                bindText(stmt, 15, u.itemId.uuidString)
+                sqlite3_step(stmt)
+            }
+            sqlite3_reset(stmt)
+        }
+    }
+
     func updateTimelineFix(itemId: UUID, needsFix: Bool, issue: String?) {
         queue.sync {
             let sql = "UPDATE media_items SET needs_timeline_fix = ?, timeline_issue = ? WHERE id = ?;"
@@ -1123,7 +1200,7 @@ final class DatabaseManager {
             isWatched: isWatched,
             lastPlayedAt: lastPlayedAt?.timeIntervalSince1970
         )
-        guard let jsonData = try? JSONEncoder().encode(payload),
+        guard let jsonData = try? jsonEncoder.encode(payload),
               let jsonStr = String(data: jsonData, encoding: .utf8) else {
             return ""
         }
@@ -1134,7 +1211,7 @@ final class DatabaseManager {
         guard let raw, !raw.isEmpty else { return nil }
         let plain = decSensitive(raw)
         guard !plain.isEmpty, let data = plain.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(EncryptedPlaybackPayload.self, from: data)
+        return try? jsonDecoder.decode(EncryptedPlaybackPayload.self, from: data)
     }
 
     private func saveItemUnsafe(_ item: MediaItem) {
@@ -1206,7 +1283,7 @@ final class DatabaseManager {
         bindOptionalText(stmt, 12, encOptPrivateOnly(item.seriesKey))
         bindOptionalInt(stmt, 13, item.seasonNumber)
         bindOptionalInt(stmt, 14, item.episodeNumber)
-        let tagsJSON = (try? String(data: JSONEncoder().encode(item.qualityTags), encoding: .utf8)) ?? "[]"
+        let tagsJSON = item.qualityTags.isEmpty ? "[]" : ((try? String(data: jsonEncoder.encode(item.qualityTags), encoding: .utf8)) ?? "[]")
         bindText(stmt, 15, tagsJSON)
         sqlite3_bind_double(stmt, 16, item.duration)
         sqlite3_bind_int(stmt, 17, Int32(item.width))
@@ -1266,7 +1343,9 @@ final class DatabaseManager {
         }
 
         let tagsRaw = columnText(stmt, 14) ?? "[]"
-        let tags = (try? JSONDecoder().decode([String].self, from: Data(tagsRaw.utf8))) ?? []
+        let tags: [String] = (tagsRaw == "[]" || tagsRaw.isEmpty)
+            ? []
+            : ((try? jsonDecoder.decode([String].self, from: Data(tagsRaw.utf8))) ?? [])
 
         // Prefer encrypted_playback column; fall back gracefully to legacy v1 plaintext columns during migration
         let encPlayback = decodeEncryptedPlayback(columnText(stmt, 31))

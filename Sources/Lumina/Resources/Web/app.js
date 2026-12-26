@@ -278,11 +278,13 @@
     };
   }
 
-  async function loadAll(applyRoute = false) {
+  async function loadAll(applyRoute = false, forceInfo = false) {
     try {
-      const infoRes = await fetch('/api/info');
-      if (!infoRes.ok) throw new Error(`HTTP ${infoRes.status}`);
-      state.info = await infoRes.json();
+      if (!state.info || applyRoute || forceInfo) {
+        const infoRes = await fetch('/api/info');
+        if (!infoRes.ok) throw new Error(`HTTP ${infoRes.status}`);
+        state.info = await infoRes.json();
+      }
 
       // Re-validate sessionStorage private token on refresh (closing browser/tab clears sessionStorage!)
       if (state.privateToken && state.info.webPrivateEnabled !== false) {
@@ -436,7 +438,7 @@
   function libraryCategoryCardHTML(src) {
     return `
       <div class="lib-card" data-open-source="${src.id}">
-        ${src.thumbUrl ? `<img src="${src.thumbUrl}" loading="lazy" alt="" />` : ''}
+        ${src.thumbUrl ? `<img src="${src.thumbUrl}" loading="lazy" decoding="async" alt="" />` : ''}
         <div class="lib-card-grad"></div>
         <div class="lib-card-inner">
           <div class="lib-card-top">
@@ -567,7 +569,7 @@
       <div class="card" ${dataAttrs}>
         <div class="folder-tab-edge"></div>
         <div class="card-thumb ${folder.coverUrl ? '' : 'img-ready'}">
-          ${folder.coverUrl ? `<img src="${folder.coverUrl}" loading="lazy" alt="" onload="this.classList.add('loaded');this.parentElement.classList.add('img-ready')" onerror="this.parentElement.classList.add('img-ready')" />` : ''}
+          ${folder.coverUrl ? `<img src="${folder.coverUrl}" loading="lazy" decoding="async" alt="" onload="this.classList.add('loaded');this.parentElement.classList.add('img-ready')" onerror="this.parentElement.classList.add('img-ready')" />` : ''}
           <div class="card-vignette"></div>
           <div class="card-top"><div style="display:flex;align-items:center;gap:5px;">${leftBadge}</div><div style="display:flex;align-items:center;gap:5px;">${rightBadge}${moreBtn}</div></div>
           ${playHover}
@@ -629,7 +631,7 @@
     return `
       <div class="card" data-play-id="${item.id}" data-kind="${item.mediaKind}">
         <div class="card-thumb ${item.thumbUrl ? '' : 'img-ready'}">
-          ${item.thumbUrl ? `<img src="${item.thumbUrl}" loading="lazy" alt="" onload="this.classList.add('loaded');this.parentElement.classList.add('img-ready')" onerror="this.parentElement.classList.add('img-ready')" />` : ''}
+          ${item.thumbUrl ? `<img src="${item.thumbUrl}" loading="lazy" decoding="async" alt="" onload="this.classList.add('loaded');this.parentElement.classList.add('img-ready')" onerror="this.parentElement.classList.add('img-ready')" />` : ''}
           <div class="card-vignette"></div>
           <div class="card-top"><div style="display:flex;align-items:center;gap:5px;">${badges.join('')}${watchedDot}</div>${moreBtn}</div>
           ${playHover}
@@ -647,7 +649,7 @@
     return `
       <div class="card" data-series-id="${esc(series.id)}">
         <div class="card-thumb ${series.thumbUrl ? '' : 'img-ready'}">
-          ${series.thumbUrl ? `<img src="${series.thumbUrl}" loading="lazy" alt="" onload="this.classList.add('loaded');this.parentElement.classList.add('img-ready')" onerror="this.parentElement.classList.add('img-ready')" />` : ''}
+          ${series.thumbUrl ? `<img src="${series.thumbUrl}" loading="lazy" decoding="async" alt="" onload="this.classList.add('loaded');this.parentElement.classList.add('img-ready')" onerror="this.parentElement.classList.add('img-ready')" />` : ''}
           <div class="card-vignette"></div>
           <div class="card-top">${res}<span class="dur-pill">${esc(series.episodeCountText)}</span></div>
         </div>
@@ -2007,6 +2009,223 @@
     }
   }
 
+  let webStatsOpen = false;
+  let webStatsTimer = null;
+
+  function computeWebPlaybackDiagnostics() {
+    const item = state.playingItem;
+    if (!item) return null;
+    const q = $('qualitySelect').value || 'original';
+    const allowHEVC = !forceH264Fallback && browserSupportsHEVCFor(item);
+    const useDirect = (q === 'original' && !forceH264Fallback && itemSupportsDirectPlay(item));
+    const useRemux = (!useDirect && q === 'original' && !forceH264Fallback && itemSupportsRemux(item));
+    const vc = String(item.videoCodec || '').toUpperCase();
+    const ac = String(item.audioCodec || '').toUpperCase();
+    const hdr = String(item.hdrType || '').toUpperCase();
+    const isHEVC = (vc === 'HEVC' || vc === 'H.265' || vc === 'H265' || vc === 'X265');
+    const isDV = (hdr === 'DV' || hdr.includes('DOLBY'));
+    const ext = String(item.relativePath || '').split('.').pop()?.toLowerCase() || '';
+
+    let mode = 'transcode';
+    let label = '硬件转码';
+    let reason = '浏览器不兼容源编码，已启用 Mac VideoToolbox 实时转码 H.264 + AAC';
+
+    if (useDirect) {
+      mode = 'direct';
+      label = '原画直连';
+      reason = `原文件 (${ext.toUpperCase() || 'MP4'} · ${vc || 'H.264'}${ac ? '/' + ac : ''}) 浏览器原生直解，零转码 0 CPU`;
+    } else if (useRemux) {
+      mode = 'remux';
+      label = '无损封装';
+      reason = isHEVC
+        ? `HEVC 视频流无损直出 (-c:v copy / hvc1)，仅转封装容器与音频为 AAC`
+        : `H.264 视频流无损直出 (-c:v copy)，仅转封装容器与音频为 AAC`;
+    } else if (q !== 'original') {
+      const qLabel = $('qualitySelect').selectedOptions?.[0]?.textContent || q;
+      reason = `手动选择码率档位 (${qLabel})，Mac VideoToolbox 实时转码`;
+    } else if (forceH264Fallback) {
+      reason = '已触发 H.264 兼容回退（浏览器 HEVC 解码异常或手动开启兼容模式）';
+    } else if (item.needsTimelineFix) {
+      reason = '检测到视频时间戳表异常（B 帧缺 ctts），已自动转码重建时间轴';
+    } else if (isDV) {
+      reason = '杜比视界 (Dolby Vision) 浏览器不支持直放，已自动转码 H.264 避免偏色';
+    } else if ((item.frameRate || 30) > 65) {
+      reason = `高帧率源片 (${Math.round(item.frameRate)} fps) 已启用实时转码以保证浏览器流畅`;
+    } else if (isHEVC && !allowHEVC) {
+      reason = '当前浏览器未检测到硬件 HEVC 支持，已自动转码 H.264';
+    }
+
+    const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
+    const cur = effectiveCurrentTime();
+    let bufAhead = 0;
+    try {
+      const relCur = videoEl.currentTime || 0;
+      for (let i = 0; i < videoEl.buffered.length; i++) {
+        if (videoEl.buffered.start(i) <= relCur + 0.5 && videoEl.buffered.end(i) >= relCur) {
+          bufAhead = Math.max(0, videoEl.buffered.end(i) - relCur);
+          break;
+        }
+      }
+    } catch {}
+    const pq = typeof videoEl.getVideoPlaybackQuality === 'function' ? videoEl.getVideoPlaybackQuality() : null;
+    const dropped = pq ? `${pq.droppedVideoFrames ?? 0} / ${pq.totalVideoFrames ?? 0}` : '-';
+    const outRes = (videoEl.videoWidth && videoEl.videoHeight) ? `${videoEl.videoWidth}×${videoEl.videoHeight}` : '-';
+    const srcRes = (item.width && item.height) ? `${item.width}×${item.height}` : (item.resolutionBadge || '-');
+
+    return {
+      mode, label, reason, srcRes, outRes, dropped, bufAhead, dur, cur,
+      sourceCodec: [item.videoCodec, item.hdrType, item.frameRate ? `${Number(item.frameRate).toFixed(1)} fps` : ''].filter(Boolean).join(' · ') || '-',
+      audioCodec: item.audioCodec || '-',
+      protocol: [item.sourceKind, item.sourceName].filter(Boolean).join(' · ') || '-',
+      hevcSupport: browserHEVCCaps.main10 ? '支持 HEVC 8/10-bit' : (browserHEVCCaps.main8 ? '支持 HEVC 8-bit' : '不支持（回退 H.264）'),
+      qualityLabel: $('qualitySelect').selectedOptions?.[0]?.textContent || q
+    };
+  }
+
+  function updateWebPlayModeBadge() {
+    const diag = computeWebPlaybackDiagnostics();
+    const badge = $('playModeBadge');
+    const labelEl = $('playModeLabel');
+    if (!diag || !badge || !labelEl) return;
+    badge.className = `play-mode-pill ${diag.mode}`;
+    labelEl.textContent = diag.label;
+    badge.title = `${diag.reason}（点击查看详细播放诊断）`;
+    if (webStatsOpen) renderWebStatsPanel();
+  }
+
+  function renderWebStatsPanel() {
+    const diag = computeWebPlaybackDiagnostics();
+    const body = $('wsBody');
+    const dot = $('wsModeDot');
+    if (!diag || !body) return;
+    if (dot) {
+      dot.style.background = diag.mode === 'direct' ? '#4ade80' : (diag.mode === 'remux' ? '#38bdf8' : '#fb923c');
+    }
+    const rows = [
+      ['播放链路', `${diag.label} (${diag.mode.toUpperCase()})`],
+      ['触发原因', diag.reason],
+      null,
+      ['源文件', `${diag.srcRes} · ${diag.sourceCodec}`],
+      ['实际输出', `${diag.outRes} · ${diag.qualityLabel}`],
+      ['音轨信息', diag.audioCodec],
+      ['丢帧统计', diag.dropped],
+      null,
+      ['已缓冲', `+${diag.bufAhead.toFixed(1)}s`],
+      ['来源协议', diag.protocol],
+      ['浏览器 HEVC', diag.hevcSupport]
+    ];
+    body.innerHTML = rows.map(r => r
+      ? `<div class="ws-row"><span class="ws-k">${esc(r[0])}</span><span class="ws-v">${esc(r[1])}</span></div>`
+      : `<div class="ws-sep"></div>`
+    ).join('');
+  }
+
+  function setWebStatsOpen(open) {
+    webStatsOpen = !!open;
+    $('webStatsPanel')?.classList.toggle('open', webStatsOpen);
+    $('playerStatsBtn')?.classList.toggle('active', webStatsOpen);
+    clearInterval(webStatsTimer);
+    webStatsTimer = null;
+    if (webStatsOpen) {
+      renderWebStatsPanel();
+      webStatsTimer = setInterval(renderWebStatsPanel, 1000);
+    } else if ($('wsBody')) {
+      $('wsBody').innerHTML = '';
+    }
+  }
+
+  function copyTextReliable(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).then(() => true).catch(() => fallbackCopyText(text));
+    }
+    return Promise.resolve(fallbackCopyText(text));
+  }
+
+  function fallbackCopyText(text) {
+    try {
+      const host = document.fullscreenElement || document.body;
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      ta.style.left = '-9999px';
+      host.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      host.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  function copyWebDiagnostics() {
+    const item = state.playingItem;
+    const diag = computeWebPlaybackDiagnostics();
+    if (!item || !diag) return;
+    const lines = [
+      'Lumina Web Playback Diagnostics',
+      `Title: ${item.title}`,
+      `Mode: ${diag.label} (${diag.mode})`,
+      `Reason: ${diag.reason}`,
+      `Source: ${diag.srcRes} | ${diag.sourceCodec} | Audio: ${diag.audioCodec}`,
+      `Output: ${diag.outRes} | Quality: ${diag.qualityLabel} | Dropped: ${diag.dropped}`,
+      `Buffer: +${diag.bufAhead.toFixed(1)}s | Time: ${fmtTime(diag.cur)} / ${fmtTime(diag.dur)}`,
+      `Protocol: ${diag.protocol} | Browser HEVC: ${diag.hevcSupport}`
+    ].join('\n');
+    copyTextReliable(lines).then(ok => {
+      showWebOSD(ok ? '已复制播放诊断信息' : '复制失败');
+    });
+  }
+
+  function closeWebPlayerMenu() {
+    $('webPlayerMenu')?.classList.remove('open');
+  }
+
+  function openWebPlayerMenu(clientX, clientY) {
+    const menu = $('webPlayerMenu');
+    const stage = $('playerStage');
+    if (!menu || !stage || !state.playingItem) return;
+    clearTimeout(pendingVideoClickTimer);
+    pendingVideoClickTimer = null;
+    $('wpmStatsBtn').textContent = webStatsOpen ? '隐藏播放统计信息 (I)' : '显示播放统计信息 (I)';
+    $('wpmCompatBtn').textContent = forceH264Fallback ? '恢复默认自动画质模式' : '强制 H.264 硬件转码兼容模式';
+    $('wpmMuteBtn').textContent = (videoEl.muted || videoEl.volume === 0) ? '取消静音 (M)' : '静音 (M)';
+    menu.classList.add('open');
+    const sr = stage.getBoundingClientRect();
+    const mw = menu.offsetWidth || 204;
+    const mh = menu.offsetHeight || 176;
+    const x = Math.max(8, Math.min(sr.width - mw - 8, clientX - sr.left));
+    const y = Math.max(8, Math.min(sr.height - mh - 8, clientY - sr.top));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+  }
+
+  $('playModeBadge').onclick = () => setWebStatsOpen(!webStatsOpen);
+  $('playerStatsBtn').onclick = () => setWebStatsOpen(!webStatsOpen);
+  $('wsCloseBtn').onclick = () => setWebStatsOpen(false);
+  $('wsCopyBtn').onclick = copyWebDiagnostics;
+  $('wpmStatsBtn').onclick = () => { closeWebPlayerMenu(); setWebStatsOpen(!webStatsOpen); };
+  $('wpmCopyBtn').onclick = () => { closeWebPlayerMenu(); copyWebDiagnostics(); };
+  $('wpmCompatBtn').onclick = () => {
+    closeWebPlayerMenu();
+    forceH264Fallback = !forceH264Fallback;
+    showWebOSD(forceH264Fallback ? '已切至 H.264 兼容转码' : '已恢复自动画质策略');
+    startStreamAt(effectiveCurrentTime());
+  };
+  $('wpmMuteBtn').onclick = () => { closeWebPlayerMenu(); $('muteBtn').click(); };
+  $('wpmFsBtn').onclick = () => { closeWebPlayerMenu(); $('fsBtn').click(); };
+  $('playerStage').addEventListener('contextmenu', (e) => {
+    if (!$('playerOverlay').classList.contains('open')) return;
+    if (e.target.closest?.('.player-hud-top, .player-hud-bottom, .web-stats-panel, .web-player-menu')) return;
+    e.preventDefault();
+    openWebPlayerMenu(e.clientX, e.clientY);
+  });
+  $('playerStage').addEventListener('click', (e) => {
+    if (!e.target.closest?.('#webPlayerMenu')) closeWebPlayerMenu();
+  });
+
   function startStreamAt(seconds, silentLoading = false) {
     const item = state.playingItem;
     if (!item) return;
@@ -2015,6 +2234,7 @@
     const useDirect = (q === 'original' && !forceH264Fallback && itemSupportsDirectPlay(item));
     state.isTranscoded = !useDirect;
     state.streamOffset = useDirect ? 0 : Math.max(0, seconds);
+    updateWebPlayModeBadge();
 
     if (!silentLoading || !$('seekBlurBackdrop').classList.contains('show')) {
       $('playerLoadingText').textContent = '正在加载...';
@@ -2047,7 +2267,8 @@
         ? `${apiPrefix}/direct/${item.id}.mp4?pt=${encodeURIComponent(state.privateToken)}`
         : `${apiPrefix}/direct/${item.id}.mp4`;
     } else {
-      videoEl.src = `${apiPrefix}/transcode/${item.id}.mp4?ss=${state.streamOffset.toFixed(1)}&q=${encodeURIComponent(q)}${hevcQuery}${ptQuery}`;
+      const reqQ = (q === 'original' && forceH264Fallback) ? 'auto' : q;
+      videoEl.src = `${apiPrefix}/transcode/${item.id}.mp4?ss=${state.streamOffset.toFixed(1)}&q=${encodeURIComponent(reqQ)}${hevcQuery}${ptQuery}`;
     }
     videoEl.playbackRate = Number($('speedSelect').value) || 1;
     applySelectedSubtitleTrack();
@@ -2113,6 +2334,8 @@
     pendingVideoClickTimer = null;
     isHoveringWebHUD = false;
     pendingSeekTarget = null;
+    setWebStatsOpen(false);
+    closeWebPlayerMenu();
     clearPreviewObjectURLs();
     $('autoplayGate').classList.remove('show');
     $('playerErrorGate').classList.remove('show');
@@ -2128,6 +2351,9 @@
     videoEl.removeAttribute('src');
     videoEl.load();
     $('playerOverlay').classList.remove('open');
+    if ($('playerTitle')) $('playerTitle').textContent = '';
+    if ($('playerMeta')) $('playerMeta').textContent = '';
+    if ($('playModeBadge')) $('playModeBadge').title = '';
     state.playingItem = null;
 
     if (updateUrl) {
@@ -2220,7 +2446,8 @@
     const pct = dur > 0 ? `${((clamped / dur) * 100).toFixed(2)}%` : '0%';
     $('seekbarPlayed').style.width = pct;
     $('seekbarThumb').style.left = pct;
-    $('timeElapsed').innerHTML = `${fmtTime(clamped)} <span class="time-muted">/ ${fmtTime(dur)}</span>`;
+    $('timeCur').textContent = fmtTime(clamped);
+    $('timeDur').textContent = fmtTime(dur);
 
     const bucket = quantizedBucket(clamped, dur);
     const cacheKey = `${item.id}:${bucket}`;
@@ -2275,19 +2502,47 @@
     });
   });
 
+  function syncPlayerTimelineDOM() {
+    const item = state.playingItem;
+    if (!item || pendingSeekTarget !== null) return;
+    const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
+    const cur = effectiveCurrentTime();
+    const ratio = dur > 0 ? Math.min(1, Math.max(0, cur / dur)) : 0;
+    const pct = `${(ratio * 100).toFixed(2)}%`;
+    $('seekbarPlayed').style.width = pct;
+    $('seekbarThumb').style.left = pct;
+    $('timeCur').textContent = fmtTime(cur);
+    $('timeDur').textContent = fmtTime(dur);
+    if (videoEl.buffered.length && dur > 0) {
+      const bufEnd = (state.isTranscoded ? state.streamOffset : 0) + videoEl.buffered.end(videoEl.buffered.length - 1);
+      $('seekbarBuf').style.width = `${Math.min(100, (bufEnd / dur) * 100).toFixed(2)}%`;
+    }
+  }
+
+  let lastHudMouseRevealAt = 0;
   function revealHUD() {
-    $('playerStage').classList.remove('hud-hidden');
+    const stage = $('playerStage');
+    const wasHidden = stage.classList.contains('hud-hidden');
+    stage.classList.remove('hud-hidden');
+    if (wasHidden) syncPlayerTimelineDOM();
     clearTimeout(hudTimer);
     if (!videoEl.paused) {
       hudTimer = setTimeout(() => {
         const selectFocused = document.activeElement?.matches?.('.hud-select');
-        if (!videoEl.paused && !isHoveringWebHUD && !selectFocused) {
-          $('playerStage').classList.add('hud-hidden');
+        const menuOpen = $('webPlayerMenu')?.classList.contains('open');
+        if (!videoEl.paused && !isHoveringWebHUD && !selectFocused && !menuOpen) {
+          stage.classList.add('hud-hidden');
         }
       }, 2800);
     }
   }
-  $('playerStage').addEventListener('mousemove', revealHUD);
+  $('playerStage').addEventListener('mousemove', () => {
+    const now = Date.now();
+    if ($('playerStage').classList.contains('hud-hidden') || now - lastHudMouseRevealAt >= 200) {
+      lastHudMouseRevealAt = now;
+      revealHUD();
+    }
+  });
 
   // Touch: single tap on hidden HUD reveals HUD without pausing; double-tap left/right +/-10s.
   // Desktop: 210ms debounced single click play/pause so dblclick fullscreen never flashes pause!
@@ -2325,6 +2580,10 @@
   }, { passive: false });
 
   videoEl.addEventListener('click', () => {
+    if ($('webPlayerMenu')?.classList.contains('open')) {
+      closeWebPlayerMenu();
+      return;
+    }
     if (Date.now() < suppressNextVideoClickUntil) return;
     clearTimeout(pendingVideoClickTimer);
     pendingVideoClickTimer = setTimeout(() => {
@@ -2397,25 +2656,15 @@
   videoEl.addEventListener('pause', () => {
     $('playPauseBtn').innerHTML = ICON_PLAY;
     $('playerStage').classList.remove('hud-hidden');
+    syncPlayerTimelineDOM();
     clearTimeout(hudTimer);
     reportProgress(true);
   });
   videoEl.addEventListener('seeked', () => reportProgress(true));
   videoEl.addEventListener('ended', () => reportProgress(true));
   videoEl.addEventListener('timeupdate', () => {
-    const item = state.playingItem;
-    if (!item || pendingSeekTarget !== null) return;
-    const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
-    const cur = effectiveCurrentTime();
-    const ratio = dur > 0 ? Math.min(1, Math.max(0, cur / dur)) : 0;
-    const pct = `${(ratio * 100).toFixed(2)}%`;
-    $('seekbarPlayed').style.width = pct;
-    $('seekbarThumb').style.left = pct;
-    $('timeElapsed').innerHTML = `${fmtTime(cur)} <span class="time-muted">/ ${fmtTime(dur)}</span>`;
-    if (videoEl.buffered.length && dur > 0) {
-      const bufEnd = (state.isTranscoded ? state.streamOffset : 0) + videoEl.buffered.end(videoEl.buffered.length - 1);
-      $('seekbarBuf').style.width = `${Math.min(100, (bufEnd / dur) * 100).toFixed(2)}%`;
-    }
+    if ($('playerStage').classList.contains('hud-hidden')) return;
+    syncPlayerTimelineDOM();
   });
 
   async function fetchHoverPreviewBucket(item, bucket) {
@@ -2634,6 +2883,12 @@
   };
   $('sidebarBackdrop').onclick = closeMobileDrawer;
 
+  let searchDebounceTimer = null;
+  function cancelSearchDebounce() {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+
   function syncSearchClearButton() {
     const btn = $('searchClearBtn');
     if (btn) btn.classList.toggle('show', ($('searchInput')?.value || '').length > 0);
@@ -2641,6 +2896,7 @@
 
   document.querySelectorAll('.nav-item[data-nav]').forEach(el => {
     el.onclick = () => {
+      cancelSearchDebounce();
       state.nav = el.dataset.nav;
       state.sourceId = null;
       state.sourceFolderPath = '';
@@ -2655,14 +2911,20 @@
     };
   });
   $('searchInput').oninput = (e) => {
-    state.search = e.target.value;
+    const val = e.target.value;
     syncSearchClearButton();
-    renderMain();
+    cancelSearchDebounce();
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
+      state.search = val;
+      renderMain();
+    }, 150);
   };
   $('searchInput').addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if ($('searchInput').value) {
         e.preventDefault();
+        cancelSearchDebounce();
         $('searchInput').value = '';
         state.search = '';
         syncSearchClearButton();
@@ -2673,6 +2935,7 @@
     }
   });
   $('searchClearBtn').onclick = () => {
+    cancelSearchDebounce();
     $('searchInput').value = '';
     state.search = '';
     syncSearchClearButton();
@@ -2687,7 +2950,7 @@
       if (!res.ok) throw new Error();
       showToast('已开始刷新媒体库');
       refreshConsole(true, true);
-      setTimeout(() => loadAll(false), 800);
+      setTimeout(() => loadAll(false, true), 800);
     } catch {
       showToast('刷新失败，请检查 Mac 连接', true);
     }
@@ -2868,6 +3131,12 @@
       $('playerOverlay').classList.remove('open');
       state.playingItem = null;
     }
+    if ($('playerTitle')) $('playerTitle').textContent = '';
+    if ($('playerMeta')) $('playerMeta').textContent = '';
+    if ($('playModeBadge')) $('playModeBadge').title = '';
+    cancelSearchDebounce();
+    setWebStatsOpen(false);
+    closeWebPlayerMenu();
     closePhotoLightbox();
     closeConsolePopover();
     closeInfoModal();
@@ -2960,6 +3229,8 @@
         return;
       }
       if ($('playerOverlay').classList.contains('open')) {
+        if ($('webPlayerMenu')?.classList.contains('open')) { closeWebPlayerMenu(); return; }
+        if (webStatsOpen) { setWebStatsOpen(false); return; }
         closePlayer({ updateUrl: true });
         return;
       }
@@ -2994,6 +3265,10 @@
       showWebOSD(videoEl.muted ? '已静音' : `音量 ${Math.round(videoEl.volume * 100)}%`);
     } else if (e.key === 'f' || e.key === 'F') $('fsBtn').click();
     else if (e.key === 'm' || e.key === 'M') $('muteBtn').click();
+    else if ((e.key === 'i' || e.key === 'I') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      setWebStatsOpen(!webStatsOpen);
+    }
   });
 
   window.addEventListener('popstate', () => {

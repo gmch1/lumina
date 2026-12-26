@@ -238,13 +238,10 @@ private func mpvEventWakeupCallback(_ ctx: UnsafeMutableRawPointer?) {
     controller.handleEventWakeup()
 }
 
-/// Manages a libmpv playback instance with VideoToolbox hardware decoding,
-/// CPU software decoding fallback, bitrate-transcoded stream offset tracking, and smooth resume.
-final class MPVPlayerController: ObservableObject {
-    @Published var isPlaying = false
-    @Published var isBuffering = true
+/// High-frequency playback telemetry isolated from `MPVPlayerController` so 4Hz time/buffer/stats updates
+/// only redraw the scrubber, buffering badge, and stats HUD — never re-evaluating the whole 1,500-line PlayerOverlayView!
+final class PlaybackTelemetryModel: ObservableObject {
     @Published var currentTime: Double = 0
-    @Published var duration: Double = 0
     @Published var bufferedFrom: Double = 0
     @Published var bufferedUntil: Double = 0
     @Published var bufferAheadSeconds: Double = 0
@@ -253,6 +250,18 @@ final class MPVPlayerController: ObservableObject {
     @Published var transcodeUntil: Double = 0
     @Published var transcodeSpeed: String = ""
     @Published var speedHistoryMBps: [Double] = []
+    @Published var stats = PlayerStats()
+}
+
+/// Manages a libmpv playback instance with VideoToolbox hardware decoding,
+/// CPU software decoding fallback, bitrate-transcoded stream offset tracking, and smooth resume.
+final class MPVPlayerController: ObservableObject {
+    /// Isolated high-frequency telemetry (observed strictly by scrubber, buffering overlay, and stats panel).
+    let telemetry = PlaybackTelemetryModel()
+
+    @Published var isPlaying = false
+    @Published var isBuffering = true
+    @Published var duration: Double = 0
     @Published var volume: Double = {
         let d = UserDefaults.standard
         return d.object(forKey: "lumina.player.volume") != nil ? min(max(d.double(forKey: "lumina.player.volume"), 0), 150) : 100
@@ -273,9 +282,25 @@ final class MPVPlayerController: ObservableObject {
         let sz = UserDefaults.standard.integer(forKey: "lumina.player.subFontSize")
         return (sz >= 24 && sz <= 76) ? sz : 46
     }()
-    @Published var stats = PlayerStats()
     @Published var errorMessage: String?
     @Published var reachedEOF = false
+
+    // Non-@Published read-only forwarders for imperative code paths (seeking, quality switching, progress save)
+    var currentTime: Double {
+        uiStateLock.lock()
+        let exact = _latestTimePos
+        uiStateLock.unlock()
+        return exact > 0 ? exact : telemetry.currentTime
+    }
+    var bufferedFrom: Double { telemetry.bufferedFrom }
+    var bufferedUntil: Double { telemetry.bufferedUntil }
+    var bufferAheadSeconds: Double { telemetry.bufferAheadSeconds }
+    var bufferingPercent: Int { telemetry.bufferingPercent }
+    var cacheSpeedBytesPerSec: Double { telemetry.cacheSpeedBytesPerSec }
+    var transcodeUntil: Double { telemetry.transcodeUntil }
+    var transcodeSpeed: String { telemetry.transcodeSpeed }
+    var speedHistoryMBps: [Double] { telemetry.speedHistoryMBps }
+    var stats: PlayerStats { telemetry.stats }
 
     private var mpv: OpaquePointer?
     private var renderContext: OpaquePointer?
@@ -325,7 +350,7 @@ final class MPVPlayerController: ObservableObject {
         uiStateLock.unlock()
         if becameVisible {
             DispatchQueue.main.async { [weak self] in
-                if let self, syncedTime > 0 { self.currentTime = syncedTime }
+                if let self, syncedTime > 0 { self.telemetry.currentTime = syncedTime }
             }
             refreshStatsAndSaveProgress(forceImmediate: true)
         }
@@ -567,14 +592,14 @@ final class MPVPlayerController: ObservableObject {
         DispatchQueue.main.async {
             self.errorMessage = nil
             self.isBuffering = true
-            self.bufferingPercent = 0
-            self.bufferedFrom = max(0, startPosition)
-            self.bufferedUntil = max(0, startPosition)
-            self.bufferAheadSeconds = 0
-            self.transcodeUntil = isTranscoded ? max(0, startPosition) : 0
-            self.transcodeSpeed = ""
+            self.telemetry.bufferingPercent = 0
+            self.telemetry.bufferedFrom = max(0, startPosition)
+            self.telemetry.bufferedUntil = max(0, startPosition)
+            self.telemetry.bufferAheadSeconds = 0
+            self.telemetry.transcodeUntil = isTranscoded ? max(0, startPosition) : 0
+            self.telemetry.transcodeSpeed = ""
             self.reachedEOF = false
-            self.currentTime = max(0, startPosition)
+            self.telemetry.currentTime = max(0, startPosition)
             if knownDuration > 1 {
                 self.duration = knownDuration
             }
@@ -699,7 +724,7 @@ final class MPVPlayerController: ObservableObject {
         _lastPublishedTimePos = clamped
         uiStateLock.unlock()
         DispatchQueue.main.async {
-            self.currentTime = clamped
+            self.telemetry.currentTime = clamped
             if self.duration > 5 && abs(clamped - self.lastSavedTime) >= 4 {
                 self.lastSavedTime = clamped
                 self.progressSaveCallback?(clamped, self.duration)
@@ -945,18 +970,16 @@ final class MPVPlayerController: ObservableObject {
         case "time-pos":
             if prop.format == MPV_FORMAT_DOUBLE, let val = prop.data?.assumingMemoryBound(to: Double.self).pointee {
                 let effective = timelineBaseOffset + val
-                // Throttle @Published currentTime updates (4 Hz when HUD visible, 1 Hz when hidden)
-                // to avoid forcing 24-60 Hz full SwiftUI body redraws during immersed video playback!
+                // Publish telemetry.currentTime at 4 Hz ONLY when HUD or stats panel is visible (0 SwiftUI redraws while immersed!)
                 uiStateLock.lock()
                 _latestTimePos = effective
-                let minStep: Double = _isHUDVisible ? 0.25 : 1.0
-                let shouldPublish = abs(effective - _lastPublishedTimePos) >= minStep
+                let shouldPublish = (_isHUDVisible || _isStatsHUDVisible) && abs(effective - _lastPublishedTimePos) >= 0.25
                 if shouldPublish {
                     _lastPublishedTimePos = effective
                 }
                 uiStateLock.unlock()
                 if shouldPublish {
-                    DispatchQueue.main.async { self.currentTime = effective }
+                    DispatchQueue.main.async { self.telemetry.currentTime = effective }
                 }
             }
         case "duration":
@@ -1177,23 +1200,31 @@ final class MPVPlayerController: ObservableObject {
             let mbpsSample = effectiveSpeed / (1024.0 * 1024.0)
 
             DispatchQueue.main.async {
+                let t = self.telemetry
                 if let newStats {
-                    self.stats = newStats
-                    self.speedHistoryMBps.append(mbpsSample)
-                    if self.speedHistoryMBps.count > 28 {
-                        self.speedHistoryMBps.removeFirst(self.speedHistoryMBps.count - 28)
+                    t.stats = newStats
+                    t.speedHistoryMBps.append(mbpsSample)
+                    if t.speedHistoryMBps.count > 28 {
+                        t.speedHistoryMBps.removeFirst(t.speedHistoryMBps.count - 28)
                     }
                 }
-                self.bufferedFrom = effectiveBufferedFrom
-                self.bufferedUntil = effectiveBufferedUntil
-                self.bufferAheadSeconds = max(0, cacheSec)
-                self.bufferingPercent = Int(min(max(bufPct, 0), 100))
-                self.cacheSpeedBytesPerSec = effectiveSpeed
-                self.transcodeUntil = self.isTranscodedStream ? effectiveTranscodeUntil : 0
-                self.transcodeSpeed = self.isTranscodedStream ? effectiveTranscodeSpeed : ""
-                if self.duration > 5 && abs(self.currentTime - self.lastSavedTime) >= 25 {
-                    self.lastSavedTime = self.currentTime
-                    self.progressSaveCallback?(self.currentTime, self.duration)
+                if abs(t.bufferedFrom - effectiveBufferedFrom) >= 0.25 { t.bufferedFrom = effectiveBufferedFrom }
+                if abs(t.bufferedUntil - effectiveBufferedUntil) >= 0.25 { t.bufferedUntil = effectiveBufferedUntil }
+                let newAhead = max(0, cacheSec)
+                if abs(t.bufferAheadSeconds - newAhead) >= 0.25 { t.bufferAheadSeconds = newAhead }
+                let newPct = Int(min(max(bufPct, 0), 100))
+                if t.bufferingPercent != newPct { t.bufferingPercent = newPct }
+                if abs(t.cacheSpeedBytesPerSec - effectiveSpeed) >= 4096 || (effectiveSpeed == 0 && t.cacheSpeedBytesPerSec != 0) {
+                    t.cacheSpeedBytesPerSec = effectiveSpeed
+                }
+                let newTcUntil = self.isTranscodedStream ? effectiveTranscodeUntil : 0
+                if abs(t.transcodeUntil - newTcUntil) >= 0.25 { t.transcodeUntil = newTcUntil }
+                let newTcSpeed = self.isTranscodedStream ? effectiveTranscodeSpeed : ""
+                if t.transcodeSpeed != newTcSpeed { t.transcodeSpeed = newTcSpeed }
+                let livePos = self.currentTime
+                if self.duration > 5 && abs(livePos - self.lastSavedTime) >= 25 {
+                    self.lastSavedTime = livePos
+                    self.progressSaveCallback?(livePos, self.duration)
                 }
             }
         }

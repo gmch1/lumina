@@ -372,6 +372,8 @@ enum FTPClient {
 
         lumina_curl_setopt_str(curl, CURLOPT_RANGE, "\(start)-\(endInclusive)")
         lumina_curl_setopt_long(curl, CURLOPT_BUFFERSIZE, 512 * 1024)
+        lumina_curl_setopt_long(curl, CURLOPT_LOW_SPEED_LIMIT, 1)
+        lumina_curl_setopt_long(curl, CURLOPT_LOW_SPEED_TIME, 30)
         lumina_curl_setopt_writefn(curl, luminaCurlStreamWriteCallback)
         lumina_curl_setopt_ptr(curl, CURLOPT_WRITEDATA, ptr)
 
@@ -409,6 +411,30 @@ enum FTPClient {
     }
 
     static func listFilesRecursive(_ config: FTPConfig, maxDepth: Int = 6) throws -> [SMBFileEntry] {
+        // Reuse a single FTP/FTPS control connection (CURL handle) across the entire directory tree walk
+        let rootURL = buildURLString(config: config, relativePath: "", isDirectory: true)
+        let curl = try makeEasyHandle(urlString: rootURL, config: config, timeoutSec: 20)
+        defer { curl_easy_cleanup(curl) }
+
+        let box = CurlBufferBox()
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        lumina_curl_setopt_writefn(curl, luminaCurlBufferWriteCallback)
+        lumina_curl_setopt_ptr(curl, CURLOPT_WRITEDATA, ptr)
+
+        func listWithHandle(relativeDir: String) throws -> [SMBFileEntry] {
+            let dirURL = buildURLString(config: config, relativePath: relativeDir, isDirectory: true)
+            box.data.removeAll(keepingCapacity: true)
+            lumina_curl_setopt_str(curl, CURLOPT_URL, dirURL)
+            let rc = curl_easy_perform(curl)
+            guard rc == CURLE_OK else {
+                throw FTPError.requestFailed(Int(rc.rawValue), errorMessage(rc))
+            }
+            let listing = String(data: box.data, encoding: .utf8)
+                ?? String(data: box.data, encoding: .isoLatin1)
+                ?? ""
+            return FTPListingParser.parse(listing, relativeDir: relativeDir)
+        }
+
         var collected: [SMBFileEntry] = []
         var visited: Set<String> = []
 
@@ -418,9 +444,9 @@ enum FTPClient {
 
             let entries: [SMBFileEntry]
             if depth == 0 {
-                entries = try listDirectory(config, relativeDir: relDir)
+                entries = try listWithHandle(relativeDir: relDir)
             } else {
-                entries = (try? listDirectory(config, relativeDir: relDir)) ?? []
+                entries = (try? listWithHandle(relativeDir: relDir)) ?? []
             }
 
             var subdirs: [String] = []

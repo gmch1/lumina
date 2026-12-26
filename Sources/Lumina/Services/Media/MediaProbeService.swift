@@ -270,6 +270,7 @@ enum MediaProbeService {
     }
 
     private static func hasBFramesQuickCheck(input: String) -> Bool {
+        let tagged = SeekThumbnailService.previewTaggedInput(input)
         guard let data = runProcess(
             executable: ffprobePath,
             arguments: [
@@ -279,7 +280,7 @@ enum MediaProbeService {
                 "-of", "default=noprint_wrappers=1:nokey=1",
                 "-analyzeduration", "1000000",
                 "-probesize", "2000000",
-                input
+                tagged
             ],
             timeout: 4
         ), let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -333,53 +334,139 @@ enum MediaProbeService {
             }
         }
 
-        guard let probeData = runProcess(
-            executable: ffprobePath,
-            arguments: [
-                "-v", "quiet",
-                "-print_format", "json",
-                "-show_format",
-                "-show_streams",
-                "-analyzeduration", "3000000",
-                "-probesize", "5000000",
-                input
-            ],
-            timeout: 25
-        ) else {
-            precheckReader = nil
-            // If ffprobe couldn't even parse container headers on a readable file, treat it as incomplete/downloading
-            // rather than leaving it unbadged & falsely playable.
-            if precheckFileSize >= 0 {
-                return MediaProbeResult(
-                    duration: 0, width: 0, height: 0,
-                    videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
-                    thumbnailPath: nil, needsTimelineFix: false, timelineIssue: nil,
-                    capturedAt: nil, cameraModel: nil, isIncompleteDownload: true
-                )
+        let previewInput = SeekThumbnailService.previewTaggedInput(input)
+
+        func candidateTimestamps(for dur: Double) -> [Double] {
+            if dur > 120 { return [dur * 0.16, dur * 0.30, dur * 0.55] }
+            if dur > 15 { return [dur * 0.22, dur * 0.45, dur * 0.70] }
+            return [max(0, dur * 0.3)]
+        }
+
+        func parseCreationTime(_ raw: String?) -> Date? {
+            guard let ct = raw, !ct.isEmpty else { return nil }
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return iso.date(from: ct) ?? ISO8601DateFormatter().date(from: ct)
+        }
+
+        func persistBestCover(_ jpeg: Data?) -> String? {
+            guard let finalJPEG = jpeg else { return nil }
+            if isPrivate {
+                return PrivateSpaceManager.shared.writeEncryptedThumbnail(finalJPEG, itemId: itemId)
             }
-            return nil
+            let outURL = DatabaseManager.shared.thumbnailsDirectory
+                .appendingPathComponent("\(itemId.uuidString).jpg")
+            do {
+                try finalJPEG.write(to: outURL, options: .atomic)
+                return outURL.path
+            } catch {
+                return nil
+            }
         }
 
-        guard let json = try? JSONSerialization.jsonObject(with: probeData) as? [String: Any] else {
-            return nil
+        var duration: Double = 0
+        var width: Int = 0
+        var height: Int = 0
+        var videoCodec: String? = nil
+        var audioCodec: String? = nil
+        var frameRate: Double? = nil
+        var hdrType: String? = nil
+        var hasBFrames: Bool = false
+        var capturedAt: Date? = nil
+        var thumbPath: String? = nil
+        var probedViaCLibAV = false
+
+        // Primary single-open path: in-process CLibAV extracts ALL metadata AND smart cover frames
+        // on one `AVFormatContext` (zero `ffprobe` fork/exec, zero duplicate container open, zero 4 MB prefetch waste!)
+        var fastBestJPEG: Data?
+        var fastBestScore: Double = -Double.infinity
+        if let combined = FastAVCoverExtractor.probeMetadataAndExtractCovers(
+            inputURL: previewInput,
+            maxWidth: 720,
+            jpegQuality: 0.82,
+            timestampsForDuration: candidateTimestamps,
+            earlyAccept: { jpeg in
+                let score = scoreFrameQuality(jpegData: jpeg)
+                if score > fastBestScore {
+                    fastBestScore = score
+                    fastBestJPEG = jpeg
+                }
+                return score >= 42
+            }
+        ) {
+            probedViaCLibAV = true
+            let m = combined.metadata
+            duration = m.duration
+            width = m.width
+            height = m.height
+            videoCodec = normalizeVideoCodec(m.videoCodecName)
+            audioCodec = normalizeAudioCodec(m.audioCodecName)
+            frameRate = m.frameRate
+            hdrType = m.hdrType
+            hasBFrames = m.hasBFrames
+            capturedAt = parseCreationTime(m.creationTimeRaw)
+            if let jpeg = fastBestJPEG {
+                thumbPath = persistBestCover(jpeg)
+            } else {
+                // CLibAV parsed metadata cleanly but couldn't decode keyframe (e.g. exotic codec) -> fallback CLI cover
+                thumbPath = extractSmartThumbnail(input: previewInput, duration: duration, itemId: itemId, isPrivate: isPrivate, skipCLibAV: true)
+            }
         }
 
-        let format = json["format"] as? [String: Any]
-        let streams = json["streams"] as? [[String: Any]] ?? []
+        if !probedViaCLibAV {
+            guard let probeData = runProcess(
+                executable: ffprobePath,
+                arguments: [
+                    "-v", "quiet",
+                    "-print_format", "json",
+                    "-show_format",
+                    "-show_streams",
+                    "-analyzeduration", "3000000",
+                    "-probesize", "5000000",
+                    previewInput
+                ],
+                timeout: 25
+            ) else {
+                precheckReader = nil
+                // If ffprobe couldn't even parse container headers on a readable file, treat it as incomplete/downloading
+                // rather than leaving it unbadged & falsely playable.
+                if precheckFileSize >= 0 {
+                    return MediaProbeResult(
+                        duration: 0, width: 0, height: 0,
+                        videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
+                        thumbnailPath: nil, needsTimelineFix: false, timelineIssue: nil,
+                        capturedAt: nil, cameraModel: nil, isIncompleteDownload: true
+                    )
+                }
+                return nil
+            }
 
-        let durationStr = format?["duration"] as? String
-        let duration = durationStr.flatMap(Double.init) ?? 0
+            guard let json = try? JSONSerialization.jsonObject(with: probeData) as? [String: Any] else {
+                precheckReader = nil
+                return nil
+            }
 
-        let videoStream = streams.first(where: { ($0["codec_type"] as? String) == "video" && (($0["disposition"] as? [String: Any])?["attached_pic"] as? Int ?? 0) == 0 })
-        let audioStream = streams.first(where: { ($0["codec_type"] as? String) == "audio" })
+            let format = json["format"] as? [String: Any]
+            let streams = json["streams"] as? [[String: Any]] ?? []
 
-        let width = (videoStream?["width"] as? Int) ?? 0
-        let height = (videoStream?["height"] as? Int) ?? 0
-        let videoCodec = normalizeVideoCodec(videoStream?["codec_name"] as? String)
-        let audioCodec = normalizeAudioCodec(audioStream?["codec_name"] as? String)
-        let frameRate = parseFrameRate(videoStream?["avg_frame_rate"] as? String)
-        let hdrType = detectHDR(videoStream: videoStream)
-        let hasBFrames = ((videoStream?["has_b_frames"] as? Int) ?? 0) > 0
+            let durationStr = format?["duration"] as? String
+            duration = durationStr.flatMap(Double.init) ?? 0
+
+            let videoStream = streams.first(where: { ($0["codec_type"] as? String) == "video" && (($0["disposition"] as? [String: Any])?["attached_pic"] as? Int ?? 0) == 0 })
+            let audioStream = streams.first(where: { ($0["codec_type"] as? String) == "audio" })
+
+            width = (videoStream?["width"] as? Int) ?? 0
+            height = (videoStream?["height"] as? Int) ?? 0
+            videoCodec = normalizeVideoCodec(videoStream?["codec_name"] as? String)
+            audioCodec = normalizeAudioCodec(audioStream?["codec_name"] as? String)
+            frameRate = parseFrameRate(videoStream?["avg_frame_rate"] as? String)
+            hdrType = detectHDR(videoStream: videoStream)
+            hasBFrames = ((videoStream?["has_b_frames"] as? Int) ?? 0) > 0
+
+            if let tags = format?["tags"] as? [String: Any] {
+                capturedAt = parseCreationTime((tags["creation_time"] as? String) ?? (tags["com.apple.quicktime.creationdate"] as? String))
+            }
+        }
 
         // Timelinefix box-level check: MP4/MOV/M4V + has_b_frames > 0 + missing/all-zero ctts
         var needsTimelineFix = false
@@ -388,7 +475,7 @@ enum MediaProbeService {
         if hasBFrames && MP4TimelineInspector.isCandidateExtension(effectiveName) {
             var boxResult: MP4TimelineInspectResult = .notMP4
             // Reuse healthy `precheckReader` to avoid a redundant SMB/WebDAV/NFS handshake; if it died while
-            // ffprobe ran (returns `.notMP4` or becomes unhealthy), transparently reopen a fresh reader once!
+            // probing ran (returns `.notMP4` or becomes unhealthy), transparently reopen a fresh reader once!
             if let existingReader = precheckReader, existingReader.isHealthy {
                 boxResult = MP4TimelineInspector.inspect(reader: existingReader)
                 if boxResult == .notMP4, let (access, relPath, knownSize) = remoteAccess,
@@ -412,20 +499,12 @@ enum MediaProbeService {
                 break
             }
         }
-        // Release reader immediately so NAS sockets are not pinned during cover thumbnail extraction
+        // Release reader immediately so NAS sockets are not pinned during fallback cover extraction
         precheckReader = nil
 
-        // Parse QuickTime / MP4 creation_time for home video timeline sorting
-        var capturedAt: Date?
-        if let tags = format?["tags"] as? [String: Any],
-           let ct = (tags["creation_time"] as? String) ?? (tags["com.apple.quicktime.creationdate"] as? String) {
-            let iso = ISO8601DateFormatter()
-            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            capturedAt = iso.date(from: ct) ?? ISO8601DateFormatter().date(from: ct)
+        if !probedViaCLibAV {
+            thumbPath = extractSmartThumbnail(input: previewInput, duration: duration, itemId: itemId, isPrivate: isPrivate)
         }
-
-        // Multi-point intelligent thumbnail selection (skips intros/black frames)
-        let thumbPath = extractSmartThumbnail(input: input, duration: duration, itemId: itemId, isPrivate: isPrivate)
 
         // Post-probe completeness guard: if ffprobe succeeded on the header (e.g. qBittorrent
         // "download first and last pieces first") but ffmpeg could not decode a single keyframe
@@ -449,7 +528,7 @@ enum MediaProbeService {
         )
     }
 
-    private static func extractSmartThumbnail(input: String, duration: Double, itemId: UUID, isPrivate: Bool) -> String? {
+    private static func extractSmartThumbnail(input: String, duration: Double, itemId: UUID, isPrivate: Bool, skipCLibAV: Bool = false) -> String? {
         // Sample up to 3 timestamps across 16%-55% to avoid studio logos / black frames
         // and verify interior media payload is actually present.
         let timestamps: [Double]
@@ -465,9 +544,8 @@ enum MediaProbeService {
         var bestScore: Double = -Double.infinity
 
         // Fast primary path: in-process CLibAV single-session extraction across all 1–3 timestamps
-        // (zero fork/exec process spawns, reuses parsed MKV Cues / MP4 moov index!)
         let previewInput = SeekThumbnailService.previewTaggedInput(input)
-        let fastCandidates = FastAVCoverExtractor.extractCandidateFrames(
+        let fastCandidates: [Data] = skipCLibAV ? [] : FastAVCoverExtractor.extractCandidateFrames(
             inputURL: previewInput,
             timestamps: timestamps,
             maxWidth: 720,

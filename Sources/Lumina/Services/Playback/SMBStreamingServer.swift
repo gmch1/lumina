@@ -244,13 +244,17 @@ final class SMBStreamingServer {
         target: StreamTarget,
         quality: PlaybackQuality,
         startSeconds: Double,
-        preferSoftwareEncoder: Bool = false
+        preferSoftwareEncoder: Bool = false,
+        sourceWidth: Int = 0,
+        sourceHeight: Int = 0,
+        sourceFPS: Double = 0
     ) -> URL? {
         _ = register(itemId: itemId, target: target)
         guard port != 0, quality.isTranscoded else { return nil }
         let ss = String(format: "%.2f", max(0, startSeconds))
         let sw = preferSoftwareEncoder ? "1" : "0"
-        return URL(string: "http://127.0.0.1:\(port)/transcode/\(sessionToken)/\(itemId.uuidString).ts?h=\(quality.maxHeight)&b=\(quality.bitrateKbps)&ss=\(ss)&sw=\(sw)")
+        let fps = String(format: "%.2f", max(0, sourceFPS))
+        return URL(string: "http://127.0.0.1:\(port)/transcode/\(sessionToken)/\(itemId.uuidString).ts?h=\(quality.maxHeight)&b=\(quality.bitrateKbps)&ss=\(ss)&sw=\(sw)&vw=\(max(0, sourceWidth))&vh=\(max(0, sourceHeight))&fps=\(fps)")
     }
 
     func unregister(itemIds: [UUID]) {
@@ -835,6 +839,9 @@ final class SMBStreamingServer {
             let bitrateKbps = Int(queryItems.first(where: { $0.name == "b" })?.value ?? "6000") ?? 6000
             let startSec = Double(queryItems.first(where: { $0.name == "ss" })?.value ?? "0") ?? 0
             let softwareEnc = (queryItems.first(where: { $0.name == "sw" })?.value ?? "0") == "1"
+            let srcWidth = Int(queryItems.first(where: { $0.name == "vw" })?.value ?? "0") ?? 0
+            let srcHeight = Int(queryItems.first(where: { $0.name == "vh" })?.value ?? "0") ?? 0
+            let srcFPS = Double(queryItems.first(where: { $0.name == "fps" })?.value ?? "0") ?? 0
             handleTranscodeRequest(
                 method: method,
                 itemId: itemId,
@@ -843,6 +850,9 @@ final class SMBStreamingServer {
                 bitrateKbps: bitrateKbps,
                 startSeconds: startSec,
                 softwareEncoder: softwareEnc,
+                sourceWidth: srcWidth,
+                sourceHeight: srcHeight,
+                sourceFPS: srcFPS,
                 connection: connection,
                 queue: queue
             )
@@ -935,6 +945,7 @@ final class SMBStreamingServer {
         fileName: String,
         isPrivate: Bool,
         rangeHeader: String?,
+        extraHeaders: String = "",
         connection: NWConnection,
         queue: DispatchQueue
     ) {
@@ -946,6 +957,7 @@ final class SMBStreamingServer {
             isPrivate: isPrivate,
             isPreview: false,
             rangeHeader: rangeHeader,
+            extraHeaders: extraHeaders,
             connection: connection,
             queue: queue
         )
@@ -961,6 +973,7 @@ final class SMBStreamingServer {
         fileName: String,
         isPrivate: Bool,
         rangeHeader: String?,
+        extraHeaders: String = "",
         connection: NWConnection,
         queue: DispatchQueue
     ) {
@@ -973,6 +986,7 @@ final class SMBStreamingServer {
             isPrivate: isPrivate,
             isPreview: false,
             rangeHeader: rangeHeader,
+            extraHeaders: extraHeaders,
             connection: connection,
             queue: queue
         )
@@ -985,6 +999,7 @@ final class SMBStreamingServer {
         fileName: String,
         isPrivate: Bool,
         rangeHeader: String?,
+        extraHeaders: String = "",
         connection: NWConnection,
         queue: DispatchQueue
     ) {
@@ -996,6 +1011,33 @@ final class SMBStreamingServer {
             isPrivate: isPrivate,
             isPreview: false,
             rangeHeader: rangeHeader,
+            extraHeaders: extraHeaders,
+            connection: connection,
+            queue: queue
+        )
+    }
+
+    func serveFTPDirectRange(
+        method: String,
+        config: FTPConfig,
+        relativePath: String,
+        knownFileSize: Int64,
+        fileName: String,
+        isPrivate: Bool = false,
+        rangeHeader: String?,
+        extraHeaders: String = "",
+        connection: NWConnection,
+        queue: DispatchQueue
+    ) {
+        serveFTPDirectStream(
+            method: method,
+            config: config,
+            relativePath: relativePath,
+            knownFileSize: knownFileSize,
+            fileName: fileName,
+            isPrivate: isPrivate,
+            rangeHeader: rangeHeader,
+            extraHeaders: extraHeaders,
             connection: connection,
             queue: queue
         )
@@ -1009,6 +1051,7 @@ final class SMBStreamingServer {
         isPrivate: Bool,
         isPreview: Bool,
         rangeHeader: String?,
+        extraHeaders: String = "",
         connection: NWConnection,
         queue: DispatchQueue
     ) {
@@ -1023,6 +1066,7 @@ final class SMBStreamingServer {
                 var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
                 header += "Content-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
                 if isPartial { header += "Content-Range: bytes \(start)-\(end)/\(cachedSize)\r\n" }
+                header += extraHeaders
                 header += "Connection: close\r\n\r\n"
                 connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
                 return
@@ -1032,6 +1076,7 @@ final class SMBStreamingServer {
                 var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
                 header += "Content-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
                 if isPartial { header += "Content-Range: bytes \(start)-\(end)/\(hit.fileSize)\r\n" }
+                header += extraHeaders
                 header += "Connection: close\r\n\r\n"
                 var resp = Data(header.utf8)
                 resp.append(hit.data)
@@ -1151,6 +1196,7 @@ final class SMBStreamingServer {
                 var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
                 header += "Content-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
                 if isPartial { header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n" }
+                header += extraHeaders
                 header += "Connection: close\r\n\r\n"
                 releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: true)
                 connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
@@ -1191,6 +1237,7 @@ final class SMBStreamingServer {
             if isPartial {
                 header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
             }
+            header += extraHeaders
             header += "Connection: close\r\n\r\n"
 
             // Single edge-cache lookup: satisfies full RAM hit immediately, or emits 256 KB head prefix on cold-open!
@@ -1642,6 +1689,7 @@ final class SMBStreamingServer {
         isPrivate: Bool,
         isPreview: Bool,
         rangeHeader: String?,
+        extraHeaders: String = "",
         connection: NWConnection,
         queue: DispatchQueue
     ) {
@@ -1654,6 +1702,7 @@ final class SMBStreamingServer {
             method: method,
             fileName: fileName,
             rangeHeader: rangeHeader,
+            extraHeaders: extraHeaders,
             connection: connection,
             queue: queue,
             openContinuation: {
@@ -1692,6 +1741,7 @@ final class SMBStreamingServer {
             var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
             header += "Content-Type: \(HTTPMediaHelper.videoMimeType(for: fileName))\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
             if isPartial { header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n" }
+            header += extraHeaders
             header += "Connection: close\r\n\r\n"
 
             if method == "HEAD" {
@@ -1757,8 +1807,10 @@ final class SMBStreamingServer {
                 onRelease: { _ in handle.close() }
             )
         } catch {
-            print("[MediaBridge] WebDAV open failed for \(relativePath): \(error)")
-            fflush(stdout)
+            if !isPrivate {
+                print("[MediaBridge] WebDAV open failed for \(relativePath): \(error)")
+                fflush(stdout)
+            }
             sendError(connection, status: "502 Bad Gateway")
         }
     }
@@ -1771,7 +1823,9 @@ final class SMBStreamingServer {
         relativePath: String,
         knownFileSize: Int64,
         fileName: String,
+        isPrivate: Bool = false,
         rangeHeader: String?,
+        extraHeaders: String = "",
         connection: NWConnection,
         queue: DispatchQueue
     ) {
@@ -1800,6 +1854,7 @@ final class SMBStreamingServer {
             if isPartial {
                 header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
             }
+            header += extraHeaders
             header += "Connection: close\r\n\r\n"
 
             if method == "HEAD" {
@@ -1855,8 +1910,10 @@ final class SMBStreamingServer {
                 }
             })
         } catch {
-            print("[MediaBridge] FTP/FTPS open failed for \(relativePath): \(error)")
-            fflush(stdout)
+            if !isPrivate {
+                print("[MediaBridge] FTP/FTPS open failed for \(relativePath): \(error)")
+                fflush(stdout)
+            }
             sendError(connection, status: "502 Bad Gateway")
         }
     }
@@ -1871,6 +1928,7 @@ final class SMBStreamingServer {
         isPrivate: Bool,
         isPreview: Bool,
         rangeHeader: String?,
+        extraHeaders: String = "",
         connection: NWConnection,
         queue: DispatchQueue
     ) {
@@ -1883,6 +1941,7 @@ final class SMBStreamingServer {
             method: method,
             fileName: fileName,
             rangeHeader: rangeHeader,
+            extraHeaders: extraHeaders,
             connection: connection,
             queue: queue,
             openContinuation: { [weak self] in
@@ -1944,6 +2003,7 @@ final class SMBStreamingServer {
                 var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
                 header += "Content-Type: \(HTTPMediaHelper.videoMimeType(for: fileName))\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
                 if isPartial { header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n" }
+                header += extraHeaders
                 header += "Connection: close\r\n\r\n"
                 releaseNFSHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: true)
                 connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
@@ -1982,6 +2042,7 @@ final class SMBStreamingServer {
             var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
             header += "Content-Type: \(HTTPMediaHelper.videoMimeType(for: fileName))\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
             if isPartial { header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n" }
+            header += extraHeaders
             header += "Connection: close\r\n\r\n"
 
             var initialPayload = Data(header.utf8)
@@ -2085,8 +2146,10 @@ final class SMBStreamingServer {
                 }
             )
         } catch {
-            print("[MediaBridge] NFS open failed for \(relativePath): \(error)")
-            fflush(stdout)
+            if !isPrivate {
+                print("[MediaBridge] NFS open failed for \(relativePath): \(error)")
+                fflush(stdout)
+            }
             sendError(connection, status: "502 Bad Gateway")
         }
     }
@@ -2163,6 +2226,7 @@ final class SMBStreamingServer {
         method: String,
         fileName: String,
         rangeHeader: String?,
+        extraHeaders: String = "",
         connection: NWConnection,
         queue: DispatchQueue,
         openContinuation: @escaping () -> (readChunk: (UInt64, Int) throws -> Data, onCancel: (() -> Void)?, onRelease: (Bool) -> Void)?
@@ -2176,6 +2240,7 @@ final class SMBStreamingServer {
         var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
         header += "Content-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
         if isPartial { header += "Content-Range: bytes \(start)-\(end)/\(cachedSize)\r\n" }
+        header += extraHeaders
         header += "Connection: close\r\n\r\n"
 
         if method == "HEAD" {
@@ -2318,6 +2383,9 @@ final class SMBStreamingServer {
         bitrateKbps: Int,
         startSeconds: Double,
         softwareEncoder: Bool,
+        sourceWidth: Int = 0,
+        sourceHeight: Int = 0,
+        sourceFPS: Double = 0,
         connection: NWConnection,
         queue: DispatchQueue
     ) {
@@ -2361,9 +2429,21 @@ final class SMBStreamingServer {
         args += ["-i", inputArg]
         args += ["-map", "0:v:0", "-map", "0:a:0?"]
 
-        // Scale down to target height while preserving aspect ratio (divisible by 2) and cap at 60fps for smooth playback
-        let vf = "scale=-2:'min(ih,\(maxHeight))':flags=fast_bilinear,fps=fps=min(source_fps\\,60)"
-        args += ["-vf", vf]
+        // Skip redundant GPU->CPU->GPU scale/fps filters when dimensions are already even and within target tier!
+        var vfParts: [String] = []
+        let dimsEvenAndFit = sourceWidth > 0 && sourceHeight > 0
+            && sourceHeight <= maxHeight
+            && (sourceWidth % 2 == 0)
+            && (sourceHeight % 2 == 0)
+        if !dimsEvenAndFit {
+            vfParts.append("scale=-2:'min(ih,\(maxHeight))':flags=fast_bilinear")
+        }
+        if sourceFPS <= 0 || sourceFPS > 60.5 {
+            vfParts.append("fps=fps=min(source_fps\\,60)")
+        }
+        if !vfParts.isEmpty {
+            args += ["-vf", vfParts.joined(separator: ",")]
+        }
 
         if softwareEncoder {
             args += [
@@ -2395,6 +2475,7 @@ final class SMBStreamingServer {
             "-c:a", "aac",
             "-ac", "2",
             "-b:a", "192k",
+            "-flush_packets", "1",
             "-progress", "pipe:2",
             "-nostats",
             "-f", "mpegts",
@@ -2420,10 +2501,17 @@ final class SMBStreamingServer {
         let procId = UUID()
         do {
             try process.run()
+            // Close parent-side write ends immediately so EOF propagates cleanly on child exit
+            try? pipe.fileHandleForWriting.close()
+            try? progressPipe.fileHandleForWriting.close()
             registryLock.lock()
             activeTranscodeProcesses[procId] = (itemId, process, isPrivateTarget)
             registryLock.unlock()
         } catch {
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
+            try? progressPipe.fileHandleForReading.close()
+            try? progressPipe.fileHandleForWriting.close()
             if !isPrivateTarget {
                 print("[SMBBridge] Failed to launch transcoder: \(error)")
             }
@@ -2433,7 +2521,6 @@ final class SMBStreamingServer {
         }
 
         // Parse real-time ffmpeg `-progress pipe:2` telemetry (out_time_us, speed, bitrate)
-        // Uses Swift throwing `read(upToCount:)` instead of legacy `availableData` to avoid uncatchable ObjC NSException on concurrent close!
         let cancelled = ManagedFlag()
         let cleanedUp = ManagedFlag()
         let progressQueue = DispatchQueue(label: "com.lumina.transcode.progress", qos: .utility)
@@ -2466,7 +2553,10 @@ final class SMBStreamingServer {
             self?.updateTranscodeTelemetry(itemId: itemId) { $0.isActive = false }
         }
 
-        let cleanup: () -> Void = { [weak self] in
+        let streamerLock = NSLock()
+        var activeStreamer: NonBlockingPipeStreamer?
+
+        let cleanupProcess: () -> Void = { [weak self] in
             if !cancelled.isSet {
                 cancelled.set()
             }
@@ -2477,8 +2567,19 @@ final class SMBStreamingServer {
             self?.registryLock.lock()
             self?.activeTranscodeProcesses.removeValue(forKey: procId)
             self?.registryLock.unlock()
-            try? pipe.fileHandleForReading.close()
             self?.updateTranscodeTelemetry(itemId: itemId) { $0.isActive = false }
+        }
+
+        let cleanup: () -> Void = {
+            cleanupProcess()
+            streamerLock.lock()
+            let s = activeStreamer
+            activeStreamer = nil
+            streamerLock.unlock()
+            if let s {
+                // NonBlockingPipeStreamer's cancelHandler owns closing `readHandle` exclusively
+                s.stop()
+            }
         }
 
         connection.stateUpdateHandler = { state in
@@ -2498,58 +2599,28 @@ final class SMBStreamingServer {
 
         connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
             if error != nil || cancelled.isSet {
-                cleanup()
+                cleanupProcess()
+                try? pipe.fileHandleForReading.close()
                 connection.cancel()
                 return
             }
-            self?.streamTranscodeLoop(
-                connection: connection,
+            let streamer = NonBlockingPipeStreamer(
                 readHandle: pipe.fileHandleForReading,
-                process: process,
-                cancelled: cancelled,
-                cleanup: cleanup,
-                queue: queue
+                connection: connection,
+                queue: queue,
+                onBytesSent: { [weak self] n in self?.recordTransferredBytes(n) },
+                onFinish: cleanupProcess
             )
-        })
-    }
-
-    private func streamTranscodeLoop(
-        connection: NWConnection,
-        readHandle: FileHandle,
-        process: Process,
-        cancelled: ManagedFlag,
-        cleanup: @escaping () -> Void,
-        queue: DispatchQueue
-    ) {
-        if cancelled.isSet {
-            cleanup()
-            connection.cancel()
-            return
-        }
-        let chunk = (try? readHandle.read(upToCount: 131_072)) ?? Data()
-        if chunk.isEmpty || cancelled.isSet {
-            cleanup()
-            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
-                connection.cancel()
-            })
-            return
-        }
-        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
-            if error != nil || cancelled.isSet {
-                cleanup()
+            streamerLock.lock()
+            if cancelled.isSet {
+                streamerLock.unlock()
+                streamer.stop()
                 connection.cancel()
                 return
             }
-            queue.async {
-                self?.streamTranscodeLoop(
-                    connection: connection,
-                    readHandle: readHandle,
-                    process: process,
-                    cancelled: cancelled,
-                    cleanup: cleanup,
-                    queue: queue
-                )
-            }
+            activeStreamer = streamer
+            streamerLock.unlock()
+            streamer.start()
         })
     }
 
@@ -2795,6 +2866,131 @@ final class ReadAheadPipeline: @unchecked Sendable {
         if !handleReleased {
             handleReleased = true
             onRelease(false)
+        }
+    }
+}
+
+/// Non-blocking `DispatchSourceRead` streamer for ffmpeg stdout pipes.
+/// Delivers each flushed fMP4 / MPEG-TS fragment immediately (preserving `-flush_packets 1`),
+/// never blocks the `NWConnection` serial queue, enforces strict libdispatch suspend/cancel balance,
+/// and transfers exclusive `FileHandle` close ownership to `cancelHandler` to prevent FD reuse races.
+final class NonBlockingPipeStreamer: @unchecked Sendable {
+    private let readHandle: FileHandle
+    private let connection: NWConnection
+    private let queue: DispatchQueue
+    private let source: DispatchSourceRead
+    private let onBytesSent: ((Int) -> Void)?
+    private let onFinish: () -> Void
+    private var isSuspended = true
+    private var isStopped = false
+    private let scratchBuffer: UnsafeMutableRawPointer
+    private let scratchCapacity = 65_536
+
+    init(
+        readHandle: FileHandle,
+        connection: NWConnection,
+        queue: DispatchQueue,
+        onBytesSent: ((Int) -> Void)? = nil,
+        onFinish: @escaping () -> Void
+    ) {
+        self.readHandle = readHandle
+        self.connection = connection
+        self.queue = queue
+        self.onBytesSent = onBytesSent
+        self.onFinish = onFinish
+        self.scratchBuffer = UnsafeMutableRawPointer.allocate(byteCount: scratchCapacity, alignment: 16)
+
+        let fd = readHandle.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+        self.source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        let ownedHandle = readHandle
+        self.source.setCancelHandler {
+            try? ownedHandle.close()
+        }
+        self.source.setEventHandler { [weak self] in
+            self?.handleReadableOnQueue()
+        }
+    }
+
+    deinit {
+        scratchBuffer.deallocate()
+    }
+
+    func start() {
+        queue.async { [self] in
+            self.resumeOnQueue()
+        }
+    }
+
+    func stop() {
+        queue.async { [self] in
+            self.stopOnQueue()
+        }
+    }
+
+    private func pauseOnQueue() {
+        guard !isStopped && !isSuspended else { return }
+        isSuspended = true
+        source.suspend()
+    }
+
+    private func resumeOnQueue() {
+        guard !isStopped && isSuspended else { return }
+        isSuspended = false
+        source.resume()
+    }
+
+    private func stopOnQueue() {
+        guard !isStopped else { return }
+        isStopped = true
+        // CRITICAL libdispatch invariant: always cancel() BEFORE resume() when suspended!
+        source.cancel()
+        if isSuspended {
+            isSuspended = false
+            source.resume()
+        }
+        onFinish()
+    }
+
+    private func handleReadableOnQueue() {
+        guard !isStopped else { return }
+        let fd = readHandle.fileDescriptor
+        var n: Int = 0
+        while true {
+            n = Darwin.read(fd, scratchBuffer, scratchCapacity)
+            if n < 0 && errno == EINTR { continue }
+            break
+        }
+        if n > 0 {
+            pauseOnQueue()
+            let chunk = Data(bytes: scratchBuffer, count: n)
+            onBytesSent?(n)
+            connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                self.queue.async {
+                    if error != nil || self.isStopped {
+                        self.stopOnQueue()
+                        self.connection.cancel()
+                    } else {
+                        self.resumeOnQueue()
+                    }
+                }
+            })
+        } else if n == 0 {
+            stopOnQueue()
+            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
+                self.connection.cancel()
+            })
+        } else {
+            let err = errno
+            if err == EAGAIN || err == EWOULDBLOCK {
+                return
+            }
+            stopOnQueue()
+            connection.cancel()
         }
     }
 }

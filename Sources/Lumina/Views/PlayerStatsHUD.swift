@@ -6,6 +6,7 @@ struct PlayerStatsHUD: View {
     let item: MediaItem
     let sourceStreamDescription: String
     @ObservedObject var player: MPVPlayerController
+    @ObservedObject var telemetry: PlaybackTelemetryModel
     let selectedQuality: PlaybackQuality
     let transcodeReason: String
     let onCopyFeedback: () -> Void
@@ -48,26 +49,26 @@ struct PlayerStatsHUD: View {
             if selectedQuality.isTranscoded {
                 statRow("转码原因", transcodeReason)
                 statRow("转码管线", player.decodeMode == .software ? "libx264 (CPU) + AAC" : "VideoToolbox H.264 + AAC")
-                statRow("转码进度", "\(TimeFormatHelper.format(max(player.transcodeUntil, player.bufferedUntil))) · \(player.transcodeSpeed.isEmpty ? "预热中" : player.transcodeSpeed)")
-                statRow("内存秒跳窗", "\(TimeFormatHelper.format(player.bufferedFrom)) – \(TimeFormatHelper.format(player.bufferedUntil)) (0写盘)")
+                statRow("转码进度", "\(TimeFormatHelper.format(max(telemetry.transcodeUntil, telemetry.bufferedUntil))) · \(telemetry.transcodeSpeed.isEmpty ? "预热中" : telemetry.transcodeSpeed)")
+                statRow("内存秒跳窗", "\(TimeFormatHelper.format(telemetry.bufferedFrom)) – \(TimeFormatHelper.format(telemetry.bufferedUntil)) (0写盘)")
             }
 
             Divider().opacity(0.14)
 
-            statRow("容器 / 来源", "\(player.stats.containerFormat) · \(sourceStreamDescription)")
-            statRow("分辨率 / 帧率", "\(player.stats.resolution) @ \(player.stats.fps)")
-            statRow("视频编码", "\(player.stats.videoCodec) (\(player.stats.pixelFormat))")
-            statRow("解码引擎", "\(player.decodeMode.shortLabel) → \(player.stats.hwdecCurrent)")
-            statRow("视频码率 / 丢帧", "\(player.stats.videoBitrate) · 丢帧 \(player.stats.droppedFrames)")
-            statRow("音频流", "\(player.stats.audioCodec) · \(player.stats.audioChannels) · \(player.stats.audioSampleRate)")
+            statRow("容器 / 来源", "\(telemetry.stats.containerFormat) · \(sourceStreamDescription)")
+            statRow("分辨率 / 帧率", "\(telemetry.stats.resolution) @ \(telemetry.stats.fps)")
+            statRow("视频编码", "\(telemetry.stats.videoCodec) (\(telemetry.stats.pixelFormat))")
+            statRow("解码引擎", "\(player.decodeMode.shortLabel) → \(telemetry.stats.hwdecCurrent)")
+            statRow("视频码率 / 丢帧", "\(telemetry.stats.videoBitrate) · 丢帧 \(telemetry.stats.droppedFrames)")
+            statRow("音频流", "\(telemetry.stats.audioCodec) · \(telemetry.stats.audioChannels) · \(telemetry.stats.audioSampleRate)")
 
             Divider().opacity(0.14)
 
-            statRow("已缓冲位置", "\(TimeFormatHelper.format(player.bufferedUntil)) (+\(String(format: "%.1f", player.stats.cacheSeconds))s)")
-            statRow("实时加载速度", Self.formatSpeed(player.cacheSpeedBytesPerSec) ?? "空闲")
+            statRow("已缓冲位置", "\(TimeFormatHelper.format(telemetry.bufferedUntil)) (+\(String(format: "%.1f", telemetry.stats.cacheSeconds))s)")
+            statRow("实时加载速度", Self.formatSpeed(telemetry.cacheSpeedBytesPerSec) ?? "空闲")
 
-            if player.speedHistoryMBps.count >= 2 {
-                throughputSparkline(samples: player.speedHistoryMBps)
+            if telemetry.speedHistoryMBps.count >= 2 {
+                throughputSparkline(samples: telemetry.speedHistoryMBps)
                     .frame(height: 26)
                     .padding(.top, 2)
             }

@@ -123,8 +123,8 @@ final class NFSReadHandle {
 
         let sliceLimit = max(4096, maxReadSize)
         if clampedLen <= sliceLimit {
-            var chunk = [UInt8](repeating: 0, count: clampedLen)
-            let bytesRead: Int32 = chunk.withUnsafeMutableBytes { rawBuf in
+            var data = Data(count: clampedLen)
+            let bytesRead: Int32 = data.withUnsafeMutableBytes { rawBuf in
                 guard let base = rawBuf.baseAddress else { return -1 }
                 return nfs_pread(ctx, fh, base, clampedLen, offset)
             }
@@ -132,7 +132,10 @@ final class NFSReadHandle {
                 isHealthy = false
                 throw NFSError.readFailed(NFSClient.lastError(ctx))
             }
-            return Data(chunk[0..<Int(bytesRead)])
+            if Int(bytesRead) < clampedLen {
+                data.count = Int(bytesRead)
+            }
+            return data
         }
 
         // High-throughput async pipelined NFS READ (up to 4 concurrent RPCs in flight!)
@@ -148,7 +151,7 @@ final class NFSReadHandle {
     ) throws -> Data {
         let sliceCount = (length + sliceSize - 1) / sliceSize
         let maxInFlight = 4
-        var buffer = [UInt8](repeating: 0, count: length)
+        var buffer = Data(count: length)
         let state = AsyncNFSReadState(sliceCount: sliceCount)
         var serviceError: NFSError?
         let deadline = Date().addingTimeInterval(15.0)
@@ -264,7 +267,10 @@ final class NFSReadHandle {
             let expected = min(sliceSize, length - idx * sliceSize)
             if r < expected { break }
         }
-        return Data(buffer[0..<totalBytes])
+        if totalBytes < length {
+            buffer.count = totalBytes
+        }
+        return buffer
     }
 
     func close() {

@@ -63,3 +63,20 @@ static inline int lumina_av_rotation_degrees(const AVStream *st, const AVFrame *
     int cw = (((int)llround(-ccw)) % 360 + 360) % 360;
     return ((cw + 45) / 90 * 90) % 360;
 }
+
+/// Returns 1 if the stream or decoded frame advertises Dolby Vision configuration/metadata side data.
+static inline int lumina_av_has_dovi(const AVStream *st, const AVFrame *frame) {
+    if (frame != NULL && av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA) != NULL) {
+        return 1;
+    }
+    if (st != NULL && st->codecpar != NULL && st->codecpar->coded_side_data != NULL) {
+        if (av_packet_side_data_get(
+                st->codecpar->coded_side_data,
+                st->codecpar->nb_coded_side_data,
+                AV_PKT_DATA_DOVI_CONF
+            ) != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}

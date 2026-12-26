@@ -188,7 +188,7 @@ final class LibraryManager: ObservableObject {
                     _ = PrivateSpaceManager.shared.loadDecryptedThumbnail(at: path)
                 } else {
                     if ThumbnailMemoryCache.shared.image(for: path) != nil { continue }
-                    if let img = NSImage(contentsOfFile: path) {
+                    if let img = ThumbnailMemoryCache.decodeEagerly(fromFile: path) {
                         ThumbnailMemoryCache.shared.store(img, for: path)
                     }
                 }
@@ -956,8 +956,44 @@ final class LibraryManager: ObservableObject {
 
             let total = workItems.count
             let maxConcurrency = PowerStateMonitor.canRunBackgroundWorkNow ? 3 : 1
+            let privateGen: UInt64? = capturedPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            if capturedPrivate && privateGen == nil { return }
+            let blockingQueue = DispatchQueue(label: "com.lumina.library.probe", qos: .utility, attributes: .concurrent)
+
             var completed = 0
             var failed = 0
+            var pendingDBUpdates: [DatabaseManager.ProbeUpdateBatchItem] = []
+            var pendingUIModified = false
+            var lastFlushAt = CFAbsoluteTimeGetCurrent()
+
+            @MainActor
+            func flushProbeBatch(force: Bool) {
+                let now = CFAbsoluteTimeGetCurrent()
+                guard force || pendingDBUpdates.count >= 8 || (now - lastFlushAt >= 1.2 && !pendingDBUpdates.isEmpty) else {
+                    return
+                }
+                guard !pendingDBUpdates.isEmpty else {
+                    if pendingUIModified {
+                        pendingUIModified = false
+                        self.rebuildDerivedShelves()
+                    }
+                    return
+                }
+                // CRITICAL Private Space guard: never write encrypted fields if Private Space locked mid-batch!
+                if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                    pendingDBUpdates.removeAll()
+                    pendingUIModified = false
+                    return
+                }
+                let batch = pendingDBUpdates
+                pendingDBUpdates.removeAll(keepingCapacity: true)
+                lastFlushAt = now
+                targetDB.batchUpdateProbeResults(batch)
+                if pendingUIModified {
+                    pendingUIModified = false
+                    self.rebuildDerivedShelves()
+                }
+            }
 
             let probeTaskId = BackgroundTaskCenter.shared.registerTask(
                 kind: .probe,
@@ -977,44 +1013,56 @@ final class LibraryManager: ObservableObject {
 
                 func enqueueNext() {
                     guard nextIdx < workItems.count, !Task.isCancelled else { return }
+                    if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { return }
                     let (item, inputTarget, access) = workItems[nextIdx]
                     nextIdx += 1
                     group.addTask(priority: .utility) {
-                        if item.mediaKind == .photo {
-                            let photoRes: PhotoProbeResult?
-                            if let access {
-                                photoRes = PhotoProbeService.probe(access: access, relativePath: item.relativePath, itemId: item.id, isPrivate: capturedPrivate)
-                            } else {
-                                photoRes = PhotoProbeService.probeLocal(path: inputTarget, itemId: item.id, isPrivate: capturedPrivate)
-                            }
-                            if let pr = photoRes {
-                                let mapped = MediaProbeResult(
-                                    duration: 0,
-                                    width: pr.width,
-                                    height: pr.height,
-                                    videoCodec: "PHOTO",
-                                    audioCodec: nil,
-                                    frameRate: nil,
-                                    hdrType: nil,
-                                    thumbnailPath: pr.thumbnailPath,
-                                    needsTimelineFix: false,
-                                    timelineIssue: nil,
-                                    capturedAt: pr.capturedAt,
-                                    cameraModel: pr.cameraModel
+                        // Offload blocking C/SMB/ffmpeg probe I/O to GCD utility queue so Swift's cooperative pool never starves!
+                        let probed: MediaProbeResult? = await withCheckedContinuation { cont in
+                            blockingQueue.async {
+                                if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                                    cont.resume(returning: nil)
+                                    return
+                                }
+                                if item.mediaKind == .photo {
+                                    let photoRes: PhotoProbeResult?
+                                    if let access {
+                                        photoRes = PhotoProbeService.probe(access: access, relativePath: item.relativePath, itemId: item.id, isPrivate: capturedPrivate)
+                                    } else {
+                                        photoRes = PhotoProbeService.probeLocal(path: inputTarget, itemId: item.id, isPrivate: capturedPrivate)
+                                    }
+                                    if let pr = photoRes {
+                                        cont.resume(returning: MediaProbeResult(
+                                            duration: 0,
+                                            width: pr.width,
+                                            height: pr.height,
+                                            videoCodec: "PHOTO",
+                                            audioCodec: nil,
+                                            frameRate: nil,
+                                            hdrType: nil,
+                                            thumbnailPath: pr.thumbnailPath,
+                                            needsTimelineFix: false,
+                                            timelineIssue: nil,
+                                            capturedAt: pr.capturedAt,
+                                            cameraModel: pr.cameraModel
+                                        ))
+                                    } else {
+                                        cont.resume(returning: nil)
+                                    }
+                                    return
+                                }
+                                let remoteInfo: (RemoteSourceAccess, String, Int64)? = access.map { ($0, item.relativePath, item.fileSize) }
+                                let result = MediaProbeService.probeAndThumbnail(
+                                    input: inputTarget,
+                                    itemId: item.id,
+                                    fileName: item.fileName,
+                                    remoteAccess: remoteInfo,
+                                    isPrivate: capturedPrivate
                                 )
-                                return (item, mapped)
+                                cont.resume(returning: result)
                             }
-                            return (item, nil)
                         }
-                        let remoteInfo: (RemoteSourceAccess, String, Int64)? = access.map { ($0, item.relativePath, item.fileSize) }
-                        let result = MediaProbeService.probeAndThumbnail(
-                            input: inputTarget,
-                            itemId: item.id,
-                            fileName: item.fileName,
-                            remoteAccess: remoteInfo,
-                            isPrivate: capturedPrivate
-                        )
-                        return (item, result)
+                        return (item, probed)
                     }
                 }
 
@@ -1024,12 +1072,13 @@ final class LibraryManager: ObservableObject {
 
                 for await (item, probeResult) in group {
                     if Task.isCancelled || self.isPrivateMode != capturedPrivate { break }
+                    if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { break }
                     completed += 1
                     self.statusBanner = "正在解析媒体与生成封面 (\(completed)/\(total))：\(item.title)"
 
                     if let result = probeResult {
                         let status: ProbeStatus = result.isIncompleteDownload ? .downloading : .done
-                        targetDB.updateProbeResult(
+                        pendingDBUpdates.append(DatabaseManager.ProbeUpdateBatchItem(
                             itemId: item.id,
                             duration: result.duration,
                             width: result.width,
@@ -1044,7 +1093,7 @@ final class LibraryManager: ObservableObject {
                             timelineIssue: result.timelineIssue,
                             capturedAt: result.capturedAt,
                             cameraModel: result.cameraModel
-                        )
+                        ))
                         // Evict old cached thumbnail bytes/image in case deterministic `<id>.jpg` was overwritten
                         if let tp = result.thumbnailPath {
                             if capturedPrivate {
@@ -1053,7 +1102,6 @@ final class LibraryManager: ObservableObject {
                                 ThumbnailMemoryCache.shared.remove(for: tp)
                             }
                         }
-                        // O(1) in-place update instead of O(N) full SQLite reload + AES decryption!
                         if let idx = self.items.firstIndex(where: { $0.id == item.id }) {
                             self.items[idx].duration = result.duration
                             self.items[idx].width = result.width
@@ -1069,11 +1117,11 @@ final class LibraryManager: ObservableObject {
                             self.items[idx].timelineIssue = result.timelineIssue
                             self.items[idx].capturedAt = result.capturedAt
                             self.items[idx].cameraModel = result.cameraModel
-                            self.rebuildDerivedShelves()
+                            pendingUIModified = true
                         }
                     } else {
                         failed += 1
-                        targetDB.updateProbeResult(
+                        pendingDBUpdates.append(DatabaseManager.ProbeUpdateBatchItem(
                             itemId: item.id,
                             duration: item.duration,
                             width: item.width,
@@ -1083,13 +1131,19 @@ final class LibraryManager: ObservableObject {
                             frameRate: item.frameRate,
                             hdrType: item.hdrType,
                             thumbnailPath: item.thumbnailPath,
-                            status: .failed
-                        )
+                            status: .failed,
+                            needsTimelineFix: item.needsTimelineFix,
+                            timelineIssue: item.timelineIssue,
+                            capturedAt: item.capturedAt,
+                            cameraModel: item.cameraModel
+                        ))
                         if let idx = self.items.firstIndex(where: { $0.id == item.id }) {
                             self.items[idx].probeStatus = .failed
-                            self.rebuildDerivedShelves()
+                            pendingUIModified = true
                         }
                     }
+
+                    flushProbeBatch(force: false)
                     BackgroundTaskCenter.shared.updateTask(
                         id: probeTaskId,
                         isPrivate: capturedPrivate,
@@ -1100,6 +1154,10 @@ final class LibraryManager: ObservableObject {
                     )
                     enqueueNext()
                 }
+            }
+            // Final flush for any trailing items (guarded against Private Space lock/switch)
+            if !Task.isCancelled && self.isPrivateMode == capturedPrivate {
+                flushProbeBatch(force: true)
             }
 
             if self.activeProbeTaskId == probeTaskId {
@@ -1250,7 +1308,10 @@ final class LibraryManager: ObservableObject {
                 target: target,
                 quality: quality,
                 startSeconds: startSeconds,
-                preferSoftwareEncoder: preferSoftwareEncoder
+                preferSoftwareEncoder: preferSoftwareEncoder,
+                sourceWidth: item.width,
+                sourceHeight: item.height,
+                sourceFPS: item.frameRate ?? 0
             )?.absoluteString
         }
         switch src.kind {

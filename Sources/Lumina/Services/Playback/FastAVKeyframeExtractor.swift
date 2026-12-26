@@ -24,6 +24,18 @@ private func luminaAVInterruptCallback(_ opaque: UnsafeMutableRawPointer?) -> In
 /// - Uses `FF_THREAD_SLICE` (avoiding frame-thread `EAGAIN` stalls on single keyframes) + `AVDISCARD_NONKEY`
 ///   + `CGImageDestination` hardware JPEG encoding.
 /// - Automatically closes after `idleTimeout` (18s) so no loopback socket or NAS handle stays pinned.
+struct FastAVVideoMetadata {
+    let duration: Double
+    let width: Int
+    let height: Int
+    let videoCodecName: String?
+    let audioCodecName: String?
+    let frameRate: Double?
+    let hdrType: String?
+    let hasBFrames: Bool
+    let creationTimeRaw: String?
+}
+
 final class PersistentAVPreviewSession: @unchecked Sendable {
     private static let networkInitOnce: Void = {
         avformat_network_init()
@@ -32,6 +44,8 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
     let inputURL: String
     let maxWidth: Int
     let jpegQuality: CGFloat
+    let probesize: Int64
+    let maxAnalyzeDuration: Int64
 
     private let serialQueue: DispatchQueue
     private let stateLock = NSLock()
@@ -59,19 +73,116 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
         maxWidth: Int = 240,
         jpegQuality: CGFloat = 0.68,
         idleTimeout: TimeInterval = 18.0,
-        qos: DispatchQoS = .userInitiated
+        qos: DispatchQoS = .userInitiated,
+        probesize: Int64 = 1_000_000,
+        maxAnalyzeDuration: Int64 = 500_000
     ) {
         _ = Self.networkInitOnce
         self.inputURL = inputURL
         self.maxWidth = max(64, maxWidth)
         self.jpegQuality = jpegQuality
         self.idleTimeout = idleTimeout
+        self.probesize = probesize
+        self.maxAnalyzeDuration = maxAnalyzeDuration
         self.serialQueue = DispatchQueue(label: "com.lumina.av.preview.\(UUID().uuidString.prefix(6))", qos: qos)
     }
 
+    /// Synchronously opens (if needed) and extracts full technical video/audio metadata from the active `AVFormatContext`.
+    func probeMetadataSync() -> FastAVVideoMetadata? {
+        stateLock.lock()
+        if isClosed {
+            stateLock.unlock()
+            return nil
+        }
+        idleEvictToken &+= 1
+        idleEvictWorkItem?.cancel()
+        idleEvictWorkItem = nil
+        stateLock.unlock()
+
+        var meta: FastAVVideoMetadata?
+        serialQueue.sync {
+            if self.cancelBox.flag.isSet { return }
+            guard self.ensureOpenOnSerialQueue(),
+                  let fmt = self.fmtCtx,
+                  let dec = self.codecCtx,
+                  let streams = fmt.pointee.streams,
+                  self.videoStreamIndex >= 0,
+                  let vStream = streams[Int(self.videoStreamIndex)],
+                  let vPar = vStream.pointee.codecpar else {
+                return
+            }
+
+            let rawDur = fmt.pointee.duration
+            var duration: Double = 0
+            if rawDur != lumina_av_nopts() && rawDur > 0 {
+                duration = Double(rawDur) / Double(lumina_av_time_base())
+            } else if vStream.pointee.duration != lumina_av_nopts() && vStream.pointee.duration > 0 && vStream.pointee.time_base.den > 0 {
+                duration = Double(vStream.pointee.duration) * Double(vStream.pointee.time_base.num) / Double(vStream.pointee.time_base.den)
+            }
+
+            let width = Int(vPar.pointee.width)
+            let height = Int(vPar.pointee.height)
+            let videoCodecName = avcodec_get_name(vPar.pointee.codec_id).map { String(cString: $0) }
+
+            var audioCodecName: String?
+            let nbStreams = Int(fmt.pointee.nb_streams)
+            for i in 0..<nbStreams {
+                guard let st = streams[i], let cp = st.pointee.codecpar else { continue }
+                if cp.pointee.codec_type == AVMEDIA_TYPE_AUDIO {
+                    audioCodecName = avcodec_get_name(cp.pointee.codec_id).map { String(cString: $0) }
+                    break
+                }
+            }
+
+            func rationalFPS(_ r: AVRational) -> Double? {
+                guard r.num > 0 && r.den > 0 else { return nil }
+                let v = Double(r.num) / Double(r.den)
+                return (v > 1 && v < 245) ? v : nil
+            }
+            let fps = rationalFPS(vStream.pointee.avg_frame_rate) ?? rationalFPS(vStream.pointee.r_frame_rate)
+
+            let hdrType: String?
+            if lumina_av_has_dovi(vStream, nil) != 0 {
+                hdrType = "DV"
+            } else if vPar.pointee.color_trc == AVCOL_TRC_SMPTE2084 {
+                hdrType = "HDR10"
+            } else if vPar.pointee.color_trc == AVCOL_TRC_ARIB_STD_B67 {
+                hdrType = "HLG"
+            } else {
+                hdrType = nil
+            }
+
+            let hasBFrames = max(Int(vPar.pointee.video_delay), Int(dec.pointee.has_b_frames)) > 0
+
+            func dictValue(_ dict: OpaquePointer?, _ key: String) -> String? {
+                guard let dict else { return nil }
+                return key.withCString { cKey in
+                    guard let entry = av_dict_get(dict, cKey, nil, 0), let val = entry.pointee.value else { return nil }
+                    return String(cString: val)
+                }
+            }
+            let creationTimeRaw = dictValue(fmt.pointee.metadata, "creation_time")
+                ?? dictValue(fmt.pointee.metadata, "com.apple.quicktime.creationdate")
+                ?? dictValue(vStream.pointee.metadata, "creation_time")
+
+            meta = FastAVVideoMetadata(
+                duration: duration,
+                width: width,
+                height: height,
+                videoCodecName: videoCodecName,
+                audioCodecName: audioCodecName,
+                frameRate: fps,
+                hdrType: hdrType,
+                hasBFrames: hasBFrames,
+                creationTimeRaw: creationTimeRaw
+            )
+        }
+        return meta
+    }
+
     /// Synchronously extracts a single keyframe JPEG at `seconds` (runs on `serialQueue`).
-    /// Returns `nil` if session was closed, format couldn't be opened, or decode failed.
-    func extractFrameSync(at seconds: Double) -> Data? {
+    /// Returns `nil` if session was closed, aborted via `shouldAbort`, format couldn't be opened, or decode failed.
+    func extractFrameSync(at seconds: Double, shouldAbort: (() -> Bool)? = nil) -> Data? {
         stateLock.lock()
         if isClosed {
             stateLock.unlock()
@@ -86,7 +197,9 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
         var shouldScheduleEvict = false
         serialQueue.sync {
             if self.cancelBox.flag.isSet { return }
+            if shouldAbort?() == true { return }
             guard self.ensureOpenOnSerialQueue() else { return }
+            if shouldAbort?() == true { return }
             result = self.decodeKeyframeOnSerialQueue(at: seconds)
             shouldScheduleEvict = self.isOpenNow
         }
@@ -166,8 +279,8 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
             setFailureCooldown()
             return false
         }
-        allocatedFmt.pointee.probesize = 1_000_000
-        allocatedFmt.pointee.max_analyze_duration = 500_000
+        allocatedFmt.pointee.probesize = probesize
+        allocatedFmt.pointee.max_analyze_duration = maxAnalyzeDuration
 
         let opaque = Unmanaged.passRetained(cancelBox).toOpaque()
         allocatedFmt.pointee.interrupt_callback = AVIOInterruptCB(
@@ -567,8 +680,39 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
     }
 }
 
-/// One-shot helper for library cover extraction (reuses a single `AVFormatContext` across all 1–3 candidate timestamps!).
+/// One-shot helper for library cover & metadata extraction (reuses a single `AVFormatContext` for both!).
 enum FastAVCoverExtractor {
+    static func probeMetadataAndExtractCovers(
+        inputURL: String,
+        maxWidth: Int = 720,
+        jpegQuality: CGFloat = 0.82,
+        timestampsForDuration: (Double) -> [Double],
+        earlyAccept: (Data) -> Bool
+    ) -> (metadata: FastAVVideoMetadata, frames: [Data])? {
+        let session = PersistentAVPreviewSession(
+            inputURL: inputURL,
+            maxWidth: maxWidth,
+            jpegQuality: jpegQuality,
+            idleTimeout: 0,
+            qos: .utility,
+            probesize: 2_000_000,
+            maxAnalyzeDuration: 1_500_000
+        )
+        defer { session.close() }
+
+        guard let meta = session.probeMetadataSync(), meta.width > 0 && meta.height > 0 && meta.duration > 0 else {
+            return nil
+        }
+        let timestamps = timestampsForDuration(meta.duration)
+        var frames: [Data] = []
+        for ts in timestamps {
+            guard let jpeg = session.extractFrameSync(at: ts) else { continue }
+            frames.append(jpeg)
+            if earlyAccept(jpeg) { break }
+        }
+        return (meta, frames)
+    }
+
     static func extractCandidateFrames(
         inputURL: String,
         timestamps: [Double],
