@@ -141,6 +141,21 @@ final class BackgroundTaskCenter: ObservableObject {
         }
     }
 
+    // A scan, its reload and its probes share a cancellation flag even in the gaps
+    // where none of them has a registered task. A new user action gets a fresh flag.
+    private var normalCancellation = AtomicFlag()
+    private var privateCancellation = AtomicFlag()
+
+    func cancellationFlag(isPrivate: Bool) -> AtomicFlag {
+        isPrivate ? privateCancellation : normalCancellation
+    }
+
+    private func invalidateWork(isPrivate: Bool) {
+        cancellationFlag(isPrivate: isPrivate).set()
+        if isPrivate { privateCancellation = AtomicFlag() }
+        else { normalCancellation = AtomicFlag() }
+    }
+
     private var cancelHandlers: [UUID: () -> Void] = [:]
     private var autoScanTimer: Timer?
     private weak var attachedLibrary: LibraryManager?
@@ -248,6 +263,7 @@ final class BackgroundTaskCenter: ObservableObject {
     }
 
     func cancelActiveTasks(isPrivate: Bool) {
+        invalidateWork(isPrivate: isPrivate)
         let activeIds = tasks(isPrivate: isPrivate).filter(\.isActive).map(\.id)
         for id in activeIds {
             let handler = cancelHandlers.removeValue(forKey: id)
@@ -269,6 +285,7 @@ final class BackgroundTaskCenter: ObservableObject {
     }
 
     func purgePrivateTasks() {
+        invalidateWork(isPrivate: true)
         let privIds = privateTasks.map(\.id)
         for id in privIds {
             let handler = cancelHandlers.removeValue(forKey: id)

@@ -71,9 +71,9 @@ final class ScanSafetyTests: XCTestCase {
         var edited = original
         edited.name = "B"
         XCTAssertTrue(original.hasSameScanConfiguration(as: edited))
-        XCTAssertFalse(RemoteWebServer.needsSourceScan(previous: original, candidate: edited, password: ""))
+        XCTAssertFalse(edited.needsScan(replacing: original, password: ""))
         edited.contentType = .homeMedia
-        XCTAssertTrue(RemoteWebServer.needsSourceScan(previous: original, candidate: edited, password: ""))
+        XCTAssertTrue(edited.needsScan(replacing: original, password: ""))
         XCTAssertFalse(original.hasSameScanConfiguration(as: edited))
         let access = RemoteSourceAccess.local(rootPath: root.path)
         let movies = try await LibraryManager.scanItems(for: original, access: access)

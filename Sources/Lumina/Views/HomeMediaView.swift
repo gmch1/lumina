@@ -97,7 +97,9 @@ struct HomeMediaView: View {
                         mediaSection(title: section.key, items: section.items)
                     }
                 } else {
-                    let listing = MediaFolderListing.build(items: homeItems, currentPath: currentFolderPath)
+                    let folderItems = sourceId.map { library.items(for: $0) } ?? homeItems
+                    let listing = MediaFolderListing.build(items: folderItems, currentPath: currentFolderPath,
+                                                           sortedByPath: sourceId != nil)
                     if !listing.folders.isEmpty {
                         LazyVGrid(
                             columns: LuminaUI.Grid.cardColumns,

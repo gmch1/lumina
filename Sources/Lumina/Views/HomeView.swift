@@ -142,7 +142,7 @@ struct HomeView: View {
     }
 
     private func horizontalHomeMediaShelf(items: [MediaItem]) -> some View {
-        let allPhotos = library.homeMediaItems.filter { $0.mediaKind == .photo }
+        func allPhotos() -> [MediaItem] { library.homeMediaItems.filter { $0.mediaKind == .photo } }
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("家庭视频与照片")
@@ -176,9 +176,9 @@ struct HomeView: View {
                             .frame(width: 240)
                             .contentShape(Rectangle())
                             .pointingHandCursor()
-                            .onTapGesture { onOpenPhoto(item, allPhotos) }
+                            .onTapGesture { onOpenPhoto(item, allPhotos()) }
                             .contextMenu {
-                                Button("查看原图", systemImage: "photo") { onOpenPhoto(item, allPhotos) }
+                                Button("查看原图", systemImage: "photo") { onOpenPhoto(item, allPhotos()) }
                                 Divider()
                                 Button("删除照片...", systemImage: "trash", role: .destructive) {
                                     library.requestDeleteMedia(items: [item], title: "删除照片「\(item.title)」")

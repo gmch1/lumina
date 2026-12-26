@@ -231,7 +231,50 @@ enum DownloadCompletenessDetector {
     }
 }
 
+extension DatabaseManager.ProbeUpdateBatchItem {
+    init(item: MediaItem, result: MediaProbeResult?) {
+        let data = result ?? MediaProbeResult(
+            duration: item.duration, width: item.width, height: item.height, videoCodec: item.videoCodec,
+            audioCodec: item.audioCodec, frameRate: item.frameRate, hdrType: item.hdrType,
+            thumbnailPath: item.thumbnailPath, needsTimelineFix: item.needsTimelineFix,
+            timelineIssue: item.timelineIssue, capturedAt: item.capturedAt, cameraModel: item.cameraModel
+        )
+        self.init(itemId: item.id, fingerprint: item.fileFingerprint, duration: data.duration,
+                  width: data.width, height: data.height, videoCodec: data.videoCodec,
+                  audioCodec: data.audioCodec, frameRate: data.frameRate, hdrType: data.hdrType,
+                  thumbnailPath: data.thumbnailPath,
+                  status: result == nil ? .failed : (data.isIncompleteDownload ? .downloading : .done),
+                  needsTimelineFix: data.needsTimelineFix, timelineIssue: data.timelineIssue,
+                  capturedAt: data.capturedAt, cameraModel: data.cameraModel,
+                  previousThumbnailPath: item.thumbnailPath)
+    }
+}
+
 enum MediaProbeService {
+    /// The decoder writes before SQLite validates the fingerprint. Give every attempt
+    /// its own cover path so a late write cannot replace another probe's image.
+    static func probeLibraryItem(_ item: MediaItem, input: String, access: RemoteSourceAccess?,
+                                 isPrivate: Bool) -> MediaProbeResult? {
+        let coverID = UUID()
+        if item.mediaKind == .photo {
+            let photo: PhotoProbeResult?
+            if let access {
+                photo = PhotoProbeService.probe(access: access, relativePath: item.relativePath,
+                                                itemId: coverID, isPrivate: isPrivate)
+            } else {
+                photo = PhotoProbeService.probeLocal(path: input, itemId: coverID, isPrivate: isPrivate)
+            }
+            guard let photo else { return nil }
+            return MediaProbeResult(duration: 0, width: photo.width, height: photo.height,
+                                    videoCodec: "PHOTO", audioCodec: nil, frameRate: nil, hdrType: nil,
+                                    thumbnailPath: photo.thumbnailPath, needsTimelineFix: false,
+                                    timelineIssue: nil, capturedAt: photo.capturedAt, cameraModel: photo.cameraModel)
+        }
+        return probeAndThumbnail(input: input, itemId: coverID, fileName: item.fileName,
+                                 remoteAccess: access.map { ($0, item.relativePath, item.fileSize) },
+                                 isPrivate: isPrivate)
+    }
+
     private static var ffprobePath: String { FFmpegLocator.ffprobePath }
     private static var ffmpegPath: String { FFmpegLocator.ffmpegPath }
 

@@ -164,9 +164,7 @@ struct SettingsSheet: View {
         }
         .confirmationDialog("确定清空全部封面缓存？", isPresented: $confirmClearThumbnails) {
             Button("清空并重新生成", role: .destructive) {
-                StorageManager.clearAllThumbnails(database: library.activeDatabase)
-                library.reloadFromDatabase()
-                library.startBackgroundProbing()
+                library.clearAndRegenerateThumbnails()
                 refreshStats()
                 feedbackMessage = "已清空封面缓存，后台重新生成中"
             }

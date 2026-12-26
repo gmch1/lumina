@@ -253,7 +253,13 @@
   function hydrateLibrary(raw) {
     if (!raw) return raw;
     const allItems = raw.allItems || [];
-    const byId = new Map(allItems.map(i => [i.id, i]));
+    const byId = new Map();
+    const bySource = new Map();
+    for (const item of allItems) {
+      byId.set(item.id, item);
+      if (!bySource.has(item.sourceId)) bySource.set(item.sourceId, []);
+      bySource.get(item.sourceId).push(item);
+    }
     const resolveList = (ids, fallback) => Array.isArray(ids)
       ? ids.map(id => byId.get(id)).filter(Boolean)
       : (fallback || []);
@@ -268,7 +274,7 @@
     return {
       ...raw,
       allItems,
-      byId,
+      byId, bySource,
       hero: raw.heroId ? byId.get(raw.heroId) : (raw.hero || null),
       continueWatching: resolveList(raw.continueWatchingIds, raw.continueWatching),
       recentlyAdded: resolveList(raw.recentlyAddedIds, raw.recentlyAdded),
@@ -278,31 +284,46 @@
     };
   }
 
+  let libraryRequest = 0;
+  let spaceEpoch = 0;
+  function scheduleLibraryRefresh(epoch, delay, forceInfo = false) {
+    setTimeout(() => {
+      if (epoch === spaceEpoch) loadAll(false, forceInfo);
+    }, delay);
+  }
+
   async function loadAll(applyRoute = false, forceInfo = false) {
+    const request = ++libraryRequest;
     try {
       if (!state.info || applyRoute || forceInfo) {
         const infoRes = await fetch('/api/info');
         if (!infoRes.ok) throw new Error(`HTTP ${infoRes.status}`);
-        state.info = await infoRes.json();
+        const info = await infoRes.json();
+        if (request !== libraryRequest) return;
+        state.info = info;
       }
 
       // Re-validate sessionStorage private token on refresh (closing browser/tab clears sessionStorage!)
       if (state.privateToken && state.info.webPrivateEnabled !== false) {
         const libRes = await fetch('/api/private/library', { headers: { 'X-Lumina-Private-Token': state.privateToken } });
-        if (libRes.ok) {
+        const raw = libRes.ok ? await libRes.json() : null;
+        if (request !== libraryRequest) return;
+        if (raw) {
           state.isPrivate = true;
-          state.lib = hydrateLibrary(await libRes.json());
+          state.lib = hydrateLibrary(raw);
         } else {
-          state.privateToken = '';
-          state.isPrivate = false;
-          sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
+          clearPrivateView();
         }
+      } else if (state.privateToken || state.isPrivate) {
+        clearPrivateView();
       }
 
       if (!state.isPrivate) {
         const libRes = await fetch('/api/library');
         if (!libRes.ok) throw new Error(`HTTP ${libRes.status}`);
-        state.lib = hydrateLibrary(await libRes.json());
+        const raw = await libRes.json();
+        if (request !== libraryRequest) return;
+        state.lib = hydrateLibrary(raw);
       }
 
       updateSpaceChrome();
@@ -315,6 +336,8 @@
         syncDocumentTitle();
       }
     } catch {
+      if (request !== libraryRequest) return;
+      disposeLists();
       $('content').innerHTML = `
         <div class="empty">
           <div style="margin-bottom:14px;">无法连接 Mac 端 Lumina 服务，请确认设备未休眠且在同一局域网</div>
@@ -332,7 +355,7 @@
 
   function renderSourceSidebar() {
     const el = $('sourceNavList');
-    el.innerHTML = (state.lib.sources || []).map(s => `
+    el.innerHTML = (state.lib?.sources || []).map(s => `
       <div class="nav-item ${state.nav === 'source' && state.sourceId === s.id ? 'active' : ''}" data-source-id="${s.id}">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M2 20h20v-4H2v4zm2-3h2v2H4v-2zM2 4v4h20V4H2zm4 3H4V5h2v2zm-4 7h20v-4H2v4zm2-3h2v2H4v-2z"/></svg>
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(s.name)}</span>
@@ -369,8 +392,8 @@
 
   function renderMobileNav() {
     const nav = $('mobileNav');
-    if (!nav || !state.lib) return;
-    const sources = (state.lib.sources || []).slice(0, 4);
+    if (!nav) return;
+    const sources = (state.lib?.sources || []).slice(0, 4);
     const homeActive = state.nav === 'home';
     let html = `
       <button class="mobile-nav-item ${homeActive ? 'active' : ''}" data-mobile-home="1" type="button">
@@ -454,56 +477,51 @@
     `;
   }
 
+  const comparePaths = new Intl.Collator(undefined, { numeric: true }).compare;
+  // Keys belong to a single hydrated library. Replacing it drops its indexes too.
+  const folderIndexes = new WeakMap();
   function buildFolderListing(items, currentPath) {
-    const prefix = currentPath ? (currentPath.endsWith('/') ? currentPath : currentPath + '/') : '';
-    const sorted = [...items].sort((a, b) => (a.relativePath || a.title || '').localeCompare(b.relativePath || b.title || '', undefined, { numeric: true }));
-    const folderMap = new Map();
-    const subdirMap = new Map();
-    const directDlMap = new Map();
-    const files = [];
-
-    for (const item of sorted) {
-      const norm = String(item.relativePath || item.title || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-      if (prefix && !norm.startsWith(prefix)) continue;
-      const rem = prefix ? norm.slice(prefix.length) : norm;
-      const parts = rem.split('/').filter(Boolean);
-      if (!parts.length) continue;
-      if (parts.length === 1) {
-        files.push(item);
-      } else {
-        const childName = parts[0];
-        const childPath = prefix ? `${prefix}${childName}` : childName;
-        if (!folderMap.has(childPath)) folderMap.set(childPath, []);
-        folderMap.get(childPath).push(item);
-        if (parts.length === 2 && item.isDownloading) {
-          // Only mark the immediate parent folder directly containing the downloading file
-          directDlMap.set(childPath, (directDlMap.get(childPath) || 0) + 1);
-        } else if (parts.length > 2) {
-          if (!subdirMap.has(childPath)) subdirMap.set(childPath, new Set());
-          subdirMap.get(childPath).add(parts[1]);
+    let index = folderIndexes.get(items);
+    if (!index) {
+      index = new Map();
+      const root = { files: [], children: new Map() };
+      index.set('', root);
+      const pathOf = item => item.relativePath || item.title || '';
+      const sorted = [...items].sort((a, b) => comparePaths(pathOf(a), pathOf(b)));
+      for (const item of sorted) {
+        const segments = pathOf(item).split(/[\\/]+/).filter(Boolean);
+        if (!segments.length) continue;
+        let node = root, path = '';
+        for (let i = 0; i < segments.length - 1; i++) {
+          const name = segments[i];
+          path = path ? path + '/' + name : name;
+          if (!node.children.has(name)) {
+            const child = { name, path, files: [], children: new Map(), items: [], downloadingCount: 0 };
+            node.children.set(name, child);
+            index.set(path, child);
+          }
+          node = node.children.get(name);
+          node.items.push(item);
+          if (item.thumbUrl && !node.fallback) node.fallback = item.thumbUrl;
+          if (item.thumbUrl && !item.isDownloading && !node.cover) node.cover = item.thumbUrl;
         }
+        node.files.push(item);
+        if (node !== root && item.isDownloading) node.downloadingCount++;
       }
+      folderIndexes.set(items, index);
     }
-
-    const folders = [...folderMap.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map(path => {
-      const list = folderMap.get(path) || [];
-      const subCount = subdirMap.get(path)?.size || 0;
-      const dlCount = directDlMap.get(path) || 0;
-      const firstCover = list.find(i => i.thumbUrl && !i.isDownloading)?.thumbUrl || list.find(i => i.thumbUrl)?.thumbUrl || '';
-      const segs = path.split('/');
-      const singleItem = (list.length === 1 && subCount === 0) ? list[0] : null;
-      return {
-        path,
-        name: segs[segs.length - 1],
-        itemCount: list.length,
-        subfolderCount: subCount,
-        downloadingCount: dlCount,
-        coverUrl: firstCover,
-        singleItem,
-        items: list
-      };
-    });
-    return { folders, files };
+    const node = index.get(currentPath.replace(/\/+$/, ''));
+    if (!node) return { folders: [], files: [] };
+    if (!node.listing) {
+      const folders = [...node.children.values()].sort((a, b) => comparePaths(a.path, b.path)).map(child => ({
+        name: child.name, path: child.path, items: child.items, itemCount: child.items.length,
+        subfolderCount: child.children.size, downloadingCount: child.downloadingCount,
+        coverUrl: child.cover || child.fallback || '',
+        singleItem: child.items.length === 1 && !child.children.size ? child.items[0] : null
+      }));
+      node.listing = { folders, files: node.files };
+    }
+    return node.listing;
   }
 
   let renderedFolderMap = new Map();
@@ -596,6 +614,7 @@
   }
 
   async function triggerScrape(sourceId = null, force = false) {
+    const epoch = spaceEpoch;
     const prefix = state.isPrivate ? '/api/private' : '/api';
     const url = sourceId ? `${prefix}/sources/${sourceId}/scrape` : `${prefix}/scrape`;
     try {
@@ -604,12 +623,14 @@
         headers: apiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ force })
       });
+      if (epoch !== spaceEpoch) return;
       if (!res.ok) throw new Error();
       showToast('已开始刮削');
       refreshConsole(true, true);
-      setTimeout(() => loadAll(false), 1800);
-      setTimeout(() => loadAll(false), 5000);
+      scheduleLibraryRefresh(epoch, 1800);
+      scheduleLibraryRefresh(epoch, 5000);
     } catch {
+      if (epoch !== spaceEpoch) return;
       showToast('刮削请求失败，请检查 Mac 服务', true);
     }
   }
@@ -659,11 +680,129 @@
     `;
   }
 
+  // Keep only the visible rows (or horizontal cards) plus a small scroll buffer.
+  // Existing nodes stay mounted when the window moves by one row.
+  let virtualLists = [];
+  let renderedView = null;
+
+  function viewKey() {
+    return JSON.stringify([state.isPrivate, state.nav, state.sourceId, state.sourceViewMode,
+      state.sourceFolderPath, state.selectedSeries, state.selectedSeason, state.search]);
+  }
+
+  // Save a visible item and its pixel offset before replacing the DOM. Rebuilding
+  // a one-card placeholder temporarily clamps scrollTop to zero.
+  function captureScroll(container, key) {
+    if (renderedView !== key) return null;
+    const anchors = new Map();
+    for (const list of virtualLists) {
+      const anchor = list.anchor?.();
+      if (anchor) anchors.set(list.key, anchor);
+    }
+    return { top: container.scrollTop, anchors };
+  }
+
+  function disposeLists() {
+    for (const list of virtualLists) list.dispose?.();
+    virtualLists = [];
+    renderedFolderMap.clear();
+  }
+
+  function cardList(items, render, layout = 'grid', style = '', key = 'files') {
+    if (items.length < 80) {
+      return `<div class="${layout}" style="${style}">${items.map(render).join('')}</div>`;
+    }
+    const id = virtualLists.push({ key, items, render, horizontal: layout === 'shelf' }) - 1;
+    return `<div class="${layout} windowed" style="${style}" data-window="${id}">${render(items[0])}</div>`;
+  }
+
+  function mountLists(container, scroll) {
+    let top = scroll?.top ?? 0;
+    virtualLists.forEach((list, id) => {
+      const host = container.querySelector(`[data-window="${id}"]`);
+      const { items, render, horizontal } = list;
+      const viewport = horizontal ? host : container;
+      let first = 0, end = 1, step = 0, columns = 1, frame = 0;
+      function paint() {
+        frame = 0;
+        if (!step || !host.isConnected) return;
+        const rows = Math.ceil(items.length / columns);
+        const offset = horizontal ? host.scrollLeft : container.getBoundingClientRect().top - host.getBoundingClientRect().top;
+        const size = horizontal ? host.clientWidth : container.clientHeight;
+        const startRow = Math.min(rows - 1, Math.max(0, Math.floor(offset / step) - 3));
+        const stopRow = Math.min(rows, Math.max(startRow + 1, Math.ceil((offset + size) / step) + 3));
+        const start = startRow * columns, stop = Math.min(items.length, stopRow * columns);
+        while (first < start && first < end) { host.firstElementChild.remove(); first++; }
+        while (end > stop && end > first) { host.lastElementChild.remove(); end--; }
+        if (first === end) first = end = start;
+        if (start < first) host.insertAdjacentHTML('afterbegin', items.slice(start, first).map(render).join(''));
+        if (stop > end) host.insertAdjacentHTML('beforeend', items.slice(end, stop).map(render).join(''));
+        first = start;
+        end = stop;
+        const before = startRow * step, after = (rows - stopRow) * step;
+        if (horizontal) {
+          host.style.setProperty('--before', before + 'px');
+          host.style.setProperty('--after', after + 'px');
+        } else {
+          host.style.paddingTop = before + 'px';
+          host.style.paddingBottom = after + 'px';
+        }
+      }
+      function measure() {
+        if (!host.isConnected || !host.clientWidth) return;
+        const css = getComputedStyle(host);
+        columns = horizontal ? 1 : css.gridTemplateColumns.split(' ').length;
+        const card = host.firstElementChild.getBoundingClientRect();
+        step = horizontal ? card.width + parseFloat(css.columnGap) : card.height + parseFloat(css.rowGap);
+        cancelAnimationFrame(frame);
+        paint();
+      }
+      function schedule() { if (!frame) frame = requestAnimationFrame(paint); }
+      const observer = new ResizeObserver(measure);
+      observer.observe(container);
+      // Vertical padding changes the grid's content box as rows enter and leave.
+      // Only the viewport size matters for a vertical grid.
+      if (horizontal) observer.observe(host);
+      viewport.addEventListener('scroll', schedule, { passive: true });
+      window.addEventListener('resize', measure);
+      const keyOf = item => item.id ?? item.path;
+      const origin = () => horizontal ? 0 :
+        host.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+      list.anchor = () => {
+        const offset = horizontal ? host.scrollLeft : container.scrollTop - origin();
+        if (!step || offset <= 0 || (!horizontal && offset >= host.offsetHeight)) return null;
+        const row = Math.floor(offset / step);
+        const item = items[row * columns];
+        return item && { id: keyOf(item), delta: offset - row * step, offset };
+      };
+      list.paint = paint;
+      list.dispose = () => {
+        observer.disconnect();
+        cancelAnimationFrame(frame);
+        viewport.removeEventListener('scroll', schedule);
+        window.removeEventListener('resize', measure);
+      };
+      measure();
+      const anchor = scroll?.anchors.get(list.key);
+      if (anchor && step) {
+        const i = items.findIndex(item => keyOf(item) === anchor.id);
+        const offset = i < 0 ? anchor.offset : Math.floor(i / columns) * step + anchor.delta;
+        if (horizontal) host.scrollLeft = offset;
+        else top = origin() + offset;
+      }
+    });
+    container.scrollTop = top;
+    for (const list of virtualLists) list.paint();
+  }
+
   function renderMain() {
     const container = $('content');
     const lib = state.lib;
     if (!lib) return;
-    renderedFolderMap = new Map();
+    const key = viewKey();
+    const scroll = captureScroll(container, key);
+    disposeLists();
+    renderedView = key;
 
     if (state.search.trim()) {
       const q = state.search.trim().toLowerCase();
@@ -675,9 +814,9 @@
       );
       $('pageTitle').textContent = `搜索结果 (${matched.length})`;
       container.innerHTML = matched.length
-        ? `<div class="grid">${matched.map(mediaCardHTML).join('')}</div>`
+        ? cardList(matched, mediaCardHTML)
         : `<div class="empty">未找到匹配「${esc(state.search)}」的内容</div>`;
-      bindCards(container);
+      mountLists(container, scroll);
       return;
     }
 
@@ -717,7 +856,7 @@
           ${s.seasons.length > 1 ? `<div class="season-tabs">${s.seasons.map(sn => `<button class="season-tab ${sn === state.selectedSeason ? 'active' : ''}" data-season="${sn}">第 ${sn} 季</button>`).join('')}</div>` : ''}
           <div class="section">
             <div class="section-head"><h2>第 ${state.selectedSeason} 季</h2><span class="section-count">共 ${eps.length} 集</span></div>
-            <div class="grid">${eps.map(mediaCardHTML).join('')}</div>
+            ${cardList(eps, mediaCardHTML, 'grid')}
           </div>
         `;
         const delSeriesBtn = $('deleteSeriesBtn');
@@ -737,7 +876,7 @@
             renderMain();
           };
         });
-        bindCards(container);
+        mountLists(container, scroll);
         return;
       } else {
         // Series was emptied/deleted — return cleanly to browse route so URL doesn't stay stale
@@ -753,13 +892,13 @@
         html += `<div class="section"><div class="section-head"><h2>我的媒体</h2><span class="section-count">${lib.sources.length}</span></div><div class="shelf">${lib.sources.map(libraryCategoryCardHTML).join('')}</div></div>`;
       }
       if (lib.continueWatching?.length) {
-        html += `<div class="section"><div class="section-head"><h2>继续观看</h2><span class="section-count">${lib.continueWatching.length}</span></div><div class="shelf">${lib.continueWatching.map(mediaCardHTML).join('')}</div></div>`;
+        html += `<div class="section"><div class="section-head"><h2>继续观看</h2><span class="section-count">${lib.continueWatching.length}</span></div>${cardList(lib.continueWatching, mediaCardHTML, 'shelf', '', 'continueWatching')}</div>`;
       }
       if (lib.series?.length) {
-        html += `<div class="section"><div class="section-head"><h2>剧集</h2><span class="section-count">${lib.series.length}</span></div><div class="shelf">${lib.series.map(seriesCardHTML).join('')}</div></div>`;
+        html += `<div class="section"><div class="section-head"><h2>剧集</h2><span class="section-count">${lib.series.length}</span></div>${cardList(lib.series, seriesCardHTML, 'shelf', '', 'series')}</div>`;
       }
       if (lib.movies?.length) {
-        html += `<div class="section"><div class="section-head"><h2>电影</h2><span class="section-count">${lib.movies.length}</span></div><div class="shelf">${lib.movies.map(mediaCardHTML).join('')}</div></div>`;
+        html += `<div class="section"><div class="section-head"><h2>电影</h2><span class="section-count">${lib.movies.length}</span></div>${cardList(lib.movies, mediaCardHTML, 'shelf', '', 'movies')}</div>`;
       }
       if (lib.recentlyAdded?.length) {
         html += `<div class="section"><div class="section-head"><h2>最近添加</h2><span class="section-count">${lib.recentlyAdded.length}</span></div><div class="shelf">${lib.recentlyAdded.map(mediaCardHTML).join('')}</div></div>`;
@@ -779,11 +918,11 @@
       } else {
         container.innerHTML = html;
       }
-      bindCards(container);
+      mountLists(container, scroll);
     } else if (state.nav === 'source') {
       const src = (lib.sources || []).find(s => s.id === state.sourceId);
       $('pageTitle').textContent = src ? `${src.name}` : '媒体库';
-      const list = (lib.allItems || []).filter(i => i.sourceId === state.sourceId);
+      const list = lib.bySource.get(state.sourceId) || [];
       const mode = state.sourceViewMode;
       const metaSummary = src ? `${esc(src.contentTypeLabel || '')} · ${esc(src.kind)} · 共 ${list.length} 项` : '';
       const toolbarLeft = (mode === 'folders' && state.sourceFolderPath)
@@ -804,13 +943,14 @@
         container.innerHTML = toolbar + `<div class="empty">该媒体库为空</div>`;
       } else if (mode === 'folders') {
         const listing = buildFolderListing(list, state.sourceFolderPath);
-        const foldersHtml = listing.folders.length ? `<div class="grid" style="margin-bottom:${listing.files.length ? '24px' : '0'}">${listing.folders.map(f => folderCardHTML(f, 'source')).join('')}</div>` : '';
-        const filesHtml = listing.files.length ? `<div class="grid">${listing.files.map(mediaCardHTML).join('')}</div>` : '';
+        const foldersHtml = listing.folders.length ? cardList(listing.folders, f => folderCardHTML(f, 'source'), 'grid',
+          listing.files.length ? 'margin-bottom:24px' : '', 'folders') : '';
+        const filesHtml = listing.files.length ? cardList(listing.files, mediaCardHTML) : '';
         container.innerHTML = toolbar + (foldersHtml + filesHtml || `<div class="empty">该目录为空</div>`);
       } else {
-        container.innerHTML = toolbar + `<div class="grid">${list.map(mediaCardHTML).join('')}</div>`;
+        container.innerHTML = toolbar + cardList(list, mediaCardHTML);
       }
-      bindCards(container);
+      mountLists(container, scroll);
       container.querySelectorAll('[data-src-mode]').forEach(b => {
         b.onclick = () => {
           state.sourceViewMode = b.dataset.srcMode;
@@ -868,32 +1008,31 @@
     menu.style.top = `${top}px`;
   }
 
-  async function resetProgressItem(item) {
-    if (!item) return;
-    const url = state.isPrivate ? `/api/private/items/${item.id}/reset-progress` : `/api/items/${item.id}/reset-progress`;
-    try {
-      const res = await fetch(url, { method: 'POST', headers: apiHeaders() });
-      if (!res.ok) throw new Error();
-      showToast('已移出继续观看');
-      await loadAll(false);
-    } catch {
-      showToast('操作失败，请重试', true);
-    }
+  function postPlayback(item, action, fields = {}, keepalive = false) {
+    const prefix = state.isPrivate ? '/api/private' : '/api';
+    return fetch(`${prefix}/items/${item.id}/${action}`, {
+      method: 'POST', keepalive,
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ fingerprint: item.fingerprint, ...fields })
+    });
   }
 
-  async function toggleWatchedItem(item) {
+  async function changeWatched(item, action) {
     if (!item) return;
-    const url = state.isPrivate ? `/api/private/items/${item.id}/watched` : `/api/items/${item.id}/watched`;
+    const epoch = spaceEpoch;
     try {
-      const res = await fetch(url, { method: 'POST', headers: apiHeaders() });
-      if (!res.ok) throw new Error();
-      const d = await res.json();
-      showToast(d.isWatched ? '已标记为已观看' : '已标记为未观看');
+      const res = await postPlayback(item, action);
+      const data = await res.json();
+      if (epoch !== spaceEpoch) return;
+      if (!res.ok) showToast(data.error || '操作失败，请重试', true);
+      else showToast(action === 'reset-progress' ? '已移出继续观看' : (data.isWatched ? '已标记为已观看' : '已标记为未观看'));
       await loadAll(false);
     } catch {
-      showToast('操作失败，请重试', true);
+      if (epoch === spaceEpoch) showToast('操作失败，请重试', true);
     }
   }
+  const resetProgressItem = item => changeWatched(item, 'reset-progress');
+  const toggleWatchedItem = item => changeWatched(item, 'watched');
 
   let infoModalItem = null;
   function openInfoModal(item) {
@@ -1147,19 +1286,23 @@
   }
 
   async function refreshConsole(trackUntilIdle = false, retryIfIdle = false) {
+    const epoch = spaceEpoch;
     const endpoint = state.isPrivate ? '/api/private/console' : '/api/console';
     try {
       const res = await fetch(endpoint, { headers: apiHeaders() });
       if (!res.ok) return;
       const data = await res.json();
+      if (epoch !== spaceEpoch) return;
       renderConsole(data);
       if (trackUntilIdle && data.hasActiveTasks && !consolePollTimer) {
         clearTimeout(consoleRetryTimer);
         consoleRetryTimer = null;
         consolePollTimer = setInterval(async () => {
+          if (epoch !== spaceEpoch) return;
           const r = await fetch(endpoint, { headers: apiHeaders() }).catch(() => null);
           if (!r || !r.ok) return;
           const d = await r.json();
+          if (epoch !== spaceEpoch) return;
           renderConsole(d);
           if (!d.hasActiveTasks && !consoleOpen) {
             clearInterval(consolePollTimer);
@@ -1171,7 +1314,7 @@
         clearTimeout(consoleRetryTimer);
         consoleRetryTimer = setTimeout(() => {
           consoleRetryTimer = null;
-          refreshConsole(true, false);
+          if (epoch === spaceEpoch) refreshConsole(true, false);
         }, 900);
       }
     } catch {}
@@ -1179,6 +1322,7 @@
 
   function renderConsole(data) {
     if (!data) return;
+    const epoch = spaceEpoch;
     const tasks = data.tasks || [];
     const active = tasks.find(t => t.isActive);
     const btn = $('consoleBtn');
@@ -1219,7 +1363,7 @@
       actionBtn.onclick = async () => {
         const ep = state.isPrivate ? '/api/private/tasks/cancel' : '/api/tasks/cancel';
         await fetch(ep, { method: 'POST', headers: apiHeaders() }).catch(() => {});
-        refreshConsole(false);
+        if (epoch === spaceEpoch) refreshConsole(false);
       };
     } else if (tasks.length) {
       actionBtn.style.display = 'inline';
@@ -1228,7 +1372,7 @@
       actionBtn.onclick = async () => {
         const ep = state.isPrivate ? '/api/private/tasks/clear' : '/api/tasks/clear';
         await fetch(ep, { method: 'POST', headers: apiHeaders() }).catch(() => {});
-        refreshConsole(false);
+        if (epoch === spaceEpoch) refreshConsole(false);
       };
     } else {
       actionBtn.style.display = 'none';
@@ -1273,13 +1417,16 @@
   };
   $('consoleCloseBtn').onclick = closeConsolePopover;
   $('consoleTrimBtn').onclick = async () => {
+    const epoch = spaceEpoch;
     const ep = state.isPrivate ? '/api/private/console/trim-memory' : '/api/console/trim-memory';
     try {
       const res = await fetch(ep, { method: 'POST', headers: apiHeaders() });
+      if (epoch !== spaceEpoch) return;
       if (!res.ok) throw new Error();
       showToast('已释放缓存');
       refreshConsole(false);
     } catch {
+      if (epoch !== spaceEpoch) return;
       showToast('释放失败', true);
     }
   };
@@ -1314,6 +1461,7 @@
   };
 
   $('smRenameBtn').onclick = async () => {
+    const epoch = spaceEpoch;
     const src = sourceMenuTarget;
     closeSourceMenu();
     if (!src) return;
@@ -1328,10 +1476,12 @@
         headers: apiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ name: trimmed })
       });
+      if (epoch !== spaceEpoch) return;
       if (!res.ok) throw new Error();
       showToast(`已重命名为「${trimmed}」`);
       await loadAll(false);
     } catch {
+      if (epoch !== spaceEpoch) return;
       showToast('重命名失败，请重试', true);
     }
   };
@@ -1343,22 +1493,26 @@
   };
 
   $('smRescanBtn').onclick = async () => {
+    const epoch = spaceEpoch;
     const src = sourceMenuTarget;
     closeSourceMenu();
     if (!src) return;
     const prefix = state.isPrivate ? '/api/private' : '/api';
     try {
       const res = await fetch(`${prefix}/sources/${src.id}/scan`, { method: 'POST', headers: apiHeaders() });
+      if (epoch !== spaceEpoch) return;
       if (!res.ok) throw new Error();
       showToast(`已开始刷新「${src.name}」`);
       refreshConsole(true, true);
-      setTimeout(() => loadAll(false), 1200);
+      scheduleLibraryRefresh(epoch, 1200);
     } catch {
+      if (epoch !== spaceEpoch) return;
       showToast('刷新失败，请检查 Mac 服务', true);
     }
   };
 
   $('smDeleteBtn').onclick = async () => {
+    const epoch = spaceEpoch;
     const src = sourceMenuTarget;
     closeSourceMenu();
     if (!src) return;
@@ -1366,6 +1520,7 @@
     const prefix = state.isPrivate ? '/api/private' : '/api';
     try {
       const res = await fetch(`${prefix}/sources/${src.id}/delete`, { method: 'POST', headers: apiHeaders() });
+      if (epoch !== spaceEpoch) return;
       if (!res.ok) throw new Error();
       if (state.nav === 'source' && state.sourceId === src.id) {
         state.nav = 'home';
@@ -1375,6 +1530,7 @@
       showToast(`已移除「${src.name}」`);
       await loadAll(false);
     } catch {
+      if (epoch !== spaceEpoch) return;
       showToast('移除失败，请重试', true);
     }
   };
@@ -1528,6 +1684,7 @@
     addSrcState.kind = 'smb';
     addSrcState.contentType = 'mixed';
     addSrcState.editingSourceId = null;
+    $('asMoveNotice').style.display = 'none';
     addSrcState.editingHasPassword = false;
     addSrcState.busy = false;
     $('asModalTitle').textContent = state.isPrivate ? '添加隐私媒体库' : '添加媒体库';
@@ -1563,6 +1720,7 @@
     addSrcState.kind = kindRaw;
     addSrcState.contentType = ctype;
     addSrcState.editingSourceId = src.id;
+    $('asMoveNotice').style.display = 'block';
     addSrcState.editingHasPassword = !!src.hasPassword;
     addSrcState.busy = false;
     $('asModalTitle').textContent = state.isPrivate ? '编辑隐私媒体库' : '编辑媒体库';
@@ -1654,6 +1812,7 @@
   });
 
   $('asSubmitBtn').onclick = async () => {
+    const epoch = spaceEpoch;
     if (addSrcState.busy) return;
     const k = addSrcState.kind;
     const payload = {
@@ -1700,6 +1859,7 @@
         body: JSON.stringify(payload)
       });
       const d = await res.json().catch(() => ({}));
+      if (epoch !== spaceEpoch) return;
       if (!res.ok) {
         $('asError').textContent = d.error || `${isEdit ? '保存' : '添加'}失败（HTTP ${res.status}）`;
         $('asError').style.display = 'block';
@@ -1714,86 +1874,84 @@
         refreshConsole(true, true);
         await loadAll(false);
         // Follow-up refresh to display newly generated background thumbnails
-        setTimeout(() => loadAll(false), 3500);
+        scheduleLibraryRefresh(epoch, 3500);
         return;
       }
     } catch {
+      if (epoch !== spaceEpoch) return;
       $('asError').textContent = '无法连接 Mac 服务，请检查网络或确认 Lumina 正在运行';
       $('asError').style.display = 'block';
     } finally {
-      addSrcState.busy = false;
-      $('asSubmitBtn').disabled = false;
-      $('asSubmitBtn').textContent = addSrcState.editingSourceId ? '保存修改' : '连接并添加';
+      if (epoch === spaceEpoch) {
+        addSrcState.busy = false;
+        $('asSubmitBtn').disabled = false;
+        $('asSubmitBtn').textContent = isEdit ? '保存修改' : '连接并添加';
+      }
     }
   };
 
-  function bindCards(root) {
-    root.querySelectorAll('[data-folder-more]').forEach(btn => {
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        const entry = renderedFolderMap.get(btn.dataset.folderMore);
-        if (!entry) return;
-        if (folderMenuTarget && folderMenuTarget.folder.path === entry.folder.path && $('folderMenu').classList.contains('open')) {
-          closeFolderMenu();
-        } else {
-          openFolderMenu(entry, btn);
-        }
-      };
-    });
-    root.querySelectorAll('[data-more-id]').forEach(btn => {
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        const item = state.lib?.byId?.get(btn.dataset.moreId) || (state.lib.allItems || []).find(i => i.id === btn.dataset.moreId);
-        if (!item) return;
-        if (cardMenuItem && cardMenuItem.id === item.id && $('cardMenu').classList.contains('open')) {
-          closeCardMenu();
-        } else {
-          openCardMenu(item, btn);
-        }
-      };
-    });
-    root.querySelectorAll('[data-play-id]').forEach(el => {
-      el.onclick = () => {
-        const id = el.dataset.playId;
-        const fromZero = el.dataset.fromZero === '1';
-        const item = state.lib?.byId?.get(id) || (state.lib.allItems || []).find(i => i.id === id);
-        requestPlayItem(item, fromZero);
-      };
-    });
-    root.querySelectorAll('[data-open-source]').forEach(el => {
-      el.onclick = () => {
-        state.nav = 'source';
-        state.sourceId = el.dataset.openSource;
-        state.sourceFolderPath = '';
-        state.selectedSeries = null;
-        pushRoute(buildCurrentBrowsePath());
-        updateNavHighlight();
-        renderMain();
-      };
-    });
-    root.querySelectorAll('[data-folder-path]').forEach(el => {
-      el.onclick = () => {
-        state.sourceFolderPath = el.dataset.folderPath;
-        renderMain();
-      };
-    });
-    root.querySelectorAll('[data-crumb-path]').forEach(el => {
-      el.onclick = () => {
-        state.sourceFolderPath = el.dataset.crumbPath;
-        renderMain();
-      };
-    });
-    root.querySelectorAll('[data-series-id]').forEach(el => {
-      el.onclick = () => {
-        const sid = el.dataset.seriesId;
-        const s = (state.lib.series || []).find(g => g.id === sid);
-        state.selectedSeries = sid;
-        state.selectedSeason = s?.seasons?.[0] || 1;
-        pushRoute(buildCurrentBrowsePath());
-        renderMain();
-      };
-    });
-  }
+  $('content').addEventListener('click', e => {
+    const el = e.target.closest('[data-folder-more],[data-more-id],[data-play-id],[data-open-source],[data-folder-path],[data-crumb-path],[data-series-id]');
+    if (!el) return;
+    if (el.hasAttribute('data-folder-more')) {
+      e.stopPropagation();
+      const entry = renderedFolderMap.get(el.dataset.folderMore);
+      if (!entry) return;
+      if (folderMenuTarget && folderMenuTarget.folder.path === entry.folder.path && $('folderMenu').classList.contains('open')) {
+        closeFolderMenu();
+      } else {
+        openFolderMenu(entry, el);
+      }
+      return;
+    }
+    if (el.hasAttribute('data-more-id')) {
+      e.stopPropagation();
+      const item = state.lib?.byId?.get(el.dataset.moreId) || (state.lib.allItems || []).find(i => i.id === el.dataset.moreId);
+      if (!item) return;
+      if (cardMenuItem && cardMenuItem.id === item.id && $('cardMenu').classList.contains('open')) {
+        closeCardMenu();
+      } else {
+        openCardMenu(item, el);
+      }
+      return;
+    }
+    if (el.hasAttribute('data-play-id')) {
+      const id = el.dataset.playId;
+      const fromZero = el.dataset.fromZero === '1';
+      const item = state.lib?.byId?.get(id) || (state.lib.allItems || []).find(i => i.id === id);
+      requestPlayItem(item, fromZero);
+      return;
+    }
+    if (el.hasAttribute('data-open-source')) {
+      state.nav = 'source';
+      state.sourceId = el.dataset.openSource;
+      state.sourceFolderPath = '';
+      state.selectedSeries = null;
+      pushRoute(buildCurrentBrowsePath());
+      updateNavHighlight();
+      renderMain();
+      return;
+    }
+    if (el.hasAttribute('data-folder-path')) {
+      state.sourceFolderPath = el.dataset.folderPath;
+      renderMain();
+      return;
+    }
+    if (el.hasAttribute('data-crumb-path')) {
+      state.sourceFolderPath = el.dataset.crumbPath;
+      renderMain();
+      return;
+    }
+    if (el.hasAttribute('data-series-id')) {
+      const sid = el.dataset.seriesId;
+      const s = (state.lib.series || []).find(g => g.id === sid);
+      state.selectedSeries = sid;
+      state.selectedSeason = s?.seasons?.[0] || 1;
+      pushRoute(buildCurrentBrowsePath());
+      renderMain();
+      return;
+    }
+  });
 
   // --- Photo Lightbox (with Prev/Next Album Navigation & Delete) ---
   let lightboxItem = null;
@@ -1824,7 +1982,9 @@
     lightboxPhotos = [];
     lightboxIndex = 0;
     $('lightbox')?.classList.remove('open');
-    if ($('lightboxImg')) $('lightboxImg').src = '';
+    const img = $('lightboxImg');
+    img.onerror = null;
+    img.removeAttribute('src');
   }
 
   function stepPhotoLightbox(delta) {
@@ -1988,6 +2148,7 @@
     state.currentSubtitles = [];
     const subListUrl = state.isPrivate ? `/api/private/subtitles/${item.id}` : `/api/subtitles/${item.id}`;
     fetch(subListUrl, { headers: apiHeaders() }).then(r => r.json()).then(d => {
+      if (state.playingItem !== item) return;
       state.currentSubtitles = d.subtitles || [];
       if (state.currentSubtitles.length) {
         $('subtitleSelect').innerHTML = '<option value="-1">字幕：关闭</option>' +
@@ -2303,13 +2464,8 @@
     if (!force && (now - lastReportedAt < 5000 || Math.abs(pos - lastReportedPos) < 10)) return;
     lastReportedPos = pos;
     lastReportedAt = now;
-    const url = state.isPrivate ? `/api/private/items/${item.id}/progress` : `/api/items/${item.id}/progress`;
-    fetch(url, {
-      method: 'POST',
-      keepalive: useKeepalive,
-      headers: apiHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ position: pos, duration: item.duration || videoEl.duration || 0 })
-    }).catch(() => {});
+    postPlayback(item, 'progress', { position: pos, duration: item.duration || videoEl.duration || 0 },
+      useKeepalive).catch(() => {});
   }
   window.addEventListener('pagehide', () => reportProgress(true, true));
 
@@ -2365,7 +2521,7 @@
     if (updateUrl) {
       if (!state.isPrivate && state.hasInternalBack && window.location.pathname.includes('/watch/')) {
         history.back();
-        if (reloadLibrary) setTimeout(() => loadAll(false), 120);
+        if (reloadLibrary) scheduleLibraryRefresh(spaceEpoch, 120);
         return;
       }
       // Direct entry to /watch/:id -> return cleanly to parent series or home route
@@ -2707,7 +2863,7 @@
         return;
       }
       const blob = await res.blob();
-      if (!state.playingItem || state.playingItem.id !== item.id) return;
+      if (state.playingItem !== item) return;
       const objUrl = URL.createObjectURL(blob);
       // Bounded true-LRU cap (120 frames); never revokes a blob URL currently displayed in preview/backdrop
       const MAX_PREVIEW_BLOBS = 120;
@@ -2985,14 +3141,17 @@
   };
   $('scrapeBtn').onclick = () => triggerScrape(null, false);
   $('refreshBtn').onclick = async () => {
+    const epoch = spaceEpoch;
     try {
       const endpoint = state.isPrivate ? '/api/private/scan' : '/api/scan';
       const res = await fetch(endpoint, { method: 'POST', headers: apiHeaders() });
+      if (epoch !== spaceEpoch) return;
       if (!res.ok) throw new Error();
       showToast('已开始刷新媒体库');
       refreshConsole(true, true);
-      setTimeout(() => loadAll(false, true), 800);
+      scheduleLibraryRefresh(epoch, 800, true);
     } catch {
+      if (epoch !== spaceEpoch) return;
       showToast('刷新失败，请检查 Mac 连接', true);
     }
   };
@@ -3127,6 +3286,7 @@
       const data = await res.json();
       pinState.busy = false;
       if (res.ok && data.token) {
+        beginSpaceChange();
         state.privateToken = data.token;
         state.isPrivate = true;
         sessionStorage.setItem(PRIVATE_TOKEN_KEY, data.token);
@@ -3159,40 +3319,50 @@
     }
   }
 
-  async function lockPrivateSpace() {
-    if (!state.isPrivate) return;
-    if ($('playerOverlay').classList.contains('open')) {
-      videoEl.pause();
-      videoEl.removeAttribute('src');
-      videoEl.load();
-      clearInterval(state.progressTimer);
-      clearTimeout(pendingVideoClickTimer);
-      pendingVideoClickTimer = null;
-      isHoveringWebHUD = false;
-      $('playerOverlay').classList.remove('open');
-      state.playingItem = null;
-    }
-    if ($('playerTitle')) $('playerTitle').textContent = '';
-    if ($('playerMeta')) $('playerMeta').textContent = '';
-    if ($('playModeBadge')) $('playModeBadge').title = '';
-    cancelSearchDebounce();
-    setWebStatsOpen(false);
-    closeWebPlayerMenu();
-    closePhotoLightbox();
+  function beginSpaceChange() {
+    spaceEpoch++;
     closeConsolePopover();
+    clearInterval(consolePollTimer);
+    consolePollTimer = null;
+    $('consoleBtn').classList.remove('busy');
+    $('consoleBtnLabel').textContent = '';
+    $('consoleTaskList').replaceChildren();
+    $('addSourceModal').classList.remove('open');
+    addSrcState.busy = false;
+    addSrcState.editingSourceId = null;
+  }
+
+  function clearPrivateView() {
+    beginSpaceChange();
+    state.playingItem = null;
+    closePlayer({ updateUrl: false, reloadLibrary: false });
+    state.currentSubtitles = [];
+    videoEl.querySelectorAll('track').forEach(track => track.remove());
+    $('subtitleSelect').replaceChildren();
+    $('nextEpBtn').onclick = null;
+    clearTimeout(toastTimer);
+    $('toastBar').classList.remove('show');
+    closeMobileDrawer();
+    cancelSearchDebounce();
+    closePhotoLightbox();
     closeInfoModal();
     closeDeleteModal(true);
     closeCardMenu();
     closeFolderMenu();
     closeSourceMenu();
-    addSrcState.busy = false;
-    addSrcState.editingSourceId = null;
-    $('addSourceModal')?.classList.remove('open');
-
-    const tok = state.privateToken;
+    disposeLists();
+    state.lib = null;
+    $('content').replaceChildren();
+    $('sourceNavList').replaceChildren();
+    renderedView = null;
+    for (const id of ['mobileNav', 'infoTitle', 'infoSub', 'infoGrid', 'lightboxTitle', 'lightboxCounter',
+      'delFileList', 'delTitle', 'delSummary', 'delErrorBox', 'consoleTaskList', 'consoleBtnLabel', 'toastBar', 'asError', 'asPreviewText']) {
+      $(id)?.replaceChildren();
+    }
+    $('pageTitle').textContent = '首页';
+    $('addSourceModal').querySelectorAll('input:not([type="checkbox"])').forEach(input => { input.value = ''; });
     state.privateToken = '';
     state.isPrivate = false;
-    clearPreviewObjectURLs();
     sessionStorage.removeItem(PRIVATE_TOKEN_KEY);
     state.nav = 'home';
     state.sourceId = null;
@@ -3201,15 +3371,23 @@
     state.search = '';
     $('searchInput').value = '';
     syncSearchClearButton();
+    state.pendingPrivatePath = null;
+    state.selectedSeason = 1;
     pushRoute('/', true);
+    updateSpaceChrome();
+    updateNavHighlight();
+  }
 
+  async function lockPrivateSpace() {
+    if (!state.isPrivate) return;
+    const tok = state.privateToken;
+    clearPrivateView();
     fetch('/api/private/lock', {
       method: 'POST',
       headers: tok ? { 'X-Lumina-Private-Token': tok } : {}
     }).catch(() => {});
 
     await loadAll(false);
-    updateNavHighlight();
   }
 
   $('privateKeyBtn').onclick = openPinModal;
@@ -3232,15 +3410,18 @@
     }
   };
   $('clearPrivProgressBtn').onclick = async () => {
+    const epoch = spaceEpoch;
     const label = state.isPrivate ? '隐私空间' : '当前媒体库';
     if (!confirm(`确定清理${label}的全部观看进度？`)) return;
     try {
       const endpoint = state.isPrivate ? '/api/private/clear-progress' : '/api/clear-progress';
       const res = await fetch(endpoint, { method: 'POST', headers: apiHeaders() });
+      if (epoch !== spaceEpoch) return;
       if (!res.ok) throw new Error();
       showToast('观看进度已清理');
       await loadAll(false);
     } catch {
+      if (epoch !== spaceEpoch) return;
       showToast('清理失败，请重试', true);
     }
   };

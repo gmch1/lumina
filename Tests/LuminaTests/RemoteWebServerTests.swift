@@ -128,7 +128,7 @@ final class RemoteWebServerTests: XCTestCase {
         XCTAssertEqual(snap2?.item(id: itemId)?.playbackPosition, 1200)
     }
 
-    func testBatchUpdateProbeResultsCommitsAtomicallyInIsolatedDB() {
+    func testBatchUpdateProbeResultsCommitsAtomicallyInIsolatedDB() throws {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("lumina-batch-test-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -159,14 +159,15 @@ final class RemoteWebServerTests: XCTestCase {
             )
         ])
 
+        let fingerprints = Dictionary(uniqueKeysWithValues: db.fetchAllItems().map { ($0.id, $0.fileFingerprint) })
         db.batchUpdateProbeResults([
             DatabaseManager.ProbeUpdateBatchItem(
-                itemId: id1, duration: 3600, width: 3840, height: 2160, videoCodec: "HEVC", audioCodec: "AAC",
+                itemId: id1, fingerprint: try XCTUnwrap(fingerprints[id1]), duration: 3600, width: 3840, height: 2160, videoCodec: "HEVC", audioCodec: "AAC",
                 frameRate: 24, hdrType: "HDR10", thumbnailPath: nil, status: .done,
                 needsTimelineFix: false, timelineIssue: nil, capturedAt: nil, cameraModel: nil
             ),
             DatabaseManager.ProbeUpdateBatchItem(
-                itemId: id2, duration: 0, width: 0, height: 0, videoCodec: nil, audioCodec: nil,
+                itemId: id2, fingerprint: try XCTUnwrap(fingerprints[id2]), duration: 0, width: 0, height: 0, videoCodec: nil, audioCodec: nil,
                 frameRate: nil, hdrType: nil, thumbnailPath: nil, status: .downloading,
                 needsTimelineFix: false, timelineIssue: nil, capturedAt: nil, cameraModel: nil
             )
@@ -293,6 +294,23 @@ final class RemoteWebServerTests: XCTestCase {
         XCTAssertEqual((privLibResp as? HTTPURLResponse)?.statusCode, 200)
         let privLibStr = String(data: privLibData, encoding: .utf8) ?? ""
         XCTAssertTrue(privLibStr.contains(secretMarker), "Authenticated private web session should see private items")
+
+        let libraryJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: privLibData) as? [String: Any])
+        let records = try XCTUnwrap(libraryJSON["allItems"] as? [[String: Any]])
+        let record = try XCTUnwrap(records.first { ($0["title"] as? String) == secretMarker })
+        let recordID = try XCTUnwrap(record["id"] as? String)
+        let fingerprint = try XCTUnwrap(record["fingerprint"] as? String)
+        for action in ["progress", "watched", "reset-progress"] {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/private/items/\(recordID)/\(action)")!)
+            request.httpMethod = "POST"
+            request.setValue(token, forHTTPHeaderField: "X-Lumina-Private-Token")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            for fp in ["stale", fingerprint] {
+                request.httpBody = try JSONSerialization.data(withJSONObject: ["fingerprint": fp, "position": 30])
+                let (_, response) = try await session.data(for: request)
+                XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, fp == fingerprint ? 200 : 409)
+            }
+        }
 
         // 7. Lock revokes token immediately -> subsequent access returns 401
         var lockReq = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/private/lock")!)
@@ -713,11 +731,7 @@ final class RemoteWebServerTests: XCTestCase {
             lastPlayedAt: nil, addedAt: modDate
         )
         db.upsertScannedItems(sourceId: src.id, items: [broken])
-        db.updateProbeResult(
-            itemId: broken.id, duration: 0, width: 0, height: 0,
-            videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
-            thumbnailPath: nil, status: .failed
-        )
+        db.batchUpdateProbeResults([.init(item: try XCTUnwrap(db.fetchAllItems().first), result: nil)])
 
         // Rescan with identical size & mtime must keep `.failed` (0 write amplification!)
         let verBefore = db.currentDataVersion()
@@ -730,11 +744,7 @@ final class RemoteWebServerTests: XCTestCase {
         XCTAssertEqual(db.fetchAllItems().first?.probeStatus, .pending)
 
         // Put back to `.failed` and verify file change (fingerprint change) also resets to `.pending`
-        db.updateProbeResult(
-            itemId: broken.id, duration: 0, width: 0, height: 0,
-            videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
-            thumbnailPath: nil, status: .failed
-        )
+        db.batchUpdateProbeResults([.init(item: try XCTUnwrap(db.fetchAllItems().first), result: nil)])
         var repaired = broken
         repaired.fileSize = 8192
         db.upsertScannedItems(sourceId: src.id, items: [repaired])

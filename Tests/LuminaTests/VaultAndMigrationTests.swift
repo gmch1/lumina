@@ -86,8 +86,8 @@ final class VaultAndMigrationTests: XCTestCase {
         }
 
         // Simulate Stage-2 probe completion & playback progress
-        DatabaseManager.shared.updateProbeResult(
-            itemId: inserted.id,
+        DatabaseManager.shared.batchUpdateProbeResults([.init(
+            itemId: inserted.id, fingerprint: inserted.fileFingerprint,
             duration: 5400,
             width: 3840,
             height: 2160,
@@ -96,10 +96,10 @@ final class VaultAndMigrationTests: XCTestCase {
             frameRate: 24,
             hdrType: "HDR10",
             thumbnailPath: dummyThumb.path,
-            status: .done
-        )
+            status: .done, needsTimelineFix: false, timelineIssue: nil, capturedAt: nil, cameraModel: nil
+        )])
         DatabaseManager.shared.updatePlaybackProgress(
-            itemId: inserted.id,
+            itemId: inserted.id, fingerprint: inserted.fileFingerprint,
             position: 1234.5,
             duration: 5400,
             isWatched: false,

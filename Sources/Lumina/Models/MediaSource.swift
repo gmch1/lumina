@@ -124,14 +124,20 @@ struct MediaSource: Identifiable, Hashable, Codable {
     var createdAt: Date
     var lastScannedAt: Date?
 
-    // Protocol-agnostic semantic aliases (stored properties keep `smb*` names for SQLite Schema compatibility)
+    func hasSameLocation(as other: MediaSource) -> Bool {
+        id == other.id && kind == other.kind && localPath == other.localPath
+            && smbHost == other.smbHost && smbPort == other.smbPort && smbShare == other.smbShare
+            && smbSubpath == other.smbSubpath && smbUsername == other.smbUsername && useTLS == other.useTLS
+    }
+
     /// Display names and timestamps do not affect which files a scan should index.
     func hasSameScanConfiguration(as other: MediaSource) -> Bool {
-        id == other.id && kind == other.kind && contentType == other.contentType
-            && localPath == other.localPath && smbHost == other.smbHost && smbPort == other.smbPort
-            && smbShare == other.smbShare && smbSubpath == other.smbSubpath
-            && smbUsername == other.smbUsername && useTLS == other.useTLS
+        hasSameLocation(as: other) && contentType == other.contentType
             && allowInsecureTLS == other.allowInsecureTLS && keychainAccount == other.keychainAccount
+    }
+
+    func needsScan(replacing previous: MediaSource?, password: String) -> Bool {
+        previous?.hasSameScanConfiguration(as: self) != true || !password.isEmpty
     }
 
     var remoteHost: String? { smbHost }

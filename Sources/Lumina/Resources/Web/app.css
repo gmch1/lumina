@@ -592,6 +592,10 @@
   .shelf::-webkit-scrollbar { display: none; }
   .shelf .card { width: 278px; flex-shrink: 0; }
   .shelf .lib-card { width: 244px; flex-shrink: 0; }
+  .windowed { overflow-anchor: none; }
+  .shelf.windowed > :first-child { margin-left: var(--before, 0px); }
+  .shelf.windowed > :last-child { margin-right: var(--after, 0px); }
+  .windowed .card-title, .windowed .card-sub { line-height: 1.4; min-height: 1.4em; }
   .grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));

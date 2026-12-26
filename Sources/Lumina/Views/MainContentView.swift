@@ -177,19 +177,18 @@ struct MainContentView: View {
         .onChange(of: selection) { _, _ in
             selectedSeries = nil
         }
-        .onChange(of: library.items.map(\.id)) { _, liveIds in
-            let idSet = Set(liveIds)
+        .onChange(of: library.membershipRevision) { _, _ in
             if let cur = selectedSeries, !library.seriesGroups.contains(where: { $0.id == cur.id }) {
                 selectedSeries = nil
             }
-            if let insp = inspectedItem, !idSet.contains(insp.id) {
+            if let insp = inspectedItem, library.item(id: insp.id) == nil {
                 inspectedItem = nil
             }
-            if let play = activePlaybackItem, !idSet.contains(play.id) {
+            if let play = activePlaybackItem, library.item(id: play.id) == nil {
                 activePlaybackItem = nil
             }
             if let lb = activePhotoLightbox {
-                let remaining = lb.photos.filter { idSet.contains($0.id) }
+                let remaining = lb.photos.filter { library.item(id: $0.id) != nil }
                 if remaining.isEmpty {
                     activePhotoLightbox = nil
                 } else if remaining.count != lb.photos.count {
@@ -647,7 +646,10 @@ struct MainContentView: View {
     @ViewBuilder
     private var detailContent: some View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !query.isEmpty {
+        if library.isLoading && library.items.isEmpty {
+            ProgressView("正在加载媒体库…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if !query.isEmpty {
             let matched = library.items.filter { item in
                 item.title.localizedCaseInsensitiveContains(query)
                     || (item.secondaryTitle?.localizedCaseInsensitiveContains(query) ?? false)
@@ -821,7 +823,7 @@ struct MainContentView: View {
     }
 
     private func refreshedItem(_ item: MediaItem) -> MediaItem {
-        library.items.first(where: { $0.id == item.id }) ?? item
+        library.item(id: item.id) ?? item
     }
 
     private func refreshedSeries(_ series: SeriesGroup) -> SeriesGroup {

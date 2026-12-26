@@ -14,8 +14,11 @@ struct LibraryScanQueue {
 
 @MainActor
 final class LibraryManager: ObservableObject {
-    @Published var sources: [MediaSource] = []
-    @Published var items: [MediaItem] = []
+    private var shelves = LibraryShelves(sources: [], items: [])
+    private(set) var membershipRevision: UInt64 = 0
+    var sources: [MediaSource] { shelves.sources }
+    var items: [MediaItem] { shelves.items }
+    func item(id: UUID) -> MediaItem? { shelves.item(id) }
     @Published var isScanning = false
     @Published var statusBanner: String?
     @Published var errorBanner: String?
@@ -43,19 +46,19 @@ final class LibraryManager: ObservableObject {
         )
     }
 
-    // Cached derived shelves rebuilt only when `sources` or `items` mutate (O(1) SwiftUI reads!)
-    private(set) var cinemaItems: [MediaItem] = []
-    private(set) var homeMediaItems: [MediaItem] = []
-    private(set) var continueWatchingItems: [MediaItem] = []
-    private(set) var recentlyAddedItems: [MediaItem] = []
-    private(set) var movieItems: [MediaItem] = []
-    private(set) var seriesGroups: [SeriesGroup] = []
-    private(set) var heroItem: MediaItem? = nil
-    private var sourcesById: [UUID: MediaSource] = [:]
-    private var itemsBySourceId: [UUID: [MediaItem]] = [:]
-    private var homeItemsBySourceId: [UUID: [MediaItem]] = [:]
-    private var coverPathBySourceId: [UUID: String] = [:]
+    var homeMediaItems: [MediaItem] { shelves.homeMediaItems }
+    var continueWatchingItems: [MediaItem] { shelves.continueWatchingItems }
+    var recentlyAddedItems: [MediaItem] { shelves.recentlyAddedItems }
+    var movieItems: [MediaItem] { shelves.movieItems }
+    var seriesGroups: [SeriesGroup] { shelves.seriesGroups }
+    var heroItem: MediaItem? { shelves.heroItem }
 
+    private var loadTask: Task<Void, Never>?
+    var isLoading: Bool { loadTask != nil }
+    private var queuedReload: AtomicFlag?
+    private var probeAfterLoad: AtomicFlag?
+    private var editRevision: UInt64 = 0
+    private var pendingEdits: [UUID: PendingMediaEdits] = [:]
     private var probeTask: Task<Void, Never>?
     private var activeProbeTaskId: UUID?
     private var spaceRevision = UUID()
@@ -74,16 +77,8 @@ final class LibraryManager: ObservableObject {
 
     init() {
         SMBStreamingServer.shared.startIfNeeded()
-        // Instant local startup: zero NAS connections. Only runs offline re-parse if scraperVersion bumped.
-        _ = DatabaseManager.shared.upgradeOutdatedScraperMetadata()
-        reloadFromDatabase()
-        restoreLocalBookmarks()
-        // Silently prune orphan thumbnails in the background without blocking startup (zero disk writes if clean)
-        Task.detached(priority: .background) {
-            StorageManager.pruneOrphansAndOptimize(clearSubtitles: false, compactIfClean: false, minOrphanAgeSeconds: 600)
-        }
-        // Only probes items that are still pending or missing a cached thumbnail
-        startBackgroundProbing()
+        reloadAndProbe(upgrade: true)
+        StorageManager.scheduleThumbnailCleanup(database: .shared)
         // Attach IPv4-only LAN Remote Web Server (auto-starts only if user previously enabled it)
         RemoteWebServer.shared.attach(library: self)
         BackgroundTaskCenter.shared.attach(library: self)
@@ -93,6 +88,12 @@ final class LibraryManager: ObservableObject {
 
     private func invalidateSpace() {
         spaceRevision = UUID()
+        queuedReload = nil
+        probeAfterLoad = nil
+        loadTask?.cancel()
+        loadTask = nil
+        pendingEdits.removeAll()
+        publish(LibraryShelves(sources: [], items: []))
         for worker in scans.workers.values { worker.cancel() }
         scans.workers.removeAll()
         isScanning = false
@@ -113,14 +114,12 @@ final class LibraryManager: ObservableObject {
                 dbFileName: "private.sqlite",
                 isPrivate: true
             )
-            _ = db.upgradeOutdatedScraperMetadata()
             privateDatabase = db
+            StorageManager.scheduleThumbnailCleanup(database: db)
         }
 
         isPrivateMode = true
-        reloadFromDatabase()
-        restoreLocalBookmarks()
-        startBackgroundProbing()
+        reloadAndProbe(upgrade: true)
     }
 
     func exitPrivateMode() {
@@ -140,16 +139,24 @@ final class LibraryManager: ObservableObject {
         PrivateSpaceManager.shared.lock()
 
         isPrivateMode = false
-        reloadFromDatabase()
-        startBackgroundProbing()
+        reloadAndProbe()
     }
 
     func clearActivePlaybackHistory(includeLockedPrivate: Bool = false) {
-        StorageManager.clearPlaybackHistory(database: activeDatabase)
-        if includeLockedPrivate && !isPrivateMode {
-            StorageManager.clearPrivatePlaybackHistoryEvenWhileLocked()
+        let db = activeDatabase
+        DatabaseManager.progressWrites.sync {
+            StorageManager.clearPlaybackHistory(database: db)
+            if includeLockedPrivate && !db.isPrivate {
+                StorageManager.clearPrivatePlaybackHistoryEvenWhileLocked()
+            }
         }
-        reloadFromDatabase()
+        playbackHistoryCleared()
+    }
+
+    func playbackHistoryCleared() {
+        // Ignore callbacks already queued for the main actor before the clear.
+        historyClearedAt = Date()
+        reloadFromDatabase(discardPatches: true)
     }
 
     func resetPrivateSpaceCompletely() {
@@ -168,16 +175,77 @@ final class LibraryManager: ObservableObject {
         PrivateSpaceManager.shared.resetAndEraseSpace()
         if isPrivateMode {
             isPrivateMode = false
-            reloadFromDatabase()
-            startBackgroundProbing()
+            reloadAndProbe()
         }
     }
 
-    func reloadFromDatabase() {
-        sources = activeDatabase.fetchSources()
-        items = activeDatabase.fetchAllItems()
-        rebuildDerivedShelves()
-        prewarmInitialThumbnails()
+    private func publish(_ next: LibraryShelves) {
+        objectWillChange.send()
+        shelves = next
+        membershipRevision &+= 1
+        editRevision &+= 1
+    }
+
+    private func patch(_ id: UUID, fingerprint: String, _ change: (inout PendingMediaEdits) -> Void) {
+        let current = shelves.item(id)
+        guard current?.fileFingerprint == fingerprint || loadTask != nil else { return }
+        var edits = pendingEdits[id] ?? PendingMediaEdits(fingerprint: fingerprint)
+        if edits.fingerprint != fingerprint { edits = PendingMediaEdits(fingerprint: fingerprint) }
+        change(&edits)
+        if loadTask != nil { pendingEdits[id] = edits }
+        guard var item = current, item.fileFingerprint == fingerprint else { return }
+        edits.apply(to: &item)
+        objectWillChange.send()
+        shelves.apply([item])
+        editRevision &+= 1
+    }
+
+    nonisolated private static func loadShelves(_ db: DatabaseManager, upgrade: Bool) async -> LibraryShelves? {
+        guard !Task.isCancelled else { return nil }
+        if upgrade { db.upgradeOutdatedScraperMetadata() }
+        let sources = db.fetchSources()
+        guard !Task.isCancelled else { return nil }
+        let items = db.fetchAllItems()
+        guard !Task.isCancelled else { return nil }
+        return LibraryShelves(sources: sources, items: items)
+    }
+
+    func reloadAndProbe(upgrade: Bool = false) {
+        reloadFromDatabase(upgrade: upgrade, probe: BackgroundTaskCenter.shared.cancellationFlag(isPrivate: isPrivateMode))
+    }
+
+    /// Only the newest load for the active space can publish. Replay edits received
+    /// during the read without copying stale metadata over a fresh scan.
+    func reloadFromDatabase(upgrade: Bool = false, discardPatches: Bool = false, probe: AtomicFlag? = nil) {
+        if discardPatches { pendingEdits.removeAll() }
+        loadTask?.cancel()
+        if let probe {
+            probeTask?.cancel()
+            probeAfterLoad = probe
+        }
+        let revision = spaceRevision
+        let db = activeDatabase
+        loadTask = Task { [weak self] in
+            guard var next = await Self.loadShelves(db, upgrade: upgrade),
+                  let self, !Task.isCancelled, self.spaceRevision == revision,
+                  self.activeDatabase === db else { return }
+            let patches = self.pendingEdits.compactMap { id, edits -> MediaItem? in
+                guard var item = next.item(id) else { return nil }
+                edits.apply(to: &item)
+                return item
+            }
+            next.apply(patches)
+            self.pendingEdits.removeAll()
+            self.loadTask = nil
+            self.publish(next)
+            self.restoreLocalBookmarks()
+            if let flag = self.probeAfterLoad {
+                self.probeAfterLoad = nil
+                guard !flag.isSet, !PowerStateMonitor.shared.isSystemSleeping else { return }
+                self.prewarmInitialThumbnails()
+                self.startBackgroundProbing(unlessCancelled: flag)
+            }
+        }
     }
 
     /// Asynchronously pre-decodes the first screen's thumbnails into RAM on launch / space switch
@@ -220,98 +288,19 @@ final class LibraryManager: ObservableObject {
 
     // MARK: - Cached Derived Shelves (Rebuilt only on data change, O(1) reads in SwiftUI)
 
-    private func rebuildDerivedShelves() {
-        let srcMap = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0) })
-        let homeIds = Set(sources.filter { $0.contentType == .homeMedia }.map(\.id))
-
-        var cinema: [MediaItem] = []
-        var homeAll: [MediaItem] = []
-        var bySource: [UUID: [MediaItem]] = [:]
-
-        for item in items {
-            bySource[item.sourceId, default: []].append(item)
-            if homeIds.contains(item.sourceId) || item.mediaKind == .photo {
-                homeAll.append(item)
-            } else {
-                cinema.append(item)
-            }
-        }
-
-        var sortedBySource: [UUID: [MediaItem]] = [:]
-        var homeBySource: [UUID: [MediaItem]] = [:]
-        var coverBySource: [UUID: String] = [:]
-        for (sid, list) in bySource {
-            let sortedPath = list.sorted { $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending }
-            sortedBySource[sid] = sortedPath
-            if let cover = sortedPath.first(where: { $0.thumbnailPath != nil && !$0.isIncompleteDownload })?.thumbnailPath
-                ?? sortedPath.first(where: { $0.thumbnailPath != nil })?.thumbnailPath {
-                coverBySource[sid] = cover
-            }
-            if homeIds.contains(sid) {
-                homeBySource[sid] = list.sorted { ($0.capturedAt ?? $0.modifiedAt) > ($1.capturedAt ?? $1.modifiedAt) }
-            }
-        }
-
-        let sortedHome = homeAll.sorted { ($0.capturedAt ?? $0.modifiedAt) > ($1.capturedAt ?? $1.modifiedAt) }
-        let sortedRecent = cinema.sorted { $0.modifiedAt > $1.modifiedAt }
-        let sortedCW = cinema
-            .filter(\.isInProgress)
-            .sorted { ($0.lastPlayedAt ?? .distantPast) > ($1.lastPlayedAt ?? .distantPast) }
-        let sortedMovies = cinema
-            .filter { $0.mediaKind != .episode }
-            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-
-        let episodes = cinema.filter { $0.mediaKind == .episode }
-        let grouped = Dictionary(grouping: episodes) { item in
-            item.seriesKey ?? item.seriesName?.lowercased() ?? item.title.lowercased()
-        }
-        let sortedSeries: [SeriesGroup] = grouped.compactMap { key, eps -> SeriesGroup? in
-            guard let first = eps.first else { return nil }
-            let sortedEps = eps.sorted {
-                ($0.seasonNumber ?? 1, $0.episodeNumber ?? 0, $0.fileName) <
-                ($1.seasonNumber ?? 1, $1.episodeNumber ?? 0, $1.fileName)
-            }
-            let title = eps.compactMap(\.seriesName).first ?? first.title
-            let secondary = eps.compactMap(\.secondaryTitle).first
-            let year = eps.compactMap(\.year).first
-            return SeriesGroup(id: key, title: title, secondaryTitle: secondary, year: year, episodes: sortedEps)
-        }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-
-        let hero: MediaItem?
-        if let cw = sortedCW.first(where: { !$0.isIncompleteDownload }) {
-            hero = cw
-        } else if let withThumb = sortedRecent.first(where: { $0.thumbnailPath != nil && !$0.isIncompleteDownload }) {
-            hero = withThumb
-        } else {
-            hero = sortedRecent.first(where: { !$0.isIncompleteDownload }) ?? sortedRecent.first
-        }
-
-        self.sourcesById = srcMap
-        self.itemsBySourceId = sortedBySource
-        self.homeItemsBySourceId = homeBySource
-        self.coverPathBySourceId = coverBySource
-        self.cinemaItems = cinema
-        self.homeMediaItems = sortedHome
-        self.continueWatchingItems = sortedCW
-        self.recentlyAddedItems = sortedRecent
-        self.movieItems = sortedMovies
-        self.seriesGroups = sortedSeries
-        self.heroItem = hero
-    }
-
     func homeMediaItems(for sourceId: UUID?) -> [MediaItem] {
         guard let sourceId else { return homeMediaItems }
-        if let cached = homeItemsBySourceId[sourceId] { return cached }
-        return (itemsBySourceId[sourceId] ?? [])
+        if let cached = shelves.homeItemsBySourceId[sourceId] { return cached }
+        return (shelves.itemsBySourceId[sourceId] ?? [])
             .sorted { ($0.capturedAt ?? $0.modifiedAt) > ($1.capturedAt ?? $1.modifiedAt) }
     }
 
     func items(for sourceId: UUID) -> [MediaItem] {
-        itemsBySourceId[sourceId] ?? []
+        shelves.itemsBySourceId[sourceId] ?? []
     }
 
     func source(for item: MediaItem) -> MediaSource? {
-        sourcesById[item.sourceId]
+        shelves.sourcesById[item.sourceId]
     }
 
     // MARK: - Source Management
@@ -345,6 +334,15 @@ final class LibraryManager: ObservableObject {
         }
     }
 
+    func applySourceRename(id: UUID, name: String) {
+        guard loadTask == nil, shelves.sourcesById[id] != nil else {
+            reloadFromDatabase()
+            return
+        }
+        objectWillChange.send()
+        shelves.renameSource(id: id, name: name)
+    }
+
     func updateLocalSource(existing: MediaSource, name: String, contentType: LibraryContentType) {
         var updated = existing
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -357,11 +355,11 @@ final class LibraryManager: ObservableObject {
             errorBanner = "保存媒体库失败"
             return
         }
-        reloadFromDatabase()
         if typeChanged {
-            Task {
-                await scanSource(updated)
-            }
+            reloadFromDatabase()
+            Task { await scanSource(updated) }
+        } else {
+            applySourceRename(id: updated.id, name: updated.name)
         }
     }
 
@@ -438,7 +436,7 @@ final class LibraryManager: ObservableObject {
             allowInsecureTLS: allowInsecureTLS
         )
 
-        guard let access = buildRemoteAccess(for: candidate, passwordOverride: password.isEmpty ? nil : password) else {
+        guard let access = RemoteSourceAccess.make(for: candidate, passwordOverride: password.isEmpty ? nil : password) else {
             throw NSError(domain: "Lumina", code: -1, userInfo: [NSLocalizedDescriptionKey: "连接配置不完整"])
         }
 
@@ -451,17 +449,51 @@ final class LibraryManager: ObservableObject {
         let generation = PrivateSpaceManager.shared.currentSessionGeneration()
         guard database.isPrivate == isPrivateMode else { throw CancellationError() }
         try Task.checkCancellation()
-        _ = try await Task.detached(priority: .userInitiated) {
-            try access.testConnection()
-        }.value
+        let cancellation = BackgroundTaskCenter.shared.cancellationFlag(isPrivate: isPrivateMode)
+        let scan = try await Self.scanForSave(source, replacing: previous, password: password, access: access)
+        guard !cancellation.isSet else { throw CancellationError() }
         try Task.checkCancellation()
         guard revision == spaceRevision, database === activeDatabase,
               !database.isPrivate || (generation != nil && generation == PrivateSpaceManager.shared.currentSessionGeneration())
         else { throw CancellationError() }
 
-        let saved = try database.persistRemoteSource(source, replacing: previous, password: password)
-        reloadFromDatabase()
-        await scanSource(saved)
+        if scan != nil {
+            stopProbing()
+            RemoteWebServer.shared.cancelHeadlessProbes(for: [source.id])
+        }
+        let saved: MediaSource
+        let retiredIDs: [UUID]
+        do {
+            (saved, retiredIDs) = try await Self.commitSource(source, replacing: previous, password: password,
+                                                              scan: scan, db: database)
+        } catch {
+            if scan != nil, revision == spaceRevision, !Task.isCancelled {
+                startBackgroundProbing(unlessCancelled: cancellation)
+            }
+            throw error
+        }
+        if !retiredIDs.isEmpty {
+            RemoteWebServer.shared.retireSource(source.id, itemIDs: retiredIDs, isPrivate: database.isPrivate)
+        }
+        guard revision == spaceRevision, database === activeDatabase else { return }
+        if let scan {
+            reloadFromDatabase(probe: cancellation)
+            statusBanner = "「\(saved.name)」共索引 \(scan.items.count) 项" + scan.summarySuffix
+        } else {
+            applySourceRename(id: saved.id, name: saved.name)
+        }
+    }
+
+    // Reconciliation can touch the entire source. Keep it off the main actor.
+    nonisolated private static func commitSource(_ source: MediaSource, replacing previous: MediaSource?,
+                                                  password: String, scan: ScanSnapshot?, db: DatabaseManager) async throws -> (MediaSource, [UUID]) {
+        try db.persistRemoteSource(source, replacing: previous, password: password, scan: scan)
+    }
+
+    nonisolated static func scanForSave(_ source: MediaSource, replacing previous: MediaSource?,
+                                        password: String, access: RemoteSourceAccess) async throws -> ScanSnapshot? {
+        guard source.needsScan(replacing: previous, password: password) else { return nil }
+        return try await scanItems(for: source, access: access)
     }
 
     func updateRemoteSource(
@@ -490,7 +522,7 @@ final class LibraryManager: ObservableObject {
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveTLS = (kind == .ftps) ? true : ((kind == .webdav) ? useTLS : false)
 
-        guard sourcesById[existing.id] != nil else { throw CancellationError() }
+        guard shelves.sourcesById[existing.id] != nil else { throw CancellationError() }
         let existingPassword = existing.keychainAccount.flatMap { loadSourcePassword(account: $0) } ?? ""
         let effectivePassword = password.isEmpty ? existingPassword : password
 
@@ -508,7 +540,7 @@ final class LibraryManager: ObservableObject {
         updated.useTLS = effectiveTLS
         updated.allowInsecureTLS = allowInsecureTLS
 
-        guard let access = buildRemoteAccess(for: updated, passwordOverride: effectivePassword.isEmpty ? nil : effectivePassword) else {
+        guard let access = RemoteSourceAccess.make(for: updated, passwordOverride: effectivePassword.isEmpty ? nil : effectivePassword) else {
             throw NSError(domain: "Lumina", code: -1, userInfo: [NSLocalizedDescriptionKey: "连接配置不完整"])
         }
 
@@ -549,18 +581,25 @@ final class LibraryManager: ObservableObject {
         finishSourceRemoval(source, removedItemIds: removed)
     }
 
-    func finishSourceRemoval(_ source: MediaSource, removedItemIds: [UUID]) {
+    func stopProbing() {
         probeTask?.cancel()
-        if let url = activeSecurityScopedURLs.removeValue(forKey: source.id) {
-            url.stopAccessingSecurityScopedResource()
-        }
-        SMBStreamingServer.shared.unregister(itemIds: removedItemIds)
-        SeekThumbnailService.shared.purgeItems(removedItemIds, isPrivate: isPrivateMode)
-        if isPrivateMode {
-            PrivateThumbnailCache.shared.clear()
-        } else {
-            ThumbnailMemoryCache.shared.clear()
-        }
+        probeAfterLoad = nil
+        prewarmTask?.cancel()
+    }
+
+    func clearAndRegenerateThumbnails() {
+        stopProbing()
+        RemoteWebServer.shared.cancelHeadlessProbes(for: sources.map(\.id))
+        StorageManager.clearAllThumbnails(database: activeDatabase)
+        WebThumbnailByteCache.shared.clear(isPrivate: isPrivateMode)
+        RemoteWebServer.shared.invalidateSnapshotCache(isPrivate: isPrivateMode)
+        reloadAndProbe()
+    }
+
+    func finishSourceRemoval(_ source: MediaSource, removedItemIds: [UUID]) {
+        stopProbing()
+        RemoteWebServer.shared.retireSource(source.id, itemIDs: removedItemIds, isPrivate: isPrivateMode)
+        activeSecurityScopedURLs.removeValue(forKey: source.id)?.stopAccessingSecurityScopedResource()
         reloadFromDatabase()
         if !isPrivateMode {
             statusBanner = "已移除「\(source.name)」并清理关联缓存"
@@ -589,6 +628,12 @@ final class LibraryManager: ObservableObject {
     /// then removes succeeded records from SQLite and purges all associated thumbnails, subtitles, and stream caches.
     func deleteMediaItems(_ itemsToDelete: [MediaItem]) async -> MediaDeleteReport {
         guard !itemsToDelete.isEmpty else { return MediaDeleteReport(deletedIds: [], failures: []) }
+        guard itemsToDelete.allSatisfy({ shelves.item($0.id)?.fileFingerprint == $0.fileFingerprint }) else {
+            let failures = itemsToDelete.map {
+                MediaDeleteFailure(id: $0.id, title: $0.title, reason: "媒体库已变更，请刷新后重新选择")
+            }
+            return MediaDeleteReport(deletedIds: [], failures: failures)
+        }
         let capturedPrivate = isPrivateMode
         let privateGen: UInt64? = capturedPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
         if capturedPrivate && privateGen == nil {
@@ -605,6 +650,9 @@ final class LibraryManager: ObservableObject {
         }
 
         let allIds = itemsToDelete.map(\.id)
+        let shouldResumeProbe = (activeProbeTaskId != nil || probeAfterLoad != nil)
+        stopProbing()
+        RemoteWebServer.shared.cancelHeadlessProbes(for: Array(Set(itemsToDelete.map(\.sourceId))))
         RemoteWebServer.shared.terminateTranscoders(itemIds: allIds, isPrivate: capturedPrivate)
         SMBStreamingServer.shared.prepareForFileDeletion(itemIds: allIds, isPrivate: capturedPrivate)
         SeekThumbnailService.shared.purgeItems(allIds, isPrivate: capturedPrivate)
@@ -669,9 +717,11 @@ final class LibraryManager: ObservableObject {
                 RemoteWebServer.shared.invalidateSnapshotCache(isPrivate: capturedPrivate)
             }
             if self.isPrivateMode == capturedPrivate {
-                let delSet = Set(workOutcome.deleted)
-                self.items.removeAll { delSet.contains($0.id) }
-                self.rebuildDerivedShelves()
+                if shouldResumeProbe {
+                    self.reloadAndProbe()
+                } else {
+                    self.reloadFromDatabase()
+                }
                 if !capturedPrivate {
                     let count = workOutcome.deleted.count
                     let msg = count == 1 ? "已删除文件并清理缓存" : "已删除 \(count) 个文件并清理缓存"
@@ -681,6 +731,8 @@ final class LibraryManager: ObservableObject {
                     }
                 }
             }
+        } else if shouldResumeProbe && self.isPrivateMode == capturedPrivate && loadTask == nil {
+            startBackgroundProbing(unlessCancelled: BackgroundTaskCenter.shared.cancellationFlag(isPrivate: capturedPrivate))
         }
 
         return MediaDeleteReport(deletedIds: workOutcome.deleted, failures: workOutcome.failures)
@@ -689,9 +741,13 @@ final class LibraryManager: ObservableObject {
     /// Synchronizes Mac UI immediately when media items are deleted from the LAN Web interface.
     func applyExternalItemDeletion(ids: [UUID], isPrivate: Bool) {
         guard !ids.isEmpty, self.isPrivateMode == isPrivate else { return }
-        let delSet = Set(ids)
-        self.items.removeAll { delSet.contains($0.id) }
-        self.rebuildDerivedShelves()
+        let shouldResumeProbe = (activeProbeTaskId != nil || probeAfterLoad != nil)
+        stopProbing()
+        if shouldResumeProbe {
+            reloadAndProbe()
+        } else {
+            reloadFromDatabase()
+        }
     }
 
     func forceRescrapeSource(_ source: MediaSource) {
@@ -717,7 +773,7 @@ final class LibraryManager: ObservableObject {
 
     /// Returns the cover thumbnail of the first media file (with a thumbnail) in the given library.
     func representativeThumbnailPath(for sourceId: UUID) -> String? {
-        coverPathBySourceId[sourceId]
+        shelves.coverPathBySourceId[sourceId]
     }
 
     func rescanAll() {
@@ -758,6 +814,10 @@ final class LibraryManager: ObservableObject {
                 await self.scanSource(req.source, existingTaskId: req.taskId, kind: req.kind)
             }
             self.scanQueueTask = nil
+            if let flag = self.queuedReload {
+                self.queuedReload = nil
+                self.reloadFromDatabase(probe: flag)
+            }
         }
     }
 
@@ -767,6 +827,7 @@ final class LibraryManager: ObservableObject {
         let capturedPrivate = isPrivateMode
         let taskId = existingTaskId ?? UUID()
         let center = BackgroundTaskCenter.shared
+        let cancellation = center.cancellationFlag(isPrivate: capturedPrivate)
         if existingTaskId == nil {
             _ = center.registerTask(
                 id: taskId, kind: kind, title: "扫描「\(source.name)」",
@@ -780,14 +841,33 @@ final class LibraryManager: ObservableObject {
             isScanning = !scans.workers.isEmpty
         }
         do {
-            try Task.checkCancellation()
-            guard sourcesById[source.id]?.hasSameScanConfiguration(as: source) == true else { throw CancellationError() }
-            guard let access = remoteAccess(for: source) else { throw CocoaError(.fileReadNoSuchFile) }
             isScanning = true
             errorBanner = nil
             statusBanner = "正在扫描「\(source.name)」..."
             let worker = Task(priority: .userInitiated) {
-                try await Self.scanItems(for: source, access: access)
+                while let load = self.loadTask, revision == self.spaceRevision {
+                    try Task.checkCancellation()
+                    await load.value
+                }
+                try Task.checkCancellation()
+                guard !cancellation.isSet, revision == self.spaceRevision,
+                      self.shelves.sourcesById[source.id]?.hasSameScanConfiguration(as: source) == true
+                else { throw CancellationError() }
+                guard let access = self.remoteAccess(for: source) else { throw CocoaError(.fileReadNoSuchFile) }
+                let result = try await Self.scanItems(for: source, access: access)
+                try Task.checkCancellation()
+                guard revision == self.spaceRevision else { throw CancellationError() }
+                // Once reconciliation starts, an old probe must not overwrite new scan state.
+                self.probeTask?.cancel()
+                do {
+                    try await Self.commitScan(result, source: source, db: targetDB, kind: kind)
+                } catch {
+                    if revision == self.spaceRevision && self.loadTask == nil && self.queuedReload == nil {
+                        self.startBackgroundProbing(unlessCancelled: cancellation)
+                    }
+                    throw error
+                }
+                return result
             }
             scans.workers[taskId] = worker
             let scannedItems = try await withTaskCancellationHandler {
@@ -795,24 +875,24 @@ final class LibraryManager: ObservableObject {
             } onCancel: {
                 worker.cancel()
             }
-            try Task.checkCancellation()
-            guard !worker.isCancelled, revision == spaceRevision, sourcesById[source.id]?.hasSameScanConfiguration(as: source) == true else {
+            // A completed commit must be visible even if cancellation races its return.
+            guard revision == spaceRevision else {
                 throw CancellationError()
             }
-            guard targetDB.upsertScannedItems(sourceId: source.id, items: scannedItems.items, scannedAt: Date(),
-                                               expected: source, skipped: scannedItems.skipped,
-                                               forceRefresh: kind == .forceScrape, retryFailed: kind == .scrape)
-            else { throw CocoaError(.fileWriteUnknown) }
             if kind == .forceScrape {
                 if capturedPrivate { PrivateThumbnailCache.shared.clear() }
                 else { ThumbnailMemoryCache.shared.clear() }
             }
-            reloadFromDatabase()
+            if existingTaskId == nil {
+                reloadFromDatabase(probe: cancellation)
+            } else {
+                // Rebuild once after a multi-source refresh, even if a later source fails.
+                queuedReload = cancellation
+            }
             let unit = source.contentType == .homeMedia ? "个文件" : "个视频"
             let summary = "共索引 \(scannedItems.items.count) \(unit)" + scannedItems.summarySuffix
             center.finishTask(id: taskId, isPrivate: capturedPrivate, status: .completed, detail: summary)
             statusBanner = "「\(source.name)」\(summary)"
-            startBackgroundProbing()
         } catch {
             let cancelled = error is CancellationError || Task.isCancelled || scans.workers[taskId]?.isCancelled == true || revision != spaceRevision
             center.finishTask(id: taskId, isPrivate: capturedPrivate, status: cancelled ? .cancelled : .failed,
@@ -821,6 +901,15 @@ final class LibraryManager: ObservableObject {
             statusBanner = nil
             if !cancelled { errorBanner = "扫描「\(source.name)」失败：\(error.localizedDescription)" }
         }
+    }
+
+    nonisolated private static func commitScan(_ scan: ScanSnapshot, source: MediaSource,
+                                               db: DatabaseManager, kind: LuminaTaskRecord.Kind) async throws {
+        try Task.checkCancellation()
+        guard db.upsertScannedItems(sourceId: source.id, items: scan.items, scannedAt: Date(),
+                                    expected: source, skipped: scan.skipped,
+                                    forceRefresh: kind == .forceScrape, retryFailed: kind == .scrape)
+        else { throw CocoaError(.fileWriteUnknown) }
     }
 
     /// Space-agnostic scanner shared by Mac UI (`LibraryManager`) and Web API (`RemoteWebServer`).
@@ -980,7 +1069,49 @@ final class LibraryManager: ObservableObject {
 
     // MARK: - Stage 2: Background Throttled Metadata Probe & Smart Thumbnailing
 
-    func startBackgroundProbing() {
+    nonisolated private static func prepareTimelines(_ shelves: LibraryShelves,
+                                                     changes: [MediaItem]) async -> LibraryShelves.TimelineUpdate? {
+        shelves.timelines(for: changes)
+    }
+
+    private func applyProbes(_ batch: [DatabaseManager.ProbeUpdateBatchItem], cancellation: AtomicFlag) async {
+        while !Task.isCancelled && !cancellation.isSet {
+            if let loadTask {
+                await loadTask.value
+                continue
+            }
+            let revision = editRevision
+            let changes = batch.compactMap { update -> MediaItem? in
+                guard var item = shelves.item(update.itemId), item.fileFingerprint == update.fingerprint else { return nil }
+                update.apply(to: &item)
+                return item
+            }
+            guard !changes.isEmpty else { return }
+            let prepared = await Self.prepareTimelines(shelves, changes: changes)
+            guard !Task.isCancelled, !cancellation.isSet else { return }
+            guard revision == editRevision, loadTask == nil else { continue }
+            objectWillChange.send()
+            shelves.apply(changes, prepared: prepared)
+            editRevision &+= 1
+            return
+        }
+    }
+
+    nonisolated private static func pendingProbes(in items: [MediaItem], cancellation: AtomicFlag) async -> [MediaItem] {
+        var pending: [MediaItem] = []
+        for item in items {
+            if Task.isCancelled || cancellation.isSet { return [] }
+            if item.probeStatus == .downloading || item.probeStatus == .failed { continue }
+            if item.probeStatus == .pending || item.thumbnailVersion < AppVersions.thumbnailVersion ||
+                (item.probeStatus == .done && item.thumbnailPath.map { FileManager.default.fileExists(atPath: $0) } != true) {
+                pending.append(item)
+            }
+        }
+        return pending
+    }
+
+    private func startBackgroundProbing(unlessCancelled cancellation: AtomicFlag) {
+        guard !cancellation.isSet, !PowerStateMonitor.shared.isSystemSleeping else { return }
         probeTask?.cancel()
         if let prevId = activeProbeTaskId {
             BackgroundTaskCenter.shared.finishTask(id: prevId, isPrivate: isPrivateMode, status: .cancelled, detail: "已合并到新任务")
@@ -995,70 +1126,48 @@ final class LibraryManager: ObservableObject {
         probeTask = Task { [weak self] in
             guard let self else { return }
             // Check thumbnail existence off MainActor to avoid synchronous disk stat() on UI thread
-            let pending: [MediaItem] = await Task.detached(priority: .utility) {
-                let fm = FileManager.default
-                return snapshotItems.filter { item in
-                    // Skip downloading and previously failed items (failed only retries when file fingerprint changes or user clicks manual scrape)
-                    if item.probeStatus == .downloading || item.probeStatus == .failed { return false }
-                    if item.probeStatus == .pending || item.thumbnailVersion < AppVersions.thumbnailVersion {
-                        return true
-                    }
-                    if item.probeStatus == .done {
-                        let thumbExists = item.thumbnailPath.map { fm.fileExists(atPath: $0) } ?? false
-                        return !thumbExists
-                    }
-                    return false
-                }
-            }.value
+            let pending = await Self.pendingProbes(in: snapshotItems, cancellation: cancellation)
 
-            guard !Task.isCancelled, self.isPrivateMode == capturedPrivate, !pending.isEmpty else { return }
+            guard !Task.isCancelled, !cancellation.isSet, !PowerStateMonitor.shared.isSystemSleeping, self.isPrivateMode == capturedPrivate, !pending.isEmpty else { return }
 
-            // Pre-resolve inputs & remote access for MP4 box-level timeline check & photo EXIF
-            let workItems: [(MediaItem, String, RemoteSourceAccess?)] = pending.compactMap { item in
-                guard let input = self.mediaInputString(for: item) else { return nil }
-                let access = self.source(for: item).flatMap { self.remoteAccess(for: $0) }
-                return (item, input, access)
-            }
-            guard !workItems.isEmpty else { return }
-
-            let total = workItems.count
+            // Only resolve stream targets when a probe slot opens.
+            let total = pending.count
             let maxConcurrency = PowerStateMonitor.canRunBackgroundWorkNow ? 3 : 1
             let privateGen: UInt64? = capturedPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
             if capturedPrivate && privateGen == nil { return }
             let blockingQueue = DispatchQueue(label: "com.lumina.library.probe", qos: .utility, attributes: .concurrent)
 
-            var completed = 0
-            var failed = 0
+            var report = ProbeWriteReport()
             var pendingDBUpdates: [DatabaseManager.ProbeUpdateBatchItem] = []
-            var pendingUIModified = false
             var lastFlushAt = CFAbsoluteTimeGetCurrent()
 
             @MainActor
-            func flushProbeBatch(force: Bool) {
+            func flushProbeBatch(force: Bool) async {
                 let now = CFAbsoluteTimeGetCurrent()
-                guard force || pendingDBUpdates.count >= 8 || (now - lastFlushAt >= 1.2 && !pendingDBUpdates.isEmpty) else {
-                    return
-                }
-                guard !pendingDBUpdates.isEmpty else {
-                    if pendingUIModified {
-                        pendingUIModified = false
-                        self.rebuildDerivedShelves()
-                    }
-                    return
-                }
-                // CRITICAL Private Space guard: never write encrypted fields if Private Space locked mid-batch!
-                if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
-                    pendingDBUpdates.removeAll()
-                    pendingUIModified = false
-                    return
-                }
+                let limit = pendingDBUpdates.first?.capturedAt == nil ? 8 : 128
+                guard !pendingDBUpdates.isEmpty,
+                      force || pendingDBUpdates.count >= limit || now - lastFlushAt >= 1.2 else { return }
                 let batch = pendingDBUpdates
-                pendingDBUpdates.removeAll(keepingCapacity: true)
                 lastFlushAt = now
-                targetDB.batchUpdateProbeResults(batch)
-                if pendingUIModified {
-                    pendingUIModified = false
-                    self.rebuildDerivedShelves()
+                guard let written = try? await ProbeWriteReport.write({
+                    guard !cancellation.isSet else { throw CancellationError() }
+                    if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                        throw CancellationError()
+                    }
+                    return targetDB.batchUpdateProbeResults(batch)
+                }), !Task.isCancelled, !cancellation.isSet, self.activeDatabase === targetDB else { return }
+                pendingDBUpdates.removeAll(keepingCapacity: true)
+                report.record(batch, written: written)
+                let committed = batch.filter { written.contains($0.itemId) }
+                if !committed.isEmpty { await self.applyProbes(committed, cancellation: cancellation) }
+                guard !Task.isCancelled, !cancellation.isSet else { return }
+                let title = committed.last.flatMap { self.item(id: $0.itemId)?.title } ?? ""
+                self.statusBanner = "正在解析媒体与生成封面 (\(report.saved)/\(total))：\(title)"
+                if let id = self.activeProbeTaskId {
+                    BackgroundTaskCenter.shared.updateTask(
+                        id: id, isPrivate: capturedPrivate, completedUnits: report.saved,
+                        totalUnits: total, failedUnits: report.failed, detail: report.failed > 0 ? report.detail : title
+                    )
                 }
             }
 
@@ -1078,11 +1187,26 @@ final class LibraryManager: ObservableObject {
             await withTaskGroup(of: (MediaItem, MediaProbeResult?).self) { group in
                 var nextIdx = 0
 
+                @MainActor
+                func nextInput() -> (MediaItem, String, RemoteSourceAccess?)? {
+                    while nextIdx < pending.count && !Task.isCancelled && !cancellation.isSet {
+                        guard self.activeDatabase === targetDB else { return nil }
+                        if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { return nil }
+                        let item = pending[nextIdx]
+                        nextIdx += 1
+                        guard self.item(id: item.id)?.fileFingerprint == item.fileFingerprint else { continue }
+                        guard let input = self.mediaInputString(for: item) else {
+                            report.skipped += 1
+                            continue
+                        }
+                        return (item, input, self.source(for: item).flatMap { self.remoteAccess(for: $0) })
+                    }
+                    return nil
+                }
+
+                @MainActor
                 func enqueueNext() {
-                    guard nextIdx < workItems.count, !Task.isCancelled else { return }
-                    if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { return }
-                    let (item, inputTarget, access) = workItems[nextIdx]
-                    nextIdx += 1
+                    guard let (item, inputTarget, access) = nextInput() else { return }
                     group.addTask(priority: .utility) {
                         // Offload blocking C/SMB/ffmpeg probe I/O to GCD utility queue so Swift's cooperative pool never starves!
                         let probed: MediaProbeResult? = await withCheckedContinuation { cont in
@@ -1091,42 +1215,9 @@ final class LibraryManager: ObservableObject {
                                     cont.resume(returning: nil)
                                     return
                                 }
-                                if item.mediaKind == .photo {
-                                    let photoRes: PhotoProbeResult?
-                                    if let access {
-                                        photoRes = PhotoProbeService.probe(access: access, relativePath: item.relativePath, itemId: item.id, isPrivate: capturedPrivate)
-                                    } else {
-                                        photoRes = PhotoProbeService.probeLocal(path: inputTarget, itemId: item.id, isPrivate: capturedPrivate)
-                                    }
-                                    if let pr = photoRes {
-                                        cont.resume(returning: MediaProbeResult(
-                                            duration: 0,
-                                            width: pr.width,
-                                            height: pr.height,
-                                            videoCodec: "PHOTO",
-                                            audioCodec: nil,
-                                            frameRate: nil,
-                                            hdrType: nil,
-                                            thumbnailPath: pr.thumbnailPath,
-                                            needsTimelineFix: false,
-                                            timelineIssue: nil,
-                                            capturedAt: pr.capturedAt,
-                                            cameraModel: pr.cameraModel
-                                        ))
-                                    } else {
-                                        cont.resume(returning: nil)
-                                    }
-                                    return
-                                }
-                                let remoteInfo: (RemoteSourceAccess, String, Int64)? = access.map { ($0, item.relativePath, item.fileSize) }
-                                let result = MediaProbeService.probeAndThumbnail(
-                                    input: inputTarget,
-                                    itemId: item.id,
-                                    fileName: item.fileName,
-                                    remoteAccess: remoteInfo,
-                                    isPrivate: capturedPrivate
-                                )
-                                cont.resume(returning: result)
+                                cont.resume(returning: MediaProbeService.probeLibraryItem(
+                                    item, input: inputTarget, access: access, isPrivate: capturedPrivate
+                                ))
                             }
                         }
                         return (item, probed)
@@ -1138,103 +1229,31 @@ final class LibraryManager: ObservableObject {
                 }
 
                 for await (item, probeResult) in group {
-                    if Task.isCancelled || self.isPrivateMode != capturedPrivate { break }
+                    if Task.isCancelled || cancellation.isSet || self.isPrivateMode != capturedPrivate { break }
                     if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { break }
-                    completed += 1
-                    self.statusBanner = "正在解析媒体与生成封面 (\(completed)/\(total))：\(item.title)"
 
-                    if let result = probeResult {
-                        let status: ProbeStatus = result.isIncompleteDownload ? .downloading : .done
-                        pendingDBUpdates.append(DatabaseManager.ProbeUpdateBatchItem(
-                            itemId: item.id,
-                            duration: result.duration,
-                            width: result.width,
-                            height: result.height,
-                            videoCodec: result.videoCodec,
-                            audioCodec: result.audioCodec,
-                            frameRate: result.frameRate,
-                            hdrType: result.hdrType,
-                            thumbnailPath: result.thumbnailPath,
-                            status: status,
-                            needsTimelineFix: result.needsTimelineFix,
-                            timelineIssue: result.timelineIssue,
-                            capturedAt: result.capturedAt,
-                            cameraModel: result.cameraModel
-                        ))
-                        // Evict old cached thumbnail bytes/image in case deterministic `<id>.jpg` was overwritten
-                        if let tp = result.thumbnailPath {
-                            if capturedPrivate {
-                                PrivateThumbnailCache.shared.remove(forPath: tp)
-                            } else {
-                                ThumbnailMemoryCache.shared.remove(for: tp)
-                            }
-                        }
-                        if let idx = self.items.firstIndex(where: { $0.id == item.id }) {
-                            self.items[idx].duration = result.duration
-                            self.items[idx].width = result.width
-                            self.items[idx].height = result.height
-                            self.items[idx].videoCodec = result.videoCodec
-                            self.items[idx].audioCodec = result.audioCodec
-                            self.items[idx].frameRate = result.frameRate
-                            self.items[idx].hdrType = result.hdrType
-                            self.items[idx].thumbnailPath = result.thumbnailPath
-                            self.items[idx].probeStatus = status
-                            self.items[idx].thumbnailVersion = (status == .done) ? AppVersions.thumbnailVersion : 0
-                            self.items[idx].needsTimelineFix = result.needsTimelineFix
-                            self.items[idx].timelineIssue = result.timelineIssue
-                            self.items[idx].capturedAt = result.capturedAt
-                            self.items[idx].cameraModel = result.cameraModel
-                            pendingUIModified = true
-                        }
-                    } else {
-                        failed += 1
-                        pendingDBUpdates.append(DatabaseManager.ProbeUpdateBatchItem(
-                            itemId: item.id,
-                            duration: item.duration,
-                            width: item.width,
-                            height: item.height,
-                            videoCodec: item.videoCodec,
-                            audioCodec: item.audioCodec,
-                            frameRate: item.frameRate,
-                            hdrType: item.hdrType,
-                            thumbnailPath: item.thumbnailPath,
-                            status: .failed,
-                            needsTimelineFix: item.needsTimelineFix,
-                            timelineIssue: item.timelineIssue,
-                            capturedAt: item.capturedAt,
-                            cameraModel: item.cameraModel
-                        ))
-                        if let idx = self.items.firstIndex(where: { $0.id == item.id }) {
-                            self.items[idx].probeStatus = .failed
-                            pendingUIModified = true
-                        }
-                    }
-
-                    flushProbeBatch(force: false)
-                    BackgroundTaskCenter.shared.updateTask(
-                        id: probeTaskId,
-                        isPrivate: capturedPrivate,
-                        completedUnits: completed,
-                        totalUnits: total,
-                        failedUnits: failed,
-                        detail: item.title
-                    )
+                    pendingDBUpdates.append(.init(item: item, result: probeResult))
                     enqueueNext()
+                    await flushProbeBatch(force: false)
                 }
             }
             // Final flush for any trailing items (guarded against Private Space lock/switch)
             if !Task.isCancelled && self.isPrivateMode == capturedPrivate {
-                flushProbeBatch(force: true)
+                await flushProbeBatch(force: true)
             }
 
             if self.activeProbeTaskId == probeTaskId {
                 self.activeProbeTaskId = nil
             }
-            if Task.isCancelled || self.isPrivateMode != capturedPrivate {
+            if Task.isCancelled || cancellation.isSet || self.isPrivateMode != capturedPrivate {
                 BackgroundTaskCenter.shared.finishTask(id: probeTaskId, isPrivate: capturedPrivate, status: .cancelled, detail: "已取消")
             } else {
-                let doneDetail = failed > 0 ? "完成 \(completed - failed) 项，\(failed) 项失败" : "已处理 \(completed) 项"
-                BackgroundTaskCenter.shared.finishTask(id: probeTaskId, isPrivate: capturedPrivate, status: .completed, detail: doneDetail)
+                let center = BackgroundTaskCenter.shared
+                center.updateTask(id: probeTaskId, isPrivate: capturedPrivate, completedUnits: report.saved,
+                                  failedUnits: report.failed, detail: report.detail)
+                center.finishTask(id: probeTaskId, isPrivate: capturedPrivate,
+                                  status: report.failed > 0 ? .failed : .completed, detail: report.detail)
+                if report.unsaved > 0 { self.errorBanner = report.detail }
                 self.statusBanner = nil
             }
         }
@@ -1266,56 +1285,7 @@ final class LibraryManager: ObservableObject {
 
     func remoteAccess(for source: MediaSource) -> RemoteSourceAccess? {
         let password = source.keychainAccount.flatMap { loadSourcePassword(account: $0) }
-        return buildRemoteAccess(for: source, passwordOverride: password)
-    }
-
-    private func buildRemoteAccess(for source: MediaSource, passwordOverride: String?) -> RemoteSourceAccess? {
-        switch source.kind {
-        case .local:
-            guard let path = source.localPath else { return nil }
-            return .local(rootPath: path)
-        case .smb:
-            guard let host = source.smbHost, let share = source.smbShare else { return nil }
-            return .smb(SMBConfig(
-                host: host,
-                port: source.smbPort > 0 ? source.smbPort : 445,
-                share: share,
-                subpath: source.smbSubpath,
-                username: source.smbUsername,
-                password: passwordOverride
-            ))
-        case .webdav:
-            guard let host = source.smbHost else { return nil }
-            return .webdav(WebDAVConfig(
-                host: host,
-                port: source.smbPort > 0 ? source.smbPort : (source.useTLS ? 443 : 80),
-                subpath: source.smbSubpath,
-                username: source.smbUsername,
-                password: passwordOverride,
-                useTLS: source.useTLS,
-                allowInsecureTLS: source.allowInsecureTLS
-            ))
-        case .ftps, .ftp:
-            guard let host = source.smbHost else { return nil }
-            return .ftp(FTPConfig(
-                host: host,
-                port: source.smbPort > 0 ? source.smbPort : 21,
-                subpath: source.smbSubpath,
-                username: source.smbUsername,
-                password: passwordOverride,
-                useTLS: source.kind == .ftps || source.useTLS,
-                allowInsecureTLS: source.allowInsecureTLS
-            ))
-        case .nfs:
-            guard let host = source.smbHost else { return nil }
-            let exportPath = source.smbShare ?? "/"
-            return .nfs(NFSConfig(
-                host: host,
-                port: source.smbPort > 0 ? source.smbPort : 2049,
-                exportPath: exportPath,
-                subpath: source.smbSubpath
-            ))
-        }
+        return RemoteSourceAccess.make(for: source, passwordOverride: password)
     }
 
     func streamTarget(for item: MediaItem) -> SMBStreamingServer.StreamTarget? {
@@ -1404,18 +1374,19 @@ final class LibraryManager: ObservableObject {
 
     // MARK: - Playback Progress & Episode Queue
 
-    /// Dedicated serial queue for async playback progress writes so earlier 25s heartbeats can never
-    /// race and overwrite a newer seek/close write in SQLite.
-    private let progressWriteQueue = DispatchQueue(label: "com.lumina.library.progressWrite", qos: .utility)
+    private var historyClearedAt = Date.distantPast
 
     func savePlaybackProgress(
-        itemId: UUID,
+        for item: MediaItem,
         position: Double,
         duration: Double,
         refreshShelves: Bool = false,
         synchronousDB: Bool = false
     ) {
-        let watched = duration > 10 && (position / duration) >= 0.94
+        let itemId = item.id
+        let fingerprint = item.fileFingerprint
+        guard position.isFinite, position >= 0 else { return }
+        let watched = duration.isFinite && duration > 10 && (position / duration) >= 0.94
         let storedPos = watched ? 0 : position
         let now = Date()
         let targetDB = activeDatabase
@@ -1423,12 +1394,12 @@ final class LibraryManager: ObservableObject {
         let privateGen: UInt64? = capturedPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
         if capturedPrivate && privateGen == nil { return }
 
-        let writeDB: @Sendable () -> Void = {
+        let writeDB: @Sendable () -> Bool = {
             if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
-                return
+                return false
             }
-            targetDB.updatePlaybackProgress(
-                itemId: itemId,
+            return targetDB.updatePlaybackProgress(
+                itemId: itemId, fingerprint: fingerprint,
                 position: storedPos,
                 duration: duration > 1 ? duration : nil,
                 isWatched: watched,
@@ -1436,67 +1407,53 @@ final class LibraryManager: ObservableObject {
             )
         }
         if synchronousDB {
-            progressWriteQueue.sync(execute: writeDB)
+            guard DatabaseManager.progressWrites.sync(execute: writeDB), refreshShelves else { return }
+            applyExternalPlaybackProgress(itemId: itemId, fingerprint: fingerprint, position: storedPos,
+                                          duration: duration, isWatched: watched, playedAt: now)
         } else {
-            progressWriteQueue.async(execute: writeDB)
-        }
-
-        // Only mutate `@Published items` & rebuild derived shelves when closing player or switching episodes
-        // (avoids synchronous DB I/O + full SwiftUI view-tree diffing on every seek / 25s heartbeat!)
-        if refreshShelves, let idx = items.firstIndex(where: { $0.id == itemId }) {
-            items[idx].playbackPosition = storedPos
-            if duration > 1 { items[idx].duration = duration }
-            items[idx].isWatched = watched
-            items[idx].lastPlayedAt = now
-            rebuildDerivedShelves()
+            DatabaseManager.progressWrites.async { [weak self] in
+                guard writeDB(), refreshShelves else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeDatabase === targetDB else { return }
+                    self.applyExternalPlaybackProgress(itemId: itemId, fingerprint: fingerprint, position: storedPos,
+                                                       duration: duration, isWatched: watched, playedAt: now)
+                }
+            }
         }
     }
 
-    func cacheTimelineFixDetection(itemId: UUID, needsFix: Bool, issue: String?) {
-        activeDatabase.updateTimelineFix(itemId: itemId, needsFix: needsFix, issue: issue)
-        if let idx = items.firstIndex(where: { $0.id == itemId }) {
-            items[idx].needsTimelineFix = needsFix
-            items[idx].timelineIssue = issue
-            rebuildDerivedShelves()
-        }
+    func cacheTimelineFixDetection(for item: MediaItem, needsFix: Bool, issue: String?) {
+        guard shelves.item(item.id)?.fileFingerprint == item.fileFingerprint,
+              activeDatabase.updateTimelineFix(itemId: item.id, fingerprint: item.fileFingerprint,
+                                               needsFix: needsFix, issue: issue) else { return }
+        patch(item.id, fingerprint: item.fileFingerprint) { $0.timeline = (needsFix, issue) }
     }
 
-    /// Updates a single item's playback progress in-place (used by RemoteWebServer) without full DB reload.
-    func applyExternalPlaybackProgress(itemId: UUID, position: Double, duration: Double?, isWatched: Bool, playedAt: Date) {
-        if let idx = items.firstIndex(where: { $0.id == itemId }) {
-            items[idx].playbackPosition = position
-            if let duration, duration > 1 { items[idx].duration = duration }
-            items[idx].isWatched = isWatched
-            items[idx].lastPlayedAt = playedAt
-            rebuildDerivedShelves()
+    func applyExternalPlaybackProgress(itemId: UUID, fingerprint: String, position: Double, duration: Double?, isWatched: Bool, playedAt: Date) {
+        guard playedAt >= historyClearedAt else { return }
+        patch(itemId, fingerprint: fingerprint) { edits in
+            edits.recordProgress(position: position, duration: duration, watched: isWatched, date: playedAt)
         }
     }
 
     func toggleWatched(item: MediaItem) {
-        let newWatched = !item.isWatched
-        let newPos = newWatched ? 0 : item.playbackPosition
-        let now = Date()
-        activeDatabase.updatePlaybackProgress(
-            itemId: item.id,
-            position: newPos,
-            duration: nil,
-            isWatched: newWatched,
-            playedAt: now
-        )
-        applyExternalPlaybackProgress(itemId: item.id, position: newPos, duration: nil, isWatched: newWatched, playedAt: now)
+        setWatched(!item.isWatched, position: item.isWatched ? item.playbackPosition : 0, item: item)
     }
 
-    /// Resets a single item's playback progress without marking it watched (cleanly removes it from Continue Watching).
     func resetPlaybackProgress(item: MediaItem) {
+        setWatched(false, position: 0, item: item)
+    }
+
+    private func setWatched(_ watched: Bool, position: Double, item: MediaItem) {
+        let db = activeDatabase
         let now = Date()
-        activeDatabase.updatePlaybackProgress(
-            itemId: item.id,
-            position: 0,
-            duration: nil,
-            isWatched: false,
-            playedAt: now
-        )
-        applyExternalPlaybackProgress(itemId: item.id, position: 0, duration: nil, isWatched: false, playedAt: now)
+        let saved = DatabaseManager.progressWrites.sync {
+            db.updatePlaybackProgress(itemId: item.id, fingerprint: item.fileFingerprint,
+                                      position: position, duration: nil, isWatched: watched, playedAt: now)
+        }
+        guard saved else { return }
+        applyExternalPlaybackProgress(itemId: item.id, fingerprint: item.fileFingerprint,
+                                      position: position, duration: nil, isWatched: watched, playedAt: now)
     }
 
     func nextEpisode(after item: MediaItem) -> MediaItem? {
@@ -1504,10 +1461,7 @@ final class LibraryManager: ObservableObject {
               let group = seriesGroups.first(where: { $0.id == key }) else {
             return nil
         }
-        let ordered = group.episodes.sorted {
-            ($0.seasonNumber ?? 1, $0.episodeNumber ?? 0, $0.fileName) <
-            ($1.seasonNumber ?? 1, $1.episodeNumber ?? 0, $1.fileName)
-        }
+        let ordered = group.episodes
         guard let idx = ordered.firstIndex(where: { $0.id == item.id }) else {
             return nil
         }
@@ -1517,7 +1471,7 @@ final class LibraryManager: ObservableObject {
 
     private func restoreLocalBookmarks() {
         for src in sources where src.kind == .local {
-            guard let data = src.bookmarkData else { continue }
+            guard activeSecurityScopedURLs[src.id] == nil, let data = src.bookmarkData else { continue }
             var stale = false
             if let url = try? URL(
                 resolvingBookmarkData: data,

@@ -75,6 +75,15 @@ struct MediaItem: Identifiable, Hashable, Codable {
         "\(size)-\(Int(modifiedAt.timeIntervalSince1970))"
     }
 
+    /// New covers use independent UUID filenames. Never expose a local path in the URL.
+    func webThumbnailURL(privateToken: String?) -> String {
+        guard let thumbnailPath else { return "" }
+        let stem = URL(fileURLWithPath: thumbnailPath).deletingPathExtension().lastPathComponent
+        let version = UUID(uuidString: stem)?.uuidString ?? id.uuidString
+        if let privateToken { return "/api/private/thumb/\(id.uuidString)?pt=\(privateToken)&v=\(version)" }
+        return "/api/thumb/\(id.uuidString)?v=\(version)"
+    }
+
     var progress: Double {
         guard duration > 1 else { return 0 }
         return min(max(playbackPosition / duration, 0), 1)

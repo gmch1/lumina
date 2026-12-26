@@ -148,6 +148,37 @@ final class PrivateSpaceTests: XCTestCase {
         XCTAssertFalse(state.isCurrent(first))
     }
 
+    func testPrivateWriteAllowsCacheReadsButSerializesRevocation() throws {
+        let mgr = PrivateSpaceManager.shared
+        mgr.resetAndEraseSpace()
+        try mgr.setupNewSpace(pin: "4826")
+        let gen = try XCTUnwrap(mgr.currentSessionGeneration())
+        let state = RemoteAPIStateStore()
+        state.insertPrivateToken("writer")
+        let db = try XCTUnwrap(state.resolvePrivateDatabase(privateGen: gen))
+        defer { db.close() }
+        let session = WebSourceSession(database: db, token: "writer", generation: gen)
+        let read = DispatchSemaphore(value: 0)
+        let revoked = DispatchSemaphore(value: 0)
+        let started = DispatchSemaphore(value: 0)
+        try state.withSourceSession(session) {
+            DispatchQueue.global().async {
+                started.signal()
+                _ = state.removePrivateToken("writer")
+                revoked.signal()
+            }
+            XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+            DispatchQueue.global().async {
+                _ = state.cachedSnapshot(isPrivate: false, expectedVersion: 1)
+                read.signal()
+            }
+            XCTAssertEqual(read.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(revoked.wait(timeout: .now()), .timedOut)
+        }
+        XCTAssertEqual(revoked.wait(timeout: .now() + 2), .success)
+        XCTAssertFalse(state.isCurrent(session))
+    }
+
     func testLockedProbeAndFailedCredentialReplacement() async throws {
         let mgr = PrivateSpaceManager.shared
         mgr.resetAndEraseSpace()
@@ -156,7 +187,7 @@ final class PrivateSpaceTests: XCTestCase {
         let db = DatabaseManager(baseDirectory: root, dbFileName: "probe.sqlite", isPrivate: true)
         defer { db.close() }
         let src = MediaSource(name: "Test", kind: .smb, smbHost: "test", smbShare: "share")
-        let saved = try db.persistRemoteSource(src, replacing: nil, password: "old")
+        let saved = try db.persistRemoteSource(src, replacing: nil, password: "old").source
         let account = try XCTUnwrap(saved.keychainAccount)
         var handle: OpaquePointer?
         XCTAssertEqual(sqlite3_open(root.appendingPathComponent("probe.sqlite").path, &handle), SQLITE_OK)
@@ -175,20 +206,51 @@ final class PrivateSpaceTests: XCTestCase {
         let scan = try await LibraryManager.scanItems(for: saved, access: .local(rootPath: root.path))
         let item = try XCTUnwrap(scan.items.first)
         XCTAssertTrue(db.upsertScannedItems(sourceId: saved.id, items: [item]))
+        let fingerprint = try XCTUnwrap(db.fetchAllItems().first?.fileFingerprint)
         mgr.lock()
-        db.updateProbeResult(itemId: item.id, duration: 120, width: 1, height: 1, videoCodec: nil,
-                             audioCodec: nil, frameRate: nil, hdrType: nil, thumbnailPath: nil, status: .done)
-        db.batchUpdateProbeResults([.init(itemId: item.id, duration: 240, width: 2, height: 2,
+        db.batchUpdateProbeResults([.init(itemId: item.id, fingerprint: fingerprint, duration: 240, width: 2, height: 2,
             videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil, thumbnailPath: "/tmp/test",
             status: .done, needsTimelineFix: false, timelineIssue: nil, capturedAt: nil, cameraModel: nil)])
-        db.updateTimelineFix(itemId: item.id, needsFix: true, issue: nil)
+        db.updateTimelineFix(itemId: item.id, fingerprint: fingerprint, needsFix: true, issue: nil)
         try mgr.unlock(pin: "4826")
-        db.updateTimelineFix(itemId: item.id, needsFix: true, issue: nil)
+        db.updateTimelineFix(itemId: item.id, fingerprint: fingerprint, needsFix: true, issue: nil)
         let unchanged = try XCTUnwrap(db.fetchAllItems().first)
         XCTAssertEqual(unchanged.duration, 0)
         XCTAssertEqual(unchanged.probeStatus, .pending)
         XCTAssertNil(unchanged.thumbnailPath)
         XCTAssertFalse(unchanged.needsTimelineFix)
+    }
+
+    func testPrivateCleanupPreservesLiveAndRecentCoversAndSkipsClosedDB() throws {
+        let mgr = PrivateSpaceManager.shared
+        mgr.resetAndEraseSpace()
+        try mgr.setupNewSpace(pin: "4826")
+        let db = DatabaseManager(baseDirectory: mgr.privateRootDirectory, dbFileName: "cleanup.sqlite", isPrivate: true)
+        defer { db.close() }
+        let fm = FileManager.default
+        func cover(_ name: String, old: Bool) throws -> URL {
+            let url = db.thumbnailsDirectory.appendingPathComponent(name)
+            try Data([1]).write(to: url)
+            if old { try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: url.path) }
+            return url
+        }
+        let live = try cover("live.enc", old: true)
+        let stale = try cover("stale.enc", old: true)
+        let recent = try cover("recent.enc", old: false)
+        let src = MediaSource(name: "Test", kind: .local)
+        let item = MediaItem(id: UUID(), sourceId: src.id, relativePath: "a.mp4", fileName: "a.mp4", fileSize: 100000,
+            modifiedAt: Date(), title: "A", secondaryTitle: nil, year: nil, mediaKind: .movie, seriesName: nil,
+            seriesKey: nil, seasonNumber: nil, episodeNumber: nil, qualityTags: [], duration: 100, width: 100,
+            height: 100, videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil, thumbnailPath: live.path,
+            probeStatus: .done, playbackPosition: 0, isWatched: false, lastPlayedAt: nil, addedAt: Date())
+        XCTAssertTrue(db.upsertScannedItems(sourceId: src.id, items: [item], saving: src))
+        let result = StorageManager.pruneOrphansAndOptimize(clearSubtitles: false, minOrphanAgeSeconds: 600, database: db)
+        XCTAssertEqual(result.removedFiles, 1)
+        XCTAssertFalse(fm.fileExists(atPath: stale.path))
+        XCTAssertTrue(fm.fileExists(atPath: recent.path))
+        db.close()
+        XCTAssertEqual(StorageManager.pruneOrphansAndOptimize(clearSubtitles: false, database: db).removedFiles, 0)
+        XCTAssertTrue(fm.fileExists(atPath: live.path))
     }
 
     func testPrivateDatabaseIsolationEncryptedThumbnailAndProgressCleanup() throws {
@@ -253,7 +315,8 @@ final class PrivateSpaceTests: XCTestCase {
             addedAt: Date()
         )
         privDB.upsertScannedItems(sourceId: sourceId, items: [item])
-        privDB.updatePlaybackProgress(itemId: itemId, position: 777, duration: 3600, isWatched: false, playedAt: Date())
+        let storedFingerprint = try XCTUnwrap(privDB.fetchAllItems().first?.fileFingerprint)
+        privDB.updatePlaybackProgress(itemId: itemId, fingerprint: storedFingerprint, position: 777, duration: 3600, isWatched: false, playedAt: Date())
 
         // Verify full isolation from Normal DatabaseManager.shared
         XCTAssertFalse(DatabaseManager.shared.fetchSources().contains(where: { $0.id == sourceId }))
@@ -270,7 +333,7 @@ final class PrivateSpaceTests: XCTestCase {
         XCTAssertNil(rawDBBytes.range(of: Data(uniqueSecretTitle.utf8)), "private.sqlite must NOT contain plaintext movie titles or paths")
 
         // Verify 1-click clear private playback progress works even while Private Space is LOCKED (from outside!)
-        privDB.updatePlaybackProgress(itemId: itemId, position: 888, duration: 3600, isWatched: false, playedAt: Date())
+        privDB.updatePlaybackProgress(itemId: itemId, fingerprint: storedFingerprint, position: 888, duration: 3600, isWatched: false, playedAt: Date())
         privDB.close()
         mgr.lock()
         XCTAssertFalse(mgr.isUnlocked)

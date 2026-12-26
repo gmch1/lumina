@@ -5,7 +5,7 @@ struct SeriesGroup: Identifiable, Hashable {
     let title: String
     let secondaryTitle: String?
     let year: Int?
-    let episodes: [MediaItem]
+    var episodes: [MediaItem]
 
     var seasons: [Int] {
         let set = Set(episodes.map { $0.seasonNumber ?? 1 })

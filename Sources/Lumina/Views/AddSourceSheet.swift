@@ -547,6 +547,13 @@ struct AddSourceSheet: View {
                 // Section 2: Library Classification & Display Name
                 libraryClassificationSection
 
+                if editingSource != nil {
+                    Text("更换服务器、协议、端口、目录或用户名会重新建库，原播放进度和字幕关联不会保留。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if let errorMessage {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")

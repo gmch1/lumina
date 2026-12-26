@@ -34,7 +34,7 @@ enum StorageManager {
     /// Calculates exact on-disk cache footprint across thumbnails, orphan files, subtitles (recursive), and SQLite.
     static func inspectStorage(database db: DatabaseManager = .shared) -> StorageStats {
         let fm = FileManager.default
-        let referencedThumbs = Set(db.allReferencedThumbnailPaths().map(canonicalPath))
+        let referencedThumbs = db.allReferencedThumbnailPaths().map { Set($0.map(canonicalPath)) }
         let savedSubPaths = Set(db.allSavedSubtitlePaths().map(canonicalPath))
 
         var stats = StorageStats()
@@ -44,7 +44,7 @@ enum StorageManager {
                 let sz = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
                 stats.thumbnailBytes += sz
                 stats.thumbnailCount += 1
-                if !referencedThumbs.contains(canonicalPath(url.path)) {
+                if let referencedThumbs, !referencedThumbs.contains(canonicalPath(url.path)) {
                     stats.orphanThumbnailBytes += sz
                     stats.orphanThumbnailCount += 1
                 }
@@ -81,6 +81,16 @@ enum StorageManager {
         return stats
     }
 
+    /// Cover files are written before probe commit. Leave fresh files alone while a
+    /// batch may still be in flight, including during a concurrent Mac/Web scan.
+    static func scheduleThumbnailCleanup(database db: DatabaseManager) {
+        Task.detached(priority: .background) { [weak db] in
+            guard let db else { return }
+            pruneOrphansAndOptimize(clearSubtitles: false, compactIfClean: false,
+                                    minOrphanAgeSeconds: 600, database: db)
+        }
+    }
+
     /// Removes unreferenced orphan thumbnails and temporary cached sidecar subtitles, then compacts SQLite.
     /// Strictly preserves all active thumbnails, user-downloaded/imported subtitles (`saved_subtitles`), and watch history.
     @discardableResult
@@ -92,8 +102,9 @@ enum StorageManager {
         database db: DatabaseManager = .shared
     ) -> (removedFiles: Int, freedBytes: Int64) {
         let fm = FileManager.default
-        let referencedThumbs = Set(db.allReferencedThumbnailPaths().map(canonicalPath))
-        let savedSubPaths = Set(db.allSavedSubtitlePaths().map(canonicalPath))
+        guard let paths = db.allReferencedThumbnailPaths() else { return (0, 0) }
+        let referencedThumbs = Set(paths.map(canonicalPath))
+        let savedSubPaths = clearSubtitles ? Set(db.allSavedSubtitlePaths().map(canonicalPath)) : []
         let cutoffDate = minOrphanAgeSeconds > 0 ? Date().addingTimeInterval(-minOrphanAgeSeconds) : nil
 
         var removed = 0
@@ -101,16 +112,14 @@ enum StorageManager {
 
         if let thumbFiles = try? fm.contentsOfDirectory(
             at: db.thumbnailsDirectory,
-            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
         ) {
             for url in thumbFiles where !url.lastPathComponent.hasPrefix(".") {
                 if !referencedThumbs.contains(canonicalPath(url.path)) {
-                    let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                    if let cutoff = cutoffDate, let mtime = vals?.contentModificationDate, mtime > cutoff {
-                        // Skip recently written thumbnails to avoid racing concurrent startup background probing
-                        continue
-                    }
-                    let sz = Int64(vals?.fileSize ?? 0)
+                    guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                          vals.isRegularFile == true else { continue }
+                    if let cutoff = cutoffDate, (vals.contentModificationDate ?? .distantFuture) > cutoff { continue }
+                    let sz = Int64(vals.fileSize ?? 0)
                     if (try? fm.removeItem(at: url)) != nil {
                         removed += 1
                         freed += sz
@@ -158,6 +167,8 @@ enum StorageManager {
 
     /// Clears all cached thumbnails from disk and marks items for lazy regeneration.
     static func clearAllThumbnails(database db: DatabaseManager = .shared) {
+        // Drain already-started writes and clear their references before deleting files.
+        guard db.clearAllThumbnailReferences() else { return }
         let fm = FileManager.default
         if let thumbFiles = try? fm.contentsOfDirectory(at: db.thumbnailsDirectory, includingPropertiesForKeys: nil) {
             for url in thumbFiles {
@@ -169,7 +180,6 @@ enum StorageManager {
         } else {
             ThumbnailMemoryCache.shared.clear()
         }
-        db.clearAllThumbnailReferences()
         db.vacuumDatabase(force: false)
     }
 

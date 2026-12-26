@@ -381,9 +381,11 @@ struct PlayerOverlayView: View {
                 player.pause()
             }
         }
-        .onChange(of: item.id) { oldId, _ in
+        .onChange(of: item) { previous, current in
+            guard previous.id != current.id else { return }
+            let oldId = previous.id
             if player.activeItemId == oldId && player.currentTime > 2 && player.duration > 5 {
-                library.savePlaybackProgress(itemId: oldId, position: player.currentTime, duration: player.duration, refreshShelves: true)
+                library.savePlaybackProgress(for: previous, position: player.currentTime, duration: player.duration, refreshShelves: true)
             }
             SeekThumbnailService.shared.stopPrewarm(itemId: oldId, isPrivate: library.isPrivateMode)
             debouncedSeekWorkItem?.cancel()
@@ -933,7 +935,7 @@ struct PlayerOverlayView: View {
                     detectedNeedsTimelineFix = true
                     detectedTimelineIssue = check.issue
                     selectedQuality = .timelineFix
-                    library.cacheTimelineFixDetection(itemId: currentItem.id, needsFix: true, issue: check.issue)
+                    library.cacheTimelineFixDetection(for: currentItem, needsFix: true, issue: check.issue)
                 }
             }
 
@@ -991,7 +993,7 @@ struct PlayerOverlayView: View {
             if isTerminating && Thread.isMainThread {
                 MainActor.assumeIsolated {
                     library.savePlaybackProgress(
-                        itemId: currentItem.id,
+                        for: currentItem,
                         position: pos,
                         duration: dur,
                         refreshShelves: false,
@@ -1001,7 +1003,7 @@ struct PlayerOverlayView: View {
             } else {
                 Task { @MainActor in
                     library.savePlaybackProgress(
-                        itemId: currentItem.id,
+                        for: currentItem,
                         position: pos,
                         duration: dur,
                         refreshShelves: false,
@@ -1250,7 +1252,7 @@ struct PlayerOverlayView: View {
         SeekThumbnailService.shared.stopPrewarm(itemId: item.id, isPrivate: library.isPrivateMode)
         if player.activeItemId == item.id && player.currentTime > 2 && player.duration > 5 {
             library.savePlaybackProgress(
-                itemId: item.id,
+                for: item,
                 position: player.currentTime,
                 duration: player.duration,
                 refreshShelves: true,

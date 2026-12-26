@@ -35,7 +35,7 @@ enum AppDataPaths {
     }()
 }
 
-final class DatabaseManager {
+final class DatabaseManager: @unchecked Sendable {
     static let shared: DatabaseManager = {
         return DatabaseManager(baseDirectory: AppDataPaths.baseDirectory, dbFileName: "lumina.sqlite", isPrivate: false)
     }()
@@ -48,6 +48,7 @@ final class DatabaseManager {
 
     struct ProbeUpdateBatchItem {
         let itemId: UUID
+        let fingerprint: String
         let duration: Double
         let width: Int
         let height: Int
@@ -61,12 +62,38 @@ final class DatabaseManager {
         let timelineIssue: String?
         let capturedAt: Date?
         let cameraModel: String?
+        var previousThumbnailPath: String? = nil
+
+        func apply(to item: inout MediaItem) {
+            guard item.id == itemId, item.fileFingerprint == fingerprint else { return }
+            if status == .failed {
+                item.probeStatus = .failed
+                item.thumbnailVersion = 0
+                return
+            }
+            item.duration = duration
+            item.width = width
+            item.height = height
+            item.videoCodec = videoCodec
+            item.audioCodec = audioCodec
+            item.frameRate = frameRate
+            item.hdrType = hdrType
+            item.thumbnailPath = thumbnailPath
+            item.probeStatus = status
+            item.thumbnailVersion = status == .done ? AppVersions.thumbnailVersion : 0
+            item.needsTimelineFix = needsTimelineFix
+            item.timelineIssue = timelineIssue
+            item.capturedAt = capturedAt
+            item.cameraModel = cameraModel
+        }
     }
 
     // Reused exclusively inside `self.queue.sync` (eliminates thousands of per-row allocator churns)
     private let jsonDecoder = JSONDecoder()
     private let jsonEncoder = JSONEncoder()
 
+    // Mac heartbeats and explicit Mac/Web actions may use different SQLite handles.
+    static let progressWrites = DispatchQueue(label: "com.lumina.library.progressWrite", qos: .utility)
     private let queue: DispatchQueue
     private var db: OpaquePointer?
 
@@ -564,8 +591,13 @@ final class DatabaseManager {
     /// Stage a changed password under a fresh account. Only the SQLite commit switches
     /// the active account. An aborted edit never overwrites the old credential.
     func persistRemoteSource(_ candidate: MediaSource, replacing previous: MediaSource?,
-                             password: String, scan: ScanSnapshot? = nil) throws -> MediaSource {
+                             password: String, scan: ScanSnapshot? = nil) throws -> (source: MediaSource, retiredIDs: [UUID]) {
         try Task.checkCancellation()
+        if let previous, !candidate.hasSameLocation(as: previous), scan?.skipped.isEmpty != true {
+            throw NSError(domain: "LuminaSource", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "新位置未能完整扫描，已保留原媒体库和连接设置"
+            ])
+        }
         var source = candidate
         let oldAccount = previous?.keychainAccount
         var staged: String?
@@ -594,10 +626,11 @@ final class DatabaseManager {
             staged = account
             source.keychainAccount = account
         }
+        var retiredIDs: [UUID] = []
         let committed: Bool
         if let scan {
             committed = upsertScannedItems(sourceId: source.id, items: scan.items, scannedAt: Date(),
-                                            saving: source, expected: previous, skipped: scan.skipped)
+                                            saving: source, expected: previous, skipped: scan.skipped) { retiredIDs = $0 }
         } else {
             committed = saveSource(source, expected: previous)
         }
@@ -608,7 +641,7 @@ final class DatabaseManager {
             ])
         }
         if let oldAccount, oldAccount != source.keychainAccount { discard(oldAccount) }
-        return source
+        return (source, retiredIDs)
     }
 
     private func saveSourceUnsafe(_ source: MediaSource) throws {
@@ -707,18 +740,22 @@ final class DatabaseManager {
             for p in subPaths {
                 try? fm.removeItem(atPath: p)
             }
-            for itemId in itemIds {
-                let subDir = subtitlesCacheDirectory.appendingPathComponent(itemId.uuidString, isDirectory: true)
-                try? fm.removeItem(at: subDir)
-                if isPrivate {
-                    let tmpSubDir = PrivateSpaceManager.shared.privateTempSubtitlesDirectory
-                        .appendingPathComponent(itemId.uuidString, isDirectory: true)
-                    try? fm.removeItem(at: tmpSubDir)
-                }
-            }
-
+            removeSubtitleDirectories(itemIds)
             vacuumDatabaseIfNeededUnsafe(force: false)
             return itemIds
+        }
+    }
+
+    private func removeSubtitleDirectories(_ itemIds: [UUID]) {
+        let fm = FileManager.default
+        for itemId in itemIds {
+            let subDir = subtitlesCacheDirectory.appendingPathComponent(itemId.uuidString, isDirectory: true)
+            try? fm.removeItem(at: subDir)
+            if isPrivate {
+                let tmpSubDir = PrivateSpaceManager.shared.privateTempSubtitlesDirectory
+                    .appendingPathComponent(itemId.uuidString, isDirectory: true)
+                try? fm.removeItem(at: tmpSubDir)
+            }
         }
     }
 
@@ -789,15 +826,7 @@ final class DatabaseManager {
             for p in removedSubPaths {
                 try? fm.removeItem(atPath: p)
             }
-            for id in ids {
-                let subDir = subtitlesCacheDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
-                try? fm.removeItem(at: subDir)
-                if isPrivate {
-                    let tmpSubDir = PrivateSpaceManager.shared.privateTempSubtitlesDirectory
-                        .appendingPathComponent(id.uuidString, isDirectory: true)
-                    try? fm.removeItem(at: tmpSubDir)
-                }
-            }
+            removeSubtitleDirectories(ids)
             return removedThumbs
         }
     }
@@ -868,12 +897,32 @@ final class DatabaseManager {
         queue.sync { fetchAllItemsUnsafe() }
     }
 
-    private func fetchAllItemsUnsafe() -> [MediaItem] {
+    func pendingItems(sourceId: UUID) -> [MediaItem] {
+        queue.sync { fetchAllItemsUnsafe(pendingSource: sourceId) }
+    }
+
+    func itemCount(sourceId: UUID) -> Int {
+        queue.sync {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            let sql = "SELECT count(*) FROM media_items WHERE source_id = ?"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+            bindText(stmt, 1, sourceId.uuidString)
+            return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int64(stmt, 0)) : 0
+        }
+    }
+
+    private func fetchAllItemsUnsafe(pendingSource: UUID? = nil, outdated: Bool = false) -> [MediaItem] {
         var results: [MediaItem] = []
-        let sql = "SELECT \(Self.itemSelectColumns) FROM media_items ORDER BY added_at DESC;"
+        var sql = "SELECT \(Self.itemSelectColumns) FROM media_items"
+        if outdated { sql += " WHERE scraper_version < ?" }
+        else if pendingSource != nil { sql += " WHERE source_id = ? AND probe_status = 'pending'" }
+        if !outdated { sql += " ORDER BY added_at DESC" }
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return results }
         defer { sqlite3_finalize(stmt) }
+        if outdated { sqlite3_bind_int(stmt, 1, Int32(AppVersions.scraperVersion)) }
+        else if let pendingSource { bindText(stmt, 1, pendingSource.uuidString) }
 
         while sqlite3_step(stmt) == SQLITE_ROW {
             if let item = decodeItem(stmt) {
@@ -883,19 +932,25 @@ final class DatabaseManager {
         return results
     }
 
-    func allReferencedThumbnailPaths() -> Set<String> {
+    /// A failed or interrupted read must never be interpreted as an empty library.
+    func allReferencedThumbnailPaths() -> Set<String>? {
         queue.sync {
-            var set: Set<String> = []
-            let sql = "SELECT thumbnail_path FROM media_items WHERE thumbnail_path IS NOT NULL;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return set }
-            defer { sqlite3_finalize(stmt) }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let path = columnText(stmt, 0) {
-                    set.insert(path)
-                }
+            guard let db, let file = sqlite3_db_filename(db, "main"), file.pointee != 0 else { return nil }
+            if isPrivate {
+                guard let privateGeneration, PrivateSpaceManager.shared.isSessionValid(generation: privateGeneration)
+                else { return nil }
             }
-            return set
+            var paths = Set<String>()
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            let sql = "SELECT thumbnail_path FROM media_items WHERE thumbnail_path IS NOT NULL;"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            while true {
+                let result = sqlite3_step(stmt)
+                if result == SQLITE_DONE { return paths }
+                guard result == SQLITE_ROW, let path = columnText(stmt, 0) else { return nil }
+                paths.insert(path)
+            }
         }
     }
 
@@ -915,10 +970,15 @@ final class DatabaseManager {
         }
     }
 
-    func clearAllThumbnailReferences() {
-        try? queue.sync {
-            try authorizedWrite {
-                execute("UPDATE media_items SET thumbnail_path = NULL, probe_status = 'pending', thumbnail_version = 0;")
+    @discardableResult
+    func clearAllThumbnailReferences() -> Bool {
+        queue.sync {
+            transactionUnsafe {
+                let sql = """
+                UPDATE media_items SET thumbnail_path = NULL, thumbnail_version = 0,
+                    probe_status = CASE WHEN probe_status = 'downloading' THEN 'downloading' ELSE 'pending' END
+                """
+                guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
             }
         }
     }
@@ -941,6 +1001,7 @@ final class DatabaseManager {
     }
 
     private func vacuumDatabaseIfNeededUnsafe(force: Bool) {
+        guard db != nil else { return }
         execute("PRAGMA wal_checkpoint(PASSIVE);")
         if !force {
             if scalarInt64Unsafe("PRAGMA auto_vacuum;") == 2 && scalarInt64Unsafe("PRAGMA freelist_count;") > 0 {
@@ -974,7 +1035,7 @@ final class DatabaseManager {
     @discardableResult
     func upgradeOutdatedScraperMetadata() -> Int {
         queue.sync {
-            let items = fetchAllItemsUnsafe().filter { $0.scraperVersion < AppVersions.scraperVersion }
+            let items = fetchAllItemsUnsafe(outdated: true)
             guard !items.isEmpty else { return 0 }
 
             let sourceTypes = Dictionary(uniqueKeysWithValues: fetchSourcesUnsafe().map { ($0.id, $0.contentType) })
@@ -1007,8 +1068,9 @@ final class DatabaseManager {
     func upsertScannedItems(sourceId: UUID, items: [MediaItem], scannedAt: Date? = nil,
                             saving source: MediaSource? = nil, expected: MediaSource? = nil,
                             skipped: Set<String> = [], forceRefresh: Bool = false,
-                            retryFailed: Bool = false) -> Bool {
+                            retryFailed: Bool = false, onReplaced: ([UUID]) -> Void = { _ in }) -> Bool {
         queue.sync {
+            var retiredIDs: [UUID] = []
             var obsoleteThumbnails: [String] = []
             let committed = transactionUnsafe {
                 try validateSourceUnsafe(expected, id: sourceId, editing: source != nil)
@@ -1016,7 +1078,9 @@ final class DatabaseManager {
                     guard source.id == sourceId else { throw CocoaError(.fileWriteUnknown) }
                     try saveSourceUnsafe(source)
                 }
+                let replacingRoot = source.map { expected?.hasSameLocation(as: $0) == false } ?? false
                 try reconcileUnsafe(sourceId: sourceId, items: items, skipped: skipped, obsoleteThumbnails: &obsoleteThumbnails,
+                                    replacingRoot: replacingRoot, retiredIDs: &retiredIDs,
                                     forceRefresh: forceRefresh, retryFailed: retryFailed)
                 if let scannedAt {
                     var stmt: OpaquePointer?
@@ -1033,13 +1097,17 @@ final class DatabaseManager {
             }
             if committed {
                 for path in obsoleteThumbnails { try? FileManager.default.removeItem(atPath: path) }
+                if !retiredIDs.isEmpty {
+                    removeSubtitleDirectories(retiredIDs)
+                    onReplaced(retiredIDs)
+                }
             }
             return committed
         }
     }
 
     private func reconcileUnsafe(sourceId: UUID, items: [MediaItem], skipped: Set<String>, obsoleteThumbnails: inout [String],
-                                 forceRefresh: Bool, retryFailed: Bool) throws {
+                                 replacingRoot: Bool, retiredIDs: inout [UUID], forceRefresh: Bool, retryFailed: Bool) throws {
         try Task.checkCancellation()
         let generation = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
         guard !isPrivate || generation != nil else { throw CocoaError(.fileWriteUnknown) }
@@ -1060,6 +1128,13 @@ final class DatabaseManager {
             existingMap[item.relativePath] = item
         }
 
+        // A different root is a new namespace. Remove its predecessor's index
+        // inside the transaction and keep the freshly scanned IDs, even for identical paths.
+        if replacingRoot {
+            retiredIDs = existingMap.values.map(\.id)
+            guard skipped.isEmpty, Set(retiredIDs).isDisjoint(with: items.map(\.id))
+            else { throw CocoaError(.fileWriteUnknown) }
+        }
         let incomingPaths = Set(items.map(\.relativePath))
         guard items.allSatisfy({ $0.sourceId == sourceId }) else { throw CocoaError(.fileWriteUnknown) }
         var stmt: OpaquePointer?
@@ -1067,7 +1142,7 @@ final class DatabaseManager {
         guard sqlite3_prepare_v2(db, "DELETE FROM media_items WHERE id = ?", -1, &stmt, nil) == SQLITE_OK else {
             throw CocoaError(.fileWriteUnknown)
         }
-        for (path, old) in existingMap where !incomingPaths.contains(path) {
+        for (path, old) in existingMap where replacingRoot || !incomingPaths.contains(path) {
             try Task.checkCancellation()
             if ScanSnapshot.protects(path, skipped: skipped) { continue }
             sqlite3_reset(stmt)
@@ -1081,14 +1156,13 @@ final class DatabaseManager {
         for var item in items {
             try Task.checkCancellation()
             let fp = MediaItem.makeFingerprint(size: item.fileSize, modifiedAt: item.modifiedAt)
-            if let old = existingMap[item.relativePath] {
+            if !replacingRoot, let old = existingMap[item.relativePath] {
                 let oldFp = old.fileFingerprint.isEmpty
                     ? MediaItem.makeFingerprint(size: old.fileSize, modifiedAt: old.modifiedAt)
                     : old.fileFingerprint
                 let unchanged = (oldFp == fp)
                 let thumbStillExists = old.thumbnailPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
                 let isMarkedDownloading = (item.probeStatus == .downloading)
-                if forceRefresh, let thumb = old.thumbnailPath { obsoleteThumbnails.append(thumb) }
                 let keepProbe = !forceRefresh && !isMarkedDownloading && unchanged && old.probeStatus == .done && thumbStillExists && old.thumbnailVersion >= AppVersions.thumbnailVersion
                 // Keep `.failed` terminal for unchanged files so broken/unsupported media does NOT get re-probed & rewritten on every scan!
                 let keepFailed = !forceRefresh && !retryFailed && !isMarkedDownloading && unchanged && old.probeStatus == .failed
@@ -1113,6 +1187,7 @@ final class DatabaseManager {
                 if metadataIdentical {
                     continue
                 }
+                if !keepProbe, let thumb = old.thumbnailPath { obsoleteThumbnails.append(thumb) }
                 item = MediaItem(
                     id: old.id,
                     sourceId: item.sourceId,
@@ -1163,79 +1238,43 @@ final class DatabaseManager {
         }
     }
 
-    func updateProbeResult(
-        itemId: UUID,
-        duration: Double,
-        width: Int,
-        height: Int,
-        videoCodec: String?,
-        audioCodec: String?,
-        frameRate: Double?,
-        hdrType: String?,
-        thumbnailPath: String?,
-        status: ProbeStatus,
-        needsTimelineFix: Bool = false,
-        timelineIssue: String? = nil,
-        capturedAt: Date? = nil,
-        cameraModel: String? = nil
-    ) {
-        try? queue.sync {
-            let sql = """
-            UPDATE media_items
-            SET duration = ?, width = ?, height = ?, video_codec = ?, audio_codec = ?,
-                frame_rate = ?, hdr_type = ?, thumbnail_path = ?, probe_status = ?, thumbnail_version = ?,
-                needs_timeline_fix = ?, timeline_issue = ?, captured_at = ?, camera_model = ?
-            WHERE id = ?;
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-            defer { sqlite3_finalize(stmt) }
-
-            sqlite3_bind_double(stmt, 1, duration)
-            sqlite3_bind_int(stmt, 2, Int32(width))
-            sqlite3_bind_int(stmt, 3, Int32(height))
-            bindOptionalText(stmt, 4, videoCodec)
-            bindOptionalText(stmt, 5, audioCodec)
-            if let fps = frameRate {
-                sqlite3_bind_double(stmt, 6, fps)
-            } else {
-                sqlite3_bind_null(stmt, 6)
-            }
-            bindOptionalText(stmt, 7, hdrType)
-            bindOptionalText(stmt, 8, thumbnailPath)
-            bindText(stmt, 9, status.rawValue)
-            sqlite3_bind_int(stmt, 10, Int32(status == .done ? AppVersions.thumbnailVersion : 0))
-            sqlite3_bind_int(stmt, 11, needsTimelineFix ? 1 : 0)
-            bindOptionalText(stmt, 12, try encOptPrivateOnly(timelineIssue))
-            if let capturedAt {
-                sqlite3_bind_double(stmt, 13, capturedAt.timeIntervalSince1970)
-            } else {
-                sqlite3_bind_null(stmt, 13)
-            }
-            bindOptionalText(stmt, 14, try encOptPrivateOnly(cameraModel))
-            bindText(stmt, 15, itemId.uuidString)
-            try authorizedWrite { try stepWrite(stmt) }
-        }
-    }
-
     /// Commits a batch of probe updates inside a single SQLite `BEGIN IMMEDIATE ... COMMIT` transaction
     /// to eliminate per-item WAL fsync write amplification during large library scans.
-    func batchUpdateProbeResults(_ updates: [ProbeUpdateBatchItem]) {
-        guard !updates.isEmpty else { return }
-        queue.sync {
-            _ = transactionUnsafe {
+    @discardableResult
+    func batchUpdateProbeResults(_ updates: [ProbeUpdateBatchItem]) -> Set<UUID>? {
+        guard !updates.isEmpty else { return [] }
+        return queue.sync {
+            var written = Set<UUID>()
+            let committed = transactionUnsafe {
+                try Task.checkCancellation()
                 let sql = """
                 UPDATE media_items
                 SET duration = ?, width = ?, height = ?, video_codec = ?, audio_codec = ?,
                     frame_rate = ?, hdr_type = ?, thumbnail_path = ?, probe_status = ?, thumbnail_version = ?,
                     needs_timeline_fix = ?, timeline_issue = ?, captured_at = ?, camera_model = ?
-                WHERE id = ?;
+                WHERE id = ? AND file_fingerprint = ?;
+                """
+                let failedSQL = """
+                UPDATE media_items SET probe_status = 'failed', thumbnail_version = 0
+                WHERE id = ? AND file_fingerprint = ?;
                 """
                 var stmt: OpaquePointer?
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
-                defer { sqlite3_finalize(stmt) }
-
+                var failure: OpaquePointer?
+                defer { sqlite3_finalize(stmt); sqlite3_finalize(failure) }
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+                      sqlite3_prepare_v2(db, failedSQL, -1, &failure, nil) == SQLITE_OK else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
                 for u in updates {
+                    try Task.checkCancellation()
+                    if u.status == .failed {
+                        sqlite3_reset(failure)
+                        bindText(failure, 1, u.itemId.uuidString)
+                        bindText(failure, 2, u.fingerprint)
+                        try stepWrite(failure)
+                        if sqlite3_changes(db) == 1 { written.insert(u.itemId) }
+                        continue
+                    }
                     sqlite3_reset(stmt)
                     sqlite3_clear_bindings(stmt)
                     sqlite3_bind_double(stmt, 1, u.duration)
@@ -1261,10 +1300,24 @@ final class DatabaseManager {
                     }
                     bindOptionalText(stmt, 14, try encOptPrivateOnly(u.cameraModel))
                     bindText(stmt, 15, u.itemId.uuidString)
+                    bindText(stmt, 16, u.fingerprint)
                     try stepWrite(stmt)
+                    if sqlite3_changes(db) == 1 { written.insert(u.itemId) }
                 }
                 sqlite3_reset(stmt)
             }
+            guard committed else { return nil }
+            // Covers have per-attempt UUIDs. Only retire old paths after a successful switch.
+            for update in updates where update.status != .failed {
+                let unused = written.contains(update.itemId) ? update.previousThumbnailPath : update.thumbnailPath
+                guard let unused, update.previousThumbnailPath != update.thumbnailPath else { continue }
+                let url = URL(fileURLWithPath: unused)
+                guard url.deletingLastPathComponent().standardizedFileURL.path == thumbnailsDirectory.standardizedFileURL.path,
+                      UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil,
+                      url.pathExtension == (isPrivate ? "enc" : "jpg") else { continue }
+                try? FileManager.default.removeItem(at: url)
+            }
+            return written
         }
     }
 
@@ -1281,17 +1334,20 @@ final class DatabaseManager {
         }
     }
 
-    func updateTimelineFix(itemId: UUID, needsFix: Bool, issue: String?) {
-        try? queue.sync {
-            let sql = "UPDATE media_items SET needs_timeline_fix = ?, timeline_issue = ? WHERE id = ?;"
+    @discardableResult
+    func updateTimelineFix(itemId: UUID, fingerprint: String, needsFix: Bool, issue: String?) -> Bool {
+        (try? queue.sync {
+            let sql = "UPDATE media_items SET needs_timeline_fix = ?, timeline_issue = ? WHERE id = ? AND file_fingerprint = ?;"
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_int(stmt, 1, needsFix ? 1 : 0)
             bindOptionalText(stmt, 2, try encOptPrivateOnly(issue))
             bindText(stmt, 3, itemId.uuidString)
+            bindText(stmt, 4, fingerprint)
             try authorizedWrite { try stepWrite(stmt) }
-        }
+            return sqlite3_changes(db) == 1
+        }) ?? false
     }
 
     // MARK: - Saved Subtitles
@@ -1346,40 +1402,31 @@ final class DatabaseManager {
         }
     }
 
-    func updatePlaybackProgress(itemId: UUID, position: Double, duration: Double?, isWatched: Bool, playedAt: Date) {
-        try? queue.sync {
+    @discardableResult
+    func updatePlaybackProgress(itemId: UUID, fingerprint: String, position: Double, duration: Double?,
+                                isWatched: Bool, playedAt: Date) -> Bool {
+        (try? queue.sync {
             let encrypted = try encodeEncryptedPlayback(position: position, isWatched: isWatched, lastPlayedAt: playedAt)
-            // Keep plaintext playback_position/is_watched/last_played_at zeroed on disk so third-party
-            // scanners reading lumina.sqlite cannot inspect watch history!
-            let sql: String
-            if let duration, duration > 1 {
-                sql = """
-                UPDATE media_items
-                SET playback_position = 0, is_watched = 0, last_played_at = NULL,
-                    encrypted_playback = ?, duration = ?
-                WHERE id = ?;
-                """
-            } else {
-                sql = """
-                UPDATE media_items
-                SET playback_position = 0, is_watched = 0, last_played_at = NULL,
-                    encrypted_playback = ?
-                WHERE id = ?;
-                """
-            }
+            let sql = """
+            UPDATE media_items
+            SET playback_position = 0, is_watched = 0, last_played_at = NULL,
+                encrypted_playback = ?, duration = COALESCE(?, duration)
+            WHERE id = ? AND file_fingerprint = ?;
+            """
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
             defer { sqlite3_finalize(stmt) }
-
             bindText(stmt, 1, encrypted)
-            if let duration, duration > 1 {
+            if let duration, duration.isFinite, duration > 1 {
                 sqlite3_bind_double(stmt, 2, duration)
-                bindText(stmt, 3, itemId.uuidString)
             } else {
-                bindText(stmt, 2, itemId.uuidString)
+                sqlite3_bind_null(stmt, 2)
             }
+            bindText(stmt, 3, itemId.uuidString)
+            bindText(stmt, 4, fingerprint)
             try authorizedWrite { try stepWrite(stmt) }
-        }
+            return sqlite3_changes(db) == 1
+        }) ?? false
     }
 
     private func encodeEncryptedPlayback(position: Double, isWatched: Bool, lastPlayedAt: Date?) throws -> String {
@@ -1643,5 +1690,40 @@ final class DatabaseManager {
         guard let ptr = sqlite3_column_blob(stmt, index) else { return nil }
         let len = Int(sqlite3_column_bytes(stmt, index))
         return Data(bytes: ptr, count: len)
+    }
+}
+
+/// nil means the transaction rolled back. A committed transaction can still miss
+/// a row if its media was removed while probing. Never retry a committed batch.
+struct ProbeWriteReport {
+    typealias Update = DatabaseManager.ProbeUpdateBatchItem
+    private(set) var saved = 0
+    private(set) var probeFailures = 0
+    private(set) var unsaved = 0
+    var skipped = 0
+    var failed: Int { probeFailures + unsaved + skipped }
+    var detail: String {
+        var message = "已保存 \(saved) 项"
+        if probeFailures > 0 { message += "，解析失败 \(probeFailures) 项" }
+        if skipped > 0 { message += "，跳过 \(skipped) 项" }
+        if unsaved > 0 { message += "，未写入 \(unsaved) 项" }
+        return message
+    }
+
+    mutating func record(_ batch: [Update], written: Set<UUID>) {
+        for update in batch {
+            if !written.contains(update.itemId) { unsaved += 1 }
+            else if update.status == .failed { probeFailures += 1 }
+            else { saved += 1 }
+        }
+    }
+
+    static func write(_ attempt: () throws -> Set<UUID>?) async throws -> Set<UUID> {
+        for delay in [0, 100, 300] {
+            if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
+            try Task.checkCancellation()
+            if let ids = try attempt() { return ids }
+        }
+        return []
     }
 }

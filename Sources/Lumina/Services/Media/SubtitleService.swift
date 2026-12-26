@@ -155,11 +155,19 @@ enum SubtitleService {
     }
 
     static func purgeItemCache(itemId: UUID) {
-        let suffix = itemId.uuidString
+        purgeItemCaches([itemId])
+    }
+
+    static func purgeItemCaches(_ ids: [UUID]) {
         cacheLock.lock()
-        diskSubtitleCache = diskSubtitleCache.filter { !$0.key.hasSuffix(suffix) }
-        memorySubtitleCache = memorySubtitleCache.filter { !$0.key.hasSuffix(suffix) }
-        cacheLock.unlock()
+        defer { cacheLock.unlock() }
+        for id in ids {
+            for prefix in ["pub:", "prv:"] {
+                let key = prefix + id.uuidString
+                diskSubtitleCache.removeValue(forKey: key)
+                memorySubtitleCache.removeValue(forKey: key)
+            }
+        }
     }
 
     private static func findRemoteSubtitleCandidates(item: MediaItem, access: RemoteSourceAccess) -> [SMBFileEntry] {

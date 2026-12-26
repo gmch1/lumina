@@ -222,6 +222,55 @@ enum RemoteSourceAccess: Sendable {
     case ftp(FTPConfig)
     case nfs(NFSConfig)
 
+    static func make(for source: MediaSource, passwordOverride: String?) -> RemoteSourceAccess? {
+        switch source.kind {
+        case .local:
+            guard let path = source.localPath else { return nil }
+            return .local(rootPath: path)
+        case .smb:
+            guard let host = source.smbHost, let share = source.smbShare else { return nil }
+            return .smb(SMBConfig(
+                host: host,
+                port: source.smbPort > 0 ? source.smbPort : 445,
+                share: share,
+                subpath: source.smbSubpath,
+                username: source.smbUsername,
+                password: passwordOverride
+            ))
+        case .webdav:
+            guard let host = source.smbHost else { return nil }
+            return .webdav(WebDAVConfig(
+                host: host,
+                port: source.smbPort > 0 ? source.smbPort : (source.useTLS ? 443 : 80),
+                subpath: source.smbSubpath,
+                username: source.smbUsername,
+                password: passwordOverride,
+                useTLS: source.useTLS,
+                allowInsecureTLS: source.allowInsecureTLS
+            ))
+        case .ftps, .ftp:
+            guard let host = source.smbHost else { return nil }
+            return .ftp(FTPConfig(
+                host: host,
+                port: source.smbPort > 0 ? source.smbPort : 21,
+                subpath: source.smbSubpath,
+                username: source.smbUsername,
+                password: passwordOverride,
+                useTLS: source.kind == .ftps || source.useTLS,
+                allowInsecureTLS: source.allowInsecureTLS
+            ))
+        case .nfs:
+            guard let host = source.smbHost else { return nil }
+            let exportPath = source.smbShare ?? "/"
+            return .nfs(NFSConfig(
+                host: host,
+                port: source.smbPort > 0 ? source.smbPort : 2049,
+                exportPath: exportPath,
+                subpath: source.smbSubpath
+            ))
+        }
+    }
+
     func testConnection() throws -> Int {
         switch self {
         case .local(let rootPath):

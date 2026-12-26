@@ -23,9 +23,9 @@ struct MediaFolderListing {
     let folders: [MediaFolderEntry]
     let files: [MediaItem]
 
-    static func build(items: [MediaItem], currentPath: String) -> MediaFolderListing {
+    static func build(items: [MediaItem], currentPath: String, sortedByPath: Bool = false) -> MediaFolderListing {
         let prefix = currentPath.isEmpty ? "" : (currentPath.hasSuffix("/") ? currentPath : "\(currentPath)/")
-        let sortedItems = items.sorted {
+        let sortedItems = sortedByPath ? items : items.sorted {
             $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending
         }
 
@@ -520,7 +520,7 @@ struct LibrarySourceView: View {
                         .padding(.horizontal, 28)
                     }
 
-                    let listing = MediaFolderListing.build(items: sourceItems, currentPath: currentFolderPath)
+                    let listing = MediaFolderListing.build(items: sourceItems, currentPath: currentFolderPath, sortedByPath: true)
 
                     if !listing.folders.isEmpty {
                         LazyVGrid(
