@@ -129,6 +129,9 @@ struct HomeMediaView: View {
             .padding(.bottom, 48)
         }
         .luminaOverlayScrollbar()
+        .onChange(of: sourceId) { _, _ in
+            currentFolderPath = ""
+        }
     }
 
     private struct SectionGroup {

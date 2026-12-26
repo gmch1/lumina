@@ -8,6 +8,8 @@ struct SeriesDetailView: View {
     let onInspect: (MediaItem) -> Void
 
     @State private var selectedSeason: Int = 1
+    @State private var confirmPlayIncomplete = false
+    @State private var pendingIncompleteEp: MediaItem?
 
     var body: some View {
         ScrollView {
@@ -54,22 +56,39 @@ struct SeriesDetailView: View {
 
                         HStack(spacing: 12) {
                             if let nextUp = series.nextUpEpisode {
-                                Button {
-                                    onPlay(nextUp, false)
-                                } label: {
+                                if nextUp.isTempDownloadFile {
                                     HStack(spacing: 8) {
-                                        Image(systemName: "play.fill")
-                                        let label = nextUp.displayEpisodeCode ?? ""
-                                        Text(nextUp.isInProgress ? "继续播放 \(label)" : "播放 \(label)")
+                                        Image(systemName: "arrow.down.circle")
+                                        Text("剧集下载中")
                                             .fontWeight(.semibold)
                                     }
-                                    .foregroundStyle(.black)
+                                    .foregroundStyle(.white.opacity(0.65))
                                     .padding(.horizontal, LuminaUI.Control.pillPadH)
                                     .padding(.vertical, LuminaUI.Control.pillPadV)
-                                    .background(.white, in: Capsule())
+                                    .background(.white.opacity(0.12), in: Capsule())
+                                } else {
+                                    Button {
+                                        if nextUp.isIncompleteDownload {
+                                            pendingIncompleteEp = nextUp
+                                            confirmPlayIncomplete = true
+                                        } else {
+                                            onPlay(nextUp, false)
+                                        }
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "play.fill")
+                                            let label = nextUp.displayEpisodeCode ?? ""
+                                            Text(nextUp.isInProgress ? "继续播放 \(label)" : "播放 \(label)")
+                                                .fontWeight(.semibold)
+                                        }
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, LuminaUI.Control.pillPadH)
+                                        .padding(.vertical, LuminaUI.Control.pillPadV)
+                                        .background(.white, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .pointingHandCursor()
                                 }
-                                .buttonStyle(.plain)
-                                .pointingHandCursor()
                             }
 
                             Button {
@@ -165,6 +184,19 @@ struct SeriesDetailView: View {
             if !seasons.isEmpty && !seasons.contains(selectedSeason) {
                 selectedSeason = seasons.first ?? 1
             }
+        }
+        .confirmationDialog(
+            "该剧集可能尚未下载完成",
+            isPresented: $confirmPlayIncomplete
+        ) {
+            Button("继续播放") {
+                if let ep = pendingIncompleteEp {
+                    onPlay(ep, false)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("该文件可能尚未下载完成，播放容易中断。下载完成后刷新即可。")
         }
     }
 }

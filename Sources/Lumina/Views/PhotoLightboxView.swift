@@ -13,6 +13,10 @@ struct PhotoLightboxView: View {
     @State private var fullImage: NSImage?
     @State private var isLoading = true
     @State private var zoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var dragBaseOffset: CGSize = .zero
+    @State private var isDraggingPan = false
+    @State private var pinchBaseZoom: CGFloat? = nil
     @State private var keyMonitor: Any?
 
     private var currentItem: MediaItem? {
@@ -25,19 +29,64 @@ struct PhotoLightboxView: View {
             Color.black.ignoresSafeArea()
 
             if let fullImage {
-                ScrollView([.horizontal, .vertical], showsIndicators: false) {
+                GeometryReader { geo in
                     Image(nsImage: fullImage)
                         .resizable()
                         .scaledToFit()
+                        .frame(width: geo.size.width, height: geo.size.height)
                         .scaleEffect(zoomScale)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .offset(panOffset)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture()
+                                .onChanged { val in
+                                    guard zoomScale > 1.01 else { return }
+                                    if !isDraggingPan {
+                                        isDraggingPan = true
+                                        dragBaseOffset = panOffset
+                                    }
+                                    let raw = CGSize(
+                                        width: dragBaseOffset.width + val.translation.width,
+                                        height: dragBaseOffset.height + val.translation.height
+                                    )
+                                    panOffset = clampedPanOffset(raw, in: geo.size, scale: zoomScale)
+                                }
+                                .onEnded { _ in
+                                    isDraggingPan = false
+                                }
+                        )
+                        .simultaneousGesture(
+                            MagnificationGesture()
+                                .onChanged { mag in
+                                    let base = pinchBaseZoom ?? zoomScale
+                                    if pinchBaseZoom == nil { pinchBaseZoom = zoomScale }
+                                    let next = min(4.0, max(1.0, base * mag))
+                                    zoomScale = next
+                                    panOffset = next <= 1.01 ? .zero : clampedPanOffset(panOffset, in: geo.size, scale: next)
+                                }
+                                .onEnded { _ in
+                                    pinchBaseZoom = nil
+                                    if zoomScale <= 1.02 {
+                                        withAnimation(.spring(response: 0.22)) {
+                                            zoomScale = 1.0
+                                            panOffset = .zero
+                                        }
+                                    }
+                                }
+                        )
                         .onTapGesture(count: 2) {
                             withAnimation(.spring(response: 0.25)) {
-                                zoomScale = zoomScale > 1.1 ? 1.0 : 2.2
+                                if zoomScale > 1.1 {
+                                    zoomScale = 1.0
+                                    panOffset = .zero
+                                } else {
+                                    zoomScale = 2.2
+                                }
                             }
                         }
                 }
                 .padding(.vertical, 64)
+                .clipped()
             } else if isLoading {
                 ProgressView()
                     .controlSize(.large)
@@ -122,7 +171,10 @@ struct PhotoLightboxView: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            withAnimation { zoomScale = max(1.0, zoomScale - 0.5) }
+                            withAnimation(.spring(response: 0.22)) {
+                                zoomScale = max(1.0, zoomScale - 0.5)
+                                if zoomScale <= 1.01 { panOffset = .zero }
+                            }
                         } label: {
                             Image(systemName: "minus.magnifyingglass")
                                 .frame(width: 32, height: 32)
@@ -131,8 +183,28 @@ struct PhotoLightboxView: View {
                         .buttonStyle(.plain)
                         .pointingHandCursor()
 
+                        if zoomScale > 1.02 {
+                            Button {
+                                withAnimation(.spring(response: 0.22)) {
+                                    zoomScale = 1.0
+                                    panOffset = .zero
+                                }
+                            } label: {
+                                Text("\(Int((zoomScale * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 32)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .pointingHandCursor()
+                            .help("点击还原 100%")
+                        }
+
                         Button {
-                            withAnimation { zoomScale = min(4.0, zoomScale + 0.5) }
+                            withAnimation(.spring(response: 0.22)) {
+                                zoomScale = min(4.0, zoomScale + 0.5)
+                            }
                         } label: {
                             Image(systemName: "plus.magnifyingglass")
                                 .frame(width: 32, height: 32)
@@ -168,6 +240,8 @@ struct PhotoLightboxView: View {
         }
         .task(id: currentItem?.id) {
             zoomScale = 1.0
+            panOffset = .zero
+            isDraggingPan = false
             await loadCurrentPhoto()
         }
         .onAppear { installKeyMonitor() }
@@ -181,7 +255,18 @@ struct PhotoLightboxView: View {
         let next = currentIndex + delta
         guard photos.indices.contains(next) else { return }
         zoomScale = 1.0
+        panOffset = .zero
+        isDraggingPan = false
         currentIndex = next
+    }
+
+    private func clampedPanOffset(_ proposed: CGSize, in containerSize: CGSize, scale: CGFloat) -> CGSize {
+        let maxX = max(0, containerSize.width * (scale - 1) / 2)
+        let maxY = max(0, containerSize.height * (scale - 1) / 2)
+        return CGSize(
+            width: min(maxX, max(-maxX, proposed.width)),
+            height: min(maxY, max(-maxY, proposed.height))
+        )
     }
 
     private func loadCurrentPhoto() async {

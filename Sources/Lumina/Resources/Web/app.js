@@ -454,16 +454,24 @@
         subfolderCount: subCount,
         downloadingCount: dlCount,
         coverUrl: firstCover,
-        singleItem
+        singleItem,
+        items: list
       };
     });
     return { folders, files };
   }
 
+  let renderedFolderMap = new Map();
+  let folderMenuTarget = null;
+
   function folderCardHTML(folder, scope) {
     const isAllDl = (folder.subfolderCount || 0) === 0 && folder.itemCount > 0 && (folder.downloadingCount || 0) >= folder.itemCount;
     const isPartialDl = (folder.downloadingCount || 0) > 0 && !isAllDl;
     const single = folder.singleItem || null;
+    const folderKey = `${scope}::${folder.path}`;
+    if (!single && scope !== 'allFoldersRoot' && folder.items?.length) {
+      renderedFolderMap.set(folderKey, { folder, scope });
+    }
 
     // Single-file folders (no subfolders) play directly on click!
     const dataAttrs = single
@@ -486,6 +494,12 @@
     const rightBadge = (single && single.formattedDuration)
       ? `<span class="dur-pill">${esc(single.formattedDuration)}</span>`
       : `<span class="dur-pill">${folder.itemCount} 项</span>`;
+
+    const moreBtn = single
+      ? `<button class="card-more-btn" type="button" data-more-id="${single.id}" title="更多操作" aria-label="更多操作"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>`
+      : (scope !== 'allFoldersRoot' && folder.items?.length
+          ? `<button class="card-more-btn" type="button" data-folder-more="${esc(folderKey)}" title="文件夹操作" aria-label="文件夹操作"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>`
+          : '');
 
     const playHover = (single && single.mediaKind !== 'photo' && !isAllDl)
       ? `<div class="play-hover"><div class="play-circle"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div></div>`
@@ -512,7 +526,7 @@
         <div class="card-thumb ${folder.coverUrl ? '' : 'img-ready'}">
           ${folder.coverUrl ? `<img src="${folder.coverUrl}" loading="lazy" alt="" onload="this.classList.add('loaded');this.parentElement.classList.add('img-ready')" onerror="this.parentElement.classList.add('img-ready')" />` : ''}
           <div class="card-vignette"></div>
-          <div class="card-top"><div style="display:flex;align-items:center;gap:5px;">${leftBadge}</div>${rightBadge}</div>
+          <div class="card-top"><div style="display:flex;align-items:center;gap:5px;">${leftBadge}</div><div style="display:flex;align-items:center;gap:5px;">${rightBadge}${moreBtn}</div></div>
           ${playHover}
         </div>
         <div class="card-title">${esc(titleText)}</div>
@@ -604,6 +618,7 @@
     const container = $('content');
     const lib = state.lib;
     if (!lib) return;
+    renderedFolderMap = new Map();
 
     if (state.search.trim()) {
       const q = state.search.trim().toLowerCase();
@@ -634,7 +649,8 @@
           renderMain();
         };
         const eps = s.episodes.filter(e => (e.seasonNumber || 1) === state.selectedSeason);
-        const nextEp = s.episodes.find(e => e.id === s.nextUpId) || s.episodes[0];
+        const readyEps = s.episodes.filter(e => !e.isDownloading);
+        const nextEp = (s.episodes.find(e => e.id === s.nextUpId && !e.isDownloading)) || readyEps[0] || s.episodes.find(e => e.id === s.nextUpId) || s.episodes[0];
         container.innerHTML = `
           <div class="hero" style="height:290px;">
             ${s.thumbUrl ? `<img src="${s.thumbUrl}" alt="" />` : ''}
@@ -918,7 +934,7 @@
     const isPhoto = item.mediaKind === 'photo';
     $('cmPlayStartBtn').style.display = (isPhoto || item.isTempDownload) ? 'none' : '';
     $('cmToggleWatchedBtn').style.display = isPhoto ? 'none' : '';
-    $('cmToggleWatchedBtn').textContent = item.isWatched ? '标记为未观看' : '标记为已观看';
+    $('cmToggleWatchedBtn').textContent = item.isWatched ? '标为未看' : '标为已看';
     $('cmDetailsBtn').style.display = isPhoto ? 'none' : '';
     menu.classList.add('open');
     const r = anchorEl.getBoundingClientRect();
@@ -965,7 +981,7 @@
       playBtn.disabled = !!item.isTempDownload;
       playBtn.textContent = item.isTempDownload ? '文件下载中' : (item.isInProgress ? '继续播放' : '立即播放');
     }
-    $('infoToggleWatchedBtn').textContent = item.isWatched ? '标记为未观看' : '标记为已观看';
+    $('infoToggleWatchedBtn').textContent = item.isWatched ? '标为未看' : '标为已看';
     $('infoModal').classList.add('open');
   }
   function closeInfoModal() {
@@ -1117,6 +1133,46 @@
     }
   }
 
+  function closeFolderMenu() {
+    $('folderMenu')?.classList.remove('open');
+    folderMenuTarget = null;
+  }
+
+  function openFolderMenu(entry, anchorEl) {
+    closeCardMenu();
+    folderMenuTarget = entry;
+    const menu = $('folderMenu');
+    if (!menu) return;
+    $('fmDeleteBtn').textContent = `删除文件夹内媒体 (${entry.folder.itemCount})...`;
+    menu.classList.add('open');
+    const r = anchorEl.getBoundingClientRect();
+    const mw = menu.offsetWidth || 176;
+    const mh = menu.offsetHeight || 84;
+    const left = Math.max(8, Math.min(window.innerWidth - mw - 8, r.right - mw));
+    const top = (r.bottom + mh + 8 > window.innerHeight) ? Math.max(8, r.top - mh - 6) : (r.bottom + 6);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+
+  $('fmOpenBtn').onclick = () => {
+    const t = folderMenuTarget;
+    closeFolderMenu();
+    if (!t) return;
+    const scope = t.scope;
+    const path = t.folder.path;
+    if (scope === 'homeMedia') state.homeMediaFolderPath = path;
+    else if (scope === 'movies') state.moviesFolderPath = path;
+    else if (scope === 'allFolders') state.foldersSubPath = path;
+    else state.sourceFolderPath = path;
+    renderMain();
+  };
+  $('fmDeleteBtn').onclick = () => {
+    const t = folderMenuTarget;
+    closeFolderMenu();
+    if (!t || !t.folder.items?.length) return;
+    openDeleteModal(t.folder.items, `删除「${t.folder.name}」中的全部媒体`);
+  };
+
   $('delCloseBtn').onclick = () => closeDeleteModal();
   $('delCancelBtn').onclick = () => closeDeleteModal();
   $('delConfirmBtn').onclick = confirmDeleteMedia;
@@ -1124,6 +1180,9 @@
   document.addEventListener('click', (e) => {
     if (!e.target.closest?.('#cardMenu') && !e.target.closest?.('[data-more-id]')) {
       closeCardMenu();
+    }
+    if (!e.target.closest?.('#folderMenu') && !e.target.closest?.('[data-folder-more]')) {
+      closeFolderMenu();
     }
     if (!e.target.closest?.('#sourceMenu') && !e.target.closest?.('[data-src-more]')) {
       closeSourceMenu();
@@ -1664,6 +1723,18 @@
   };
 
   function bindCards(root) {
+    root.querySelectorAll('[data-folder-more]').forEach(btn => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const entry = renderedFolderMap.get(btn.dataset.folderMore);
+        if (!entry) return;
+        if (folderMenuTarget && folderMenuTarget.folder.path === entry.folder.path && $('folderMenu').classList.contains('open')) {
+          closeFolderMenu();
+        } else {
+          openFolderMenu(entry, btn);
+        }
+      };
+    });
     root.querySelectorAll('[data-more-id]').forEach(btn => {
       btn.onclick = (e) => {
         e.stopPropagation();
@@ -1740,11 +1811,22 @@
     });
   }
 
-  // --- Photo Lightbox ---
+  // --- Photo Lightbox (with Prev/Next Album Navigation & Delete) ---
   let lightboxItem = null;
-  function openPhotoLightbox(item) {
+  let lightboxPhotos = [];
+  let lightboxIndex = 0;
+
+  function renderLightboxCurrent() {
+    if (!lightboxPhotos.length || lightboxIndex < 0 || lightboxIndex >= lightboxPhotos.length) {
+      closePhotoLightbox();
+      return;
+    }
+    const item = lightboxPhotos[lightboxIndex];
     lightboxItem = item;
     $('lightboxTitle').textContent = item.title;
+    $('lightboxCounter').textContent = lightboxPhotos.length > 1 ? `${lightboxIndex + 1} / ${lightboxPhotos.length}` : '';
+    $('lightboxPrevBtn')?.classList.toggle('hidden', lightboxIndex <= 0);
+    $('lightboxNextBtn')?.classList.toggle('hidden', lightboxIndex >= lightboxPhotos.length - 1);
     const img = $('lightboxImg');
     img.onerror = () => showToast('照片加载失败', true);
     img.src = state.isPrivate
@@ -1752,18 +1834,48 @@
       : `/api/photo/${item.id}`;
     $('lightbox').classList.add('open');
   }
-  $('closeLightboxBtn').onclick = () => {
+
+  function closePhotoLightbox() {
     lightboxItem = null;
-    $('lightbox').classList.remove('open');
-    $('lightboxImg').src = '';
-  };
+    lightboxPhotos = [];
+    lightboxIndex = 0;
+    $('lightbox')?.classList.remove('open');
+    if ($('lightboxImg')) $('lightboxImg').src = '';
+  }
+
+  function stepPhotoLightbox(delta) {
+    const next = lightboxIndex + delta;
+    if (next < 0 || next >= lightboxPhotos.length) return;
+    lightboxIndex = next;
+    renderLightboxCurrent();
+  }
+
+  function openPhotoLightbox(item) {
+    const allItems = state.lib?.allItems || [];
+    let pool = (state.nav === 'source' && state.sourceId)
+      ? allItems.filter(i => i.mediaKind === 'photo' && i.sourceId === state.sourceId)
+      : allItems.filter(i => i.mediaKind === 'photo');
+    if (!pool.some(p => p.id === item.id)) pool = [item];
+    lightboxPhotos = pool;
+    lightboxIndex = Math.max(0, pool.findIndex(p => p.id === item.id));
+    renderLightboxCurrent();
+  }
+
+  $('closeLightboxBtn').onclick = closePhotoLightbox;
+  $('lightboxPrevBtn').onclick = () => stepPhotoLightbox(-1);
+  $('lightboxNextBtn').onclick = () => stepPhotoLightbox(1);
   $('lightboxDeleteBtn').onclick = () => {
     const it = lightboxItem;
     if (!it) return;
-    openDeleteModal([it], `删除照片「${it.title}」`, () => {
-      lightboxItem = null;
-      $('lightbox').classList.remove('open');
-      $('lightboxImg').src = '';
+    openDeleteModal([it], `删除照片「${it.title}」`, (deletedIds) => {
+      const delSet = new Set(deletedIds);
+      lightboxPhotos = lightboxPhotos.filter(p => !delSet.has(p.id));
+      if (!lightboxPhotos.length) {
+        closePhotoLightbox();
+      } else {
+        lightboxIndex = Math.min(lightboxIndex, lightboxPhotos.length - 1);
+        renderLightboxCurrent();
+      }
     });
   };
 
@@ -1940,6 +2052,9 @@
     clearPendingDirectSeek();
     clearTimeout(seekDebounceTimer);
     clearTimeout(previewDebounceTimer);
+    clearTimeout(pendingVideoClickTimer);
+    pendingVideoClickTimer = null;
+    isHoveringWebHUD = false;
     pendingSeekTarget = null;
     clearPreviewObjectURLs();
     $('autoplayGate').classList.remove('show');
@@ -2089,20 +2204,39 @@
     }
   }
 
+  let isHoveringWebHUD = false;
+  document.querySelectorAll('.player-hud-top, .player-hud-bottom').forEach(el => {
+    el.addEventListener('mouseenter', () => {
+      isHoveringWebHUD = true;
+      clearTimeout(hudTimer);
+    });
+    el.addEventListener('mouseleave', () => {
+      isHoveringWebHUD = false;
+      revealHUD();
+    });
+  });
+
   function revealHUD() {
     $('playerStage').classList.remove('hud-hidden');
     clearTimeout(hudTimer);
     if (!videoEl.paused) {
       hudTimer = setTimeout(() => {
-        if (!videoEl.paused) $('playerStage').classList.add('hud-hidden');
+        const selectFocused = document.activeElement?.matches?.('.hud-select');
+        if (!videoEl.paused && !isHoveringWebHUD && !selectFocused) {
+          $('playerStage').classList.add('hud-hidden');
+        }
       }, 2800);
     }
   }
   $('playerStage').addEventListener('mousemove', revealHUD);
 
-  // Touch double-tap left/right +/-10s + desktop click play/pause & dblclick fullscreen
+  // Touch: single tap on hidden HUD reveals HUD without pausing; double-tap left/right +/-10s.
+  // Desktop: 210ms debounced single click play/pause so dblclick fullscreen never flashes pause!
   let lastTouchTapTime = 0;
   let lastTouchTapSide = '';
+  let suppressNextVideoClickUntil = 0;
+  let pendingVideoClickTimer = null;
+
   videoEl.addEventListener('touchend', (e) => {
     if (e.changedTouches.length !== 1) return;
     const now = Date.now();
@@ -2113,6 +2247,7 @@
     if (now - lastTouchTapTime < 280 && side === lastTouchTapSide && (side === 'left' || side === 'right')) {
       e.preventDefault();
       lastTouchTapTime = 0;
+      suppressNextVideoClickUntil = now + 450;
       const base = pendingSeekTarget !== null ? pendingSeekTarget : effectiveCurrentTime();
       if (side === 'left') seekSmart(Math.max(0, base - 10), '快退 10 秒');
       else seekSmart(base + 10, '快进 10 秒');
@@ -2121,13 +2256,29 @@
     }
     lastTouchTapTime = now;
     lastTouchTapSide = side;
+    if ($('playerStage').classList.contains('hud-hidden')) {
+      e.preventDefault();
+      suppressNextVideoClickUntil = now + 450;
+      revealHUD();
+    }
   }, { passive: false });
 
   videoEl.addEventListener('click', () => {
-    videoEl.paused ? videoEl.play() : videoEl.pause();
-    revealHUD();
+    if (Date.now() < suppressNextVideoClickUntil) return;
+    clearTimeout(pendingVideoClickTimer);
+    pendingVideoClickTimer = setTimeout(() => {
+      pendingVideoClickTimer = null;
+      const willPause = !videoEl.paused;
+      videoEl.paused ? videoEl.play() : videoEl.pause();
+      showWebOSD(willPause ? '已暂停' : '继续播放');
+      revealHUD();
+    }, 210);
   });
-  videoEl.addEventListener('dblclick', () => $('fsBtn').click());
+  videoEl.addEventListener('dblclick', () => {
+    clearTimeout(pendingVideoClickTimer);
+    pendingVideoClickTimer = null;
+    $('fsBtn').click();
+  });
 
   videoEl.addEventListener('playing', () => {
     $('autoplayGate').classList.remove('show');
@@ -2617,13 +2768,12 @@
       $('playerOverlay').classList.remove('open');
       state.playingItem = null;
     }
-    lightboxItem = null;
-    $('lightbox').classList.remove('open');
-    $('lightboxImg').src = '';
+    closePhotoLightbox();
     closeConsolePopover();
     closeInfoModal();
     closeDeleteModal(true);
     closeCardMenu();
+    closeFolderMenu();
     closeSourceMenu();
     addSrcState.busy = false;
     $('addSourceModal')?.classList.remove('open');
@@ -2657,6 +2807,13 @@
   $('privateKeyBtn').onclick = openPinModal;
   $('privateLockBtn').onclick = lockPrivateSpace;
   $('pinCloseBtn').onclick = closePinModal;
+  $('pinModal').onclick = (e) => { if (e.target === $('pinModal')) closePinModal(); };
+  $('addSourceModal')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target?.tagName === 'INPUT' && e.target.type !== 'checkbox') {
+      e.preventDefault();
+      $('asSubmitBtn')?.click();
+    }
+  });
   $('pinPad').querySelectorAll('[data-digit]').forEach(btn => {
     btn.onclick = () => appendPinDigit(btn.dataset.digit);
   });
@@ -2697,11 +2854,11 @@
       if ($('addSourceModal')?.classList.contains('open')) { closeAddSourceModal(); return; }
       if ($('infoModal')?.classList.contains('open')) { closeInfoModal(); return; }
       if ($('cardMenu')?.classList.contains('open')) { closeCardMenu(); return; }
+      if ($('folderMenu')?.classList.contains('open')) { closeFolderMenu(); return; }
       if ($('sourceMenu')?.classList.contains('open')) { closeSourceMenu(); return; }
       if (consoleOpen) { closeConsolePopover(); return; }
       if ($('lightbox')?.classList.contains('open')) {
-        $('lightbox').classList.remove('open');
-        $('lightboxImg').src = '';
+        closePhotoLightbox();
         return;
       }
       if ($('playerOverlay').classList.contains('open')) {
@@ -2712,11 +2869,30 @@
     }
     const tag = (document.activeElement?.tagName || '').toUpperCase();
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if ($('lightbox')?.classList.contains('open')) {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); stepPhotoLightbox(-1); return; }
+      if (e.key === 'ArrowRight') { e.preventDefault(); stepPhotoLightbox(1); return; }
+      return;
+    }
     if (!$('playerOverlay').classList.contains('open')) return;
     if (e.code === 'Space') { e.preventDefault(); $('playPauseBtn').click(); }
     else if (e.code === 'ArrowLeft') $('back10Btn').click();
     else if (e.code === 'ArrowRight') $('fwd10Btn').click();
-    else if (e.key === 'f' || e.key === 'F') $('fsBtn').click();
+    else if (e.code === 'ArrowUp') {
+      e.preventDefault();
+      videoEl.muted = false;
+      videoEl.volume = Math.min(1, Number((videoEl.volume + 0.1).toFixed(2)));
+      $('volSlider').value = String(videoEl.volume);
+      $('muteBtn').innerHTML = ICON_VOL;
+      showWebOSD(`音量 ${Math.round(videoEl.volume * 100)}%`);
+    } else if (e.code === 'ArrowDown') {
+      e.preventDefault();
+      videoEl.volume = Math.max(0, Number((videoEl.volume - 0.1).toFixed(2)));
+      videoEl.muted = videoEl.volume === 0;
+      $('volSlider').value = String(videoEl.volume);
+      $('muteBtn').innerHTML = videoEl.muted ? ICON_MUTE : ICON_VOL;
+      showWebOSD(videoEl.muted ? '已静音' : `音量 ${Math.round(videoEl.volume * 100)}%`);
+    } else if (e.key === 'f' || e.key === 'F') $('fsBtn').click();
     else if (e.key === 'm' || e.key === 'M') $('muteBtn').click();
   });
 

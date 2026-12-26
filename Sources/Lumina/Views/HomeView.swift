@@ -10,6 +10,9 @@ struct HomeView: View {
     let onInspect: (MediaItem) -> Void
     let onOpenSeries: (SeriesGroup) -> Void
 
+    @State private var confirmHeroIncomplete = false
+    @State private var pendingHeroPlay: (item: MediaItem, fromStart: Bool)?
+
     var body: some View {
         if library.sources.isEmpty {
             onboardingView
@@ -130,28 +133,59 @@ struct HomeView: View {
                 }
 
                 HStack(spacing: 12) {
-                    Button {
-                        onPlay(item, false)
-                    } label: {
+                    if item.isTempDownloadFile {
                         HStack(spacing: 8) {
-                            Image(systemName: "play.fill")
-                            Text(item.isInProgress ? "继续播放" : "立即播放")
+                            Image(systemName: "arrow.down.circle")
+                            Text("文件下载中")
                                 .fontWeight(.semibold)
                         }
-                        .foregroundStyle(.black)
+                        .foregroundStyle(.white.opacity(0.65))
                         .padding(.horizontal, LuminaUI.Control.pillPadH)
                         .padding(.vertical, LuminaUI.Control.pillPadV)
-                        .background(.white, in: Capsule())
+                        .background(.white.opacity(0.12), in: Capsule())
+                    } else {
+                        Button {
+                            triggerHeroPlay(item, fromStart: false)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "play.fill")
+                                Text(item.isInProgress ? "继续播放" : "立即播放")
+                                    .fontWeight(.semibold)
+                            }
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, LuminaUI.Control.pillPadH)
+                            .padding(.vertical, LuminaUI.Control.pillPadV)
+                            .background(.white, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .pointingHandCursor()
+
+                        if item.isInProgress {
+                            Button {
+                                triggerHeroPlay(item, fromStart: true)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.counterclockwise")
+                                    Text("从头播放")
+                                        .fontWeight(.medium)
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, LuminaUI.Control.secondaryPillPadH)
+                                .padding(.vertical, LuminaUI.Control.secondaryPillPadV)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .pointingHandCursor()
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .pointingHandCursor()
 
                     Button {
                         onInspect(item)
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "info.circle")
-                            Text("影片详情")
+                            Text("媒体详情")
                                 .fontWeight(.medium)
                         }
                         .foregroundStyle(.white)
@@ -174,6 +208,49 @@ struct HomeView: View {
                 .stroke(.white.opacity(0.14), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.55), radius: 26, y: 12)
+        .contextMenu {
+            if !item.isTempDownloadFile {
+                Button(item.isInProgress ? "继续播放" : "立即播放", systemImage: "play.fill") {
+                    triggerHeroPlay(item, fromStart: false)
+                }
+                if item.isInProgress {
+                    Button("从头播放", systemImage: "arrow.counterclockwise") {
+                        triggerHeroPlay(item, fromStart: true)
+                    }
+                }
+            }
+            Button("媒体详情", systemImage: "info.circle") { onInspect(item) }
+            Divider()
+            Button(item.isWatched ? "标为未看" : "标为已看", systemImage: item.isWatched ? "eye.slash" : "checkmark.circle") {
+                library.toggleWatched(item: item)
+            }
+            Divider()
+            Button("删除文件...", systemImage: "trash", role: .destructive) {
+                library.requestDeleteMedia(items: [item])
+            }
+        }
+        .confirmationDialog(
+            "该视频可能尚未下载完成",
+            isPresented: $confirmHeroIncomplete
+        ) {
+            Button("继续播放") {
+                if let p = pendingHeroPlay {
+                    onPlay(p.item, p.fromStart)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("该文件可能尚未下载完成，播放容易中断。下载完成后刷新即可。")
+        }
+    }
+
+    private func triggerHeroPlay(_ item: MediaItem, fromStart: Bool) {
+        if item.isIncompleteDownload {
+            pendingHeroPlay = (item, fromStart)
+            confirmHeroIncomplete = true
+        } else {
+            onPlay(item, fromStart)
+        }
     }
 
     // MARK: - My Media (Multi-Library Category Shelf)

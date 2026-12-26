@@ -38,6 +38,7 @@ struct SubtitleSearchSheet: View {
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
+                .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 22)
             .padding(.top, 20)

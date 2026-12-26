@@ -589,6 +589,13 @@ struct LibrarySourceView: View {
                     .contentShape(Rectangle())
                     .pointingHandCursor()
                     .onTapGesture { onOpenPhoto(item, allPhotos) }
+                    .contextMenu {
+                        Button("查看原图", systemImage: "photo") { onOpenPhoto(item, allPhotos) }
+                        Divider()
+                        Button("删除照片...", systemImage: "trash", role: .destructive) {
+                            library.requestDeleteMedia(items: [item], title: "删除照片「\(item.title)」")
+                        }
+                    }
                 } else {
                     MediaCardView(
                         item: item,
@@ -864,6 +871,13 @@ struct AllFoldersBrowseView: View {
                                     .contentShape(Rectangle())
                                     .pointingHandCursor()
                                     .onTapGesture { onOpenPhoto(item, photos) }
+                                    .contextMenu {
+                                        Button("查看原图", systemImage: "photo") { onOpenPhoto(item, photos) }
+                                        Divider()
+                                        Button("删除照片...", systemImage: "trash", role: .destructive) {
+                                            library.requestDeleteMedia(items: [item], title: "删除照片「\(item.title)」")
+                                        }
+                                    }
                                 } else {
                                     MediaCardView(
                                         item: item,

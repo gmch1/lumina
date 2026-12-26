@@ -29,6 +29,7 @@ struct PlayerStatsHUD: View {
                         .foregroundStyle(.white.opacity(0.75))
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
                 .help("复制诊断信息")
 
                 Button(action: onClose) {
@@ -37,6 +38,7 @@ struct PlayerStatsHUD: View {
                         .foregroundStyle(.white.opacity(0.75))
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
                 .help("关闭 (I)")
             }
 

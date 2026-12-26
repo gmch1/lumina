@@ -192,6 +192,7 @@ struct DeleteMediaSheet: View {
                     }
                     .buttonStyle(.plain)
                     .pointingHandCursor()
+                    .keyboardShortcut(.cancelAction)
                 } else {
                     Button {
                         dismiss()
@@ -205,6 +206,7 @@ struct DeleteMediaSheet: View {
                     }
                     .buttonStyle(.plain)
                     .pointingHandCursor()
+                    .keyboardShortcut(.cancelAction)
                     .disabled(isDeleting)
 
                     Button {

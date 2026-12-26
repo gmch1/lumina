@@ -17,6 +17,7 @@ struct MainContentView: View {
 
     @State private var selection: SidebarDestination? = .home
     @State private var searchText = ""
+    @FocusState private var isSearchFocused: Bool
     @State private var showAddSourceSheet = false
     @State private var editingSource: MediaSource?
     @State private var showSettingsSheet = false
@@ -238,7 +239,7 @@ struct MainContentView: View {
             .listRowSeparator(.hidden)
 
             Section("浏览") {
-                sidebarRow("立即观看", icon: "play.tv")
+                sidebarRow("首页", icon: "play.tv")
                     .tag(SidebarDestination.home)
                 sidebarRow("电影", icon: "film")
                     .tag(SidebarDestination.movies)
@@ -376,10 +377,11 @@ struct MainContentView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField("搜索影片、剧集、文件名...", text: $searchText)
+                TextField("搜索影片、剧集、文件名... (⌘F)", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.callout)
-                    .frame(minWidth: 140, idealWidth: 195, maxWidth: 210)
+                    .focused($isSearchFocused)
+                    .frame(minWidth: 150, idealWidth: 205, maxWidth: 220)
                 if !searchText.isEmpty {
                     Button {
                         searchText = ""
@@ -395,7 +397,17 @@ struct MainContentView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 0.8))
+            .overlay(Capsule().stroke(isSearchFocused ? Color.white.opacity(0.32) : Color.white.opacity(0.12), lineWidth: 0.8))
+            .background(
+                Button("") {
+                    if activePlaybackItem == nil && activePhotoLightbox == nil {
+                        isSearchFocused = true
+                    }
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+            )
 
             // Subtle LAN Remote Access indicator pill with instant QR code popover (normal space only)
             if remoteServer.isRunning && !library.isPrivateMode {

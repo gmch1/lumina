@@ -58,6 +58,7 @@ struct MediaDetailView: View {
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
+                .keyboardShortcut(.cancelAction)
             }
 
             // Actions & technical metadata

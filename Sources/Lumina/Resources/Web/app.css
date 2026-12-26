@@ -1307,7 +1307,7 @@
     backdrop-filter: blur(22px);
     -webkit-backdrop-filter: blur(22px);
     z-index: 400;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(5, 1fr);
     align-items: center;
   }
   .app.private-mode .mobile-nav {
@@ -1916,3 +1916,28 @@
     max-height: 110px;
     overflow-y: auto;
   }
+  .lightbox-nav-btn {
+    position: fixed;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    border: 1px solid rgba(255,255,255,0.18);
+    background: rgba(20, 24, 34, 0.72);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    color: #fff;
+    font-size: 26px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    z-index: 10;
+    transition: background 0.15s ease, transform 0.15s ease;
+  }
+  .lightbox-nav-btn:hover { background: rgba(255,255,255,0.22); }
+  .lightbox-nav-btn.prev { left: 20px; }
+  .lightbox-nav-btn.next { right: 20px; }
+  .lightbox-nav-btn.hidden { display: none; }

@@ -33,13 +33,15 @@ struct SeriesGroup: Identifiable, Hashable {
     }
 
     var nextUpEpisode: MediaItem? {
-        if let inProgress = episodes
+        let ready = episodes.filter { !$0.isIncompleteDownload }
+        let pool = ready.isEmpty ? episodes : ready
+        if let inProgress = pool
             .filter({ $0.isInProgress })
             .sorted(by: { ($0.lastPlayedAt ?? .distantPast) > ($1.lastPlayedAt ?? .distantPast) })
             .first {
             return inProgress
         }
-        let ordered = episodes.sorted {
+        let ordered = pool.sorted {
             ($0.seasonNumber ?? 1, $0.episodeNumber ?? 0, $0.fileName) <
             ($1.seasonNumber ?? 1, $1.episodeNumber ?? 0, $1.fileName)
         }

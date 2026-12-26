@@ -47,6 +47,9 @@ struct PlayerOverlayView: View {
     @State private var upNextCountdown: Int?
     @State private var upNextTimer: Timer?
     @State private var upNextDismissed = false
+    @State private var isHoveringTopHUD = false
+    @State private var isHoveringBottomHUD = false
+    @State private var pendingSingleTapWork: DispatchWorkItem?
     @State private var keyMonitor: Any?
     @State private var mouseMonitor: Any?
 
@@ -60,11 +63,21 @@ struct PlayerOverlayView: View {
             MPVVideoView(controller: player)
                 .ignoresSafeArea()
                 .onTapGesture(count: 2) {
+                    pendingSingleTapWork?.cancel()
+                    pendingSingleTapWork = nil
                     toggleFullscreen()
                 }
                 .onTapGesture(count: 1) {
-                    player.togglePlayPause()
-                    revealHUD()
+                    pendingSingleTapWork?.cancel()
+                    let work = DispatchWorkItem { [self] in
+                        pendingSingleTapWork = nil
+                        let willPause = player.isPlaying
+                        player.togglePlayPause()
+                        showOSD(willPause ? "已暂停" : "继续播放")
+                        revealHUD()
+                    }
+                    pendingSingleTapWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.21, execute: work)
                 }
                 .contextMenu {
                     Button {
@@ -315,8 +328,24 @@ struct PlayerOverlayView: View {
             if showHUD {
                 VStack {
                     topHUD
+                        .onHover { hovering in
+                            isHoveringTopHUD = hovering
+                            if hovering {
+                                hideHUDWorkItem?.cancel()
+                            } else {
+                                revealHUD()
+                            }
+                        }
                     Spacer()
                     bottomHUD
+                        .onHover { hovering in
+                            isHoveringBottomHUD = hovering
+                            if hovering {
+                                hideHUDWorkItem?.cancel()
+                            } else {
+                                revealHUD()
+                            }
+                        }
                 }
                 .transition(.opacity.animation(.easeInOut(duration: 0.2)))
             }
@@ -383,6 +412,8 @@ struct PlayerOverlayView: View {
         }
         .onDisappear {
             cancelUpNext()
+            pendingSingleTapWork?.cancel()
+            pendingSingleTapWork = nil
             debouncedSeekWorkItem?.cancel()
             hoverPreviewWorkItem?.cancel()
             NSCursor.setHiddenUntilMouseMoves(false)
@@ -409,6 +440,7 @@ struct PlayerOverlayView: View {
                 .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.8))
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
@@ -1294,7 +1326,12 @@ struct PlayerOverlayView: View {
         }
         hideHUDWorkItem?.cancel()
         let work = DispatchWorkItem { [self] in
-            if player.isPlaying && !isDraggingScrubber {
+            if player.isPlaying
+                && !isDraggingScrubber
+                && !isHoveringTopHUD
+                && !isHoveringBottomHUD
+                && hoverScrubRatio == nil
+                && !showSubtitleSearchSheet {
                 withAnimation(.easeIn(duration: 0.3)) {
                     showHUD = false
                 }
@@ -1307,8 +1344,12 @@ struct PlayerOverlayView: View {
 
     private func installMonitors() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // Never hijack keystrokes while typing in a text field or while a modal sheet (e.g. Subtitle Search) is open.
+            // Never hijack keystrokes while typing in a text field, when system modifiers (⌘/⌃/⌥) are held,
+            // or while a modal sheet (e.g. Subtitle Search) is open.
             if showSubtitleSearchSheet { return event }
+            if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+                return event
+            }
             if let keyWin = NSApp.keyWindow {
                 if !keyWin.sheets.isEmpty { return event }
                 if keyWin.firstResponder is NSTextView { return event }
@@ -1318,7 +1359,8 @@ struct PlayerOverlayView: View {
                 let willPause = player.isPlaying
                 player.togglePlayPause()
                 showOSD(willPause ? "已暂停" : "继续播放")
-                if willPause { revealHUD() }
+                // Always re-arm auto-hide timer if HUD is visible so Space-resume never leaves HUD stuck!
+                if willPause || showHUD { revealHUD() }
                 return nil
             case 123: // Left arrow
                 let delta: Double = event.modifierFlags.contains(.shift) ? -30 : -5

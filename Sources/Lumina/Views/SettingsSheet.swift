@@ -100,6 +100,7 @@ struct SettingsSheet: View {
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
+                .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 24)
             .padding(.top, 20)
@@ -603,9 +604,7 @@ struct SettingsSheet: View {
                         buttonTitle: "清理",
                         prominent: true
                     ) {
-                        library.clearActivePlaybackHistory()
-                        refreshStats()
-                        feedbackMessage = "已清理隐私空间观看进度"
+                        confirmClearHistory = true
                     }
 
                     actionRow(
