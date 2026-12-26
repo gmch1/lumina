@@ -273,6 +273,8 @@ final class RemoteWebServer: ObservableObject {
                 self?.handleIncomingConnection(connection)
             }
 
+            // Pre-sync requested port before starting listener so requests arriving before `.ready` MainActor hop pass Host validation
+            apiState.setAddresses(lanAddresses, activePort: port)
             newListener.start(queue: listenerQueue)
             self.listener = newListener
         } catch {
@@ -618,6 +620,116 @@ final class RemoteWebServer: ObservableObject {
         return nil
     }
 
+    /// Validates the HTTP `Host` header against local/LAN/private IPv4 & `.local` hosts to stop DNS rebinding attacks
+    /// while remaining completely transparent (zero-login) for legitimate LAN devices.
+    nonisolated internal static func isAllowedHostHeader(
+        _ hostHeader: String?,
+        activePort: UInt16,
+        lanAddresses: [LocalIPv4Address]
+    ) -> Bool {
+        guard let raw = hostHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        let lower = raw.lowercased()
+        // Parse host and optional :port (IPv4/hostname only)
+        let host: String
+        let port: UInt16
+        if let colonIdx = lower.lastIndex(of: ":"), !lower.contains("]") {
+            let portStr = String(lower[lower.index(after: colonIdx)...])
+            guard let parsedPort = UInt16(portStr) else { return false }
+            host = String(lower[..<colonIdx])
+            port = parsedPort
+        } else {
+            host = lower
+            port = 80
+        }
+        guard !host.isEmpty else { return false }
+        if activePort > 0 && port != activePort { return false }
+        if host == "localhost" || host == "127.0.0.1" { return true }
+        if lanAddresses.contains(where: { $0.ip.lowercased() == host }) { return true }
+        if host.hasSuffix(".local"), host.count > 6,
+           host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == ".") }) {
+            return true
+        }
+        return isPrivateIPv4Literal(host)
+    }
+
+    nonisolated private static func isPrivateIPv4Literal(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        var octets: [UInt8] = []
+        octets.reserveCapacity(4)
+        for p in parts {
+            guard !p.isEmpty, p.allSatisfy(\.isNumber), let v = UInt8(p) else { return false }
+            octets.append(v)
+        }
+        let a = octets[0], b = octets[1]
+        if a == 10 { return true }                                  // 10.0.0.0/8
+        if a == 127 { return true }                                 // 127.0.0.0/8
+        if a == 172 && (16...31).contains(b) { return true }        // 172.16.0.0/12
+        if a == 192 && b == 168 { return true }                     // 192.168.0.0/16
+        if a == 169 && b == 254 { return true }                     // 169.254.0.0/16 link-local
+        if a == 100 && (64...127).contains(b) { return true }       // 100.64.0.0/10 CGNAT / Tailscale
+        return false
+    }
+
+    /// Blocks cross-site CSRF on state-changing requests (`POST`, `DELETE`, `PUT`, `PATCH`)
+    /// by checking `Sec-Fetch-Site` and ensuring `Origin` (or `Referer` if `Origin` is absent) matches `Host`.
+    nonisolated internal static func isSameOriginMutation(
+        method: String,
+        hostHeader: String?,
+        originHeader: String?,
+        refererHeader: String?,
+        secFetchSiteHeader: String? = nil
+    ) -> Bool {
+        let upper = method.uppercased()
+        guard upper == "POST" || upper == "DELETE" || upper == "PUT" || upper == "PATCH" else {
+            return true
+        }
+        if let sfs = secFetchSiteHeader?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           sfs == "cross-site" {
+            return false
+        }
+        guard let hostRaw = hostHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !hostRaw.isEmpty else {
+            return false
+        }
+        let (expectedHost, expectedPort) = parseHostPort(hostRaw, defaultPort: 80)
+        guard !expectedHost.isEmpty else { return false }
+
+        if let origin = originHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !origin.isEmpty {
+            if origin.lowercased() == "null" { return false }
+            guard let url = URL(string: origin),
+                  let scheme = url.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  let originHost = url.host?.lowercased() else {
+                return false
+            }
+            let originPort = url.port ?? (scheme == "https" ? 443 : 80)
+            return originHost == expectedHost && originPort == expectedPort
+        }
+
+        if let referer = refererHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !referer.isEmpty {
+            guard let url = URL(string: referer),
+                  let scheme = url.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  let refHost = url.host?.lowercased() else {
+                return false
+            }
+            let refPort = url.port ?? (scheme == "https" ? 443 : 80)
+            return refHost == expectedHost && refPort == expectedPort
+        }
+        return true
+    }
+
+    nonisolated private static func parseHostPort(_ raw: String, defaultPort: Int) -> (String, Int) {
+        let lower = raw.lowercased()
+        if let colon = lower.lastIndex(of: ":"), !lower.contains("]") {
+            let p = Int(lower[lower.index(after: colon)...]) ?? defaultPort
+            return (String(lower[..<colon]), p)
+        }
+        return (lower, defaultPort)
+    }
+
     // MARK: - Router
 
     nonisolated private func dispatchHTTPRequest(headerText: String, body: Data, connection: NWConnection, queue: DispatchQueue) {
@@ -638,15 +750,35 @@ final class RemoteWebServer: ObservableObject {
         let path = comps?.path ?? rawTarget.components(separatedBy: "?").first ?? "/"
         let queryItems = comps?.queryItems ?? []
 
+        // Transparent LAN security: block DNS rebinding via Host validation & block cross-site CSRF on mutations
+        let hostHeader = parseHeader(headerText, name: "host")
+        let originHeader = parseHeader(headerText, name: "origin")
+        let refererHeader = parseHeader(headerText, name: "referer")
+        let secFetchSiteHeader = parseHeader(headerText, name: "sec-fetch-site")
+        let cfgSnap = apiState.infoConfigSnapshot()
+        guard Self.isAllowedHostHeader(hostHeader, activePort: cfgSnap.activePort, lanAddresses: cfgSnap.lanAddresses) else {
+            sendPlain(connection, status: "403 Forbidden", body: "Forbidden Host")
+            return
+        }
+
         if method == "OPTIONS" {
-            // RFC 9110 §8.6: 204 No Content must not include Content-Length
+            // Reject cross-origin preflights cleanly without exposing wildcard ACAO
+            guard Self.isSameOriginMutation(method: "POST", hostHeader: hostHeader, originHeader: originHeader, refererHeader: refererHeader, secFetchSiteHeader: secFetchSiteHeader) else {
+                sendPlain(connection, status: "403 Forbidden", body: "Cross-origin requests are not allowed")
+                return
+            }
             let session = httpSessionRegistry.lookup(for: connection)
             let keepAlive = session?.shouldKeepAlive ?? false
-            var resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Range, X-Lumina-Private-Token\r\n"
+            var resp = "HTTP/1.1 204 No Content\r\n"
             resp += keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n\r\n" : "Connection: close\r\n\r\n"
             connection.send(content: Data(resp.utf8), completion: .contentProcessed { [weak self] error in
                 self?.finishFixedLengthResponse(connection, session: keepAlive ? session : nil, error: error)
             })
+            return
+        }
+
+        guard Self.isSameOriginMutation(method: method, hostHeader: hostHeader, originHeader: originHeader, refererHeader: refererHeader, secFetchSiteHeader: secFetchSiteHeader) else {
+            sendJSON(connection, status: "403 Forbidden", payload: ["error": "已拦截跨站请求（仅允许同源局域网页面操作）"])
             return
         }
 
@@ -1176,7 +1308,7 @@ final class RemoteWebServer: ObservableObject {
                 let allSources = db.fetchSources()
                 Task.detached(priority: .utility) {
                     for src in allSources {
-                        await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: force)
+                        await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: force, retryFailed: true)
                     }
                 }
             }
@@ -1239,16 +1371,21 @@ final class RemoteWebServer: ObservableObject {
                 return
             }
             let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
-            let force = (segments[2] == "scrape") ? ((json["force"] as? Bool) ?? false) : false
+            let isScrapeAction = (segments[2] == "scrape")
+            let force = isScrapeAction ? ((json["force"] as? Bool) ?? false) : false
             let handledByActiveLibrary = await MainActor.run { () -> Bool in
                 if let library, library.isPrivateMode == isPriv {
-                    library.scrapeSource(src, forceRefresh: force)
+                    if isScrapeAction {
+                        library.scrapeSource(src, forceRefresh: force)
+                    } else {
+                        library.rescanAll()
+                    }
                     return true
                 }
                 return false
             }
             if !handledByActiveLibrary {
-                Task.detached(priority: .utility) { await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: force) }
+                Task.detached(priority: .utility) { await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: force, retryFailed: isScrapeAction) }
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
@@ -2117,102 +2254,86 @@ final class RemoteWebServer: ObservableObject {
             return ""
         }()
 
-        if kind == .local {
-            let rawPath = ((json["localPath"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let expandedPath = (rawPath as NSString).expandingTildeInPath
-            var isDir: ObjCBool = false
-            guard !expandedPath.isEmpty,
-                  FileManager.default.fileExists(atPath: expandedPath, isDirectory: &isDir),
-                  isDir.boolValue else {
-                sendJSON(connection, status: "400 Bad Request", payload: ["error": "Mac 上不存在该目录，请检查完整路径（例如 /Users/你的用户名/Movies）"])
-                return
-            }
-            let displayName = customName.isEmpty ? URL(fileURLWithPath: expandedPath).lastPathComponent : customName
-            candidate = MediaSource(
-                id: sourceId,
-                name: displayName,
-                kind: .local,
-                contentType: contentType,
-                localPath: expandedPath,
-                lastScannedAt: existingSource?.lastScannedAt
-            )
-        } else {
-            let cleanHost = ((json["host"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanHost.isEmpty else {
-                sendJSON(connection, status: "400 Bad Request", payload: ["error": "请填写主机 / IP 地址"])
-                return
-            }
-
-            let useTLS: Bool
-            if kind == .ftps {
-                useTLS = true
-            } else if kind == .webdav {
-                useTLS = (json["useTLS"] as? Bool) ?? true
-            } else {
-                useTLS = false
-            }
-            let allowInsecureTLS = (json["allowInsecureTLS"] as? Bool) ?? true
-
-            let defaultPort = (kind == .webdav) ? (useTLS ? 5006 : 5005) : kind.defaultPort
-            let parsedPort = (json["port"] as? Int) ?? Int((json["port"] as? String) ?? "") ?? defaultPort
-            let effectivePort = parsedPort > 0 ? parsedPort : defaultPort
-
-            var cleanShareOrExport = ((json["shareOrExport"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            var cleanSubpath = ((json["subpath"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
-
-            if kind == .smb {
-                let parts = cleanShareOrExport
-                    .replacingOccurrences(of: "\\", with: "/")
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-                    .split(separator: "/", omittingEmptySubsequences: true)
-                    .map(String.init)
-                guard let first = parts.first else {
-                    sendJSON(connection, status: "400 Bad Request", payload: ["error": "请填写 NAS 的 SMB 共享文件夹名（如 download）"])
-                    return
-                }
-                cleanShareOrExport = first
-                let extraSub = parts.dropFirst().joined(separator: "/")
-                if !extraSub.isEmpty {
-                    cleanSubpath = cleanSubpath.isEmpty ? extraSub : "\(extraSub)/\(cleanSubpath)"
-                }
-            } else if kind == .nfs {
-                guard !cleanShareOrExport.isEmpty else {
-                    sendJSON(connection, status: "400 Bad Request", payload: ["error": "请填写 NFS 导出路径（如 /volume1/video）"])
-                    return
-                }
-                if !cleanShareOrExport.hasPrefix("/") {
-                    cleanShareOrExport = "/\(cleanShareOrExport)"
-                }
-                if cleanShareOrExport.count > 1 && cleanShareOrExport.hasSuffix("/") {
-                    cleanShareOrExport.removeLast()
-                }
-            }
-
-            let cleanUser = ((json["username"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let keychainAccount = existingSource?.keychainAccount ?? "\(kind.rawValue)-\(sourceId.uuidString)"
-            let displayName: String = {
-                if !customName.isEmpty { return customName }
-                if !cleanSubpath.isEmpty { return cleanSubpath.split(separator: "/").last.map(String.init) ?? cleanHost }
-                if !cleanShareOrExport.isEmpty { return cleanShareOrExport.split(separator: "/").last.map(String.init) ?? cleanHost }
-                return "\(kind.shortBadge) (\(cleanHost))"
-            }()
-
-            candidate = MediaSource(
-                id: sourceId,
-                name: displayName,
-                kind: kind,
-                contentType: contentType,
-                smbHost: cleanHost,
-                smbPort: effectivePort,
-                smbShare: cleanShareOrExport.isEmpty ? nil : cleanShareOrExport,
-                smbSubpath: cleanSubpath,
-                smbUsername: cleanUser.isEmpty ? nil : cleanUser,
-                keychainAccount: (kind == .nfs || effectivePassword.isEmpty) ? nil : keychainAccount,
-                useTLS: useTLS,
-                allowInsecureTLS: allowInsecureTLS,
-                lastScannedAt: existingSource?.lastScannedAt
-            )
+        if kind == .local || existingSource?.kind == .local {
+            sendJSON(connection, status: "403 Forbidden", payload: ["error": "出于安全考虑，Mac 本地目录仅支持在 Mac 端应用中管理"])
+            return
         }
+
+        let cleanHost = ((json["host"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty else {
+            sendJSON(connection, status: "400 Bad Request", payload: ["error": "请填写主机 / IP 地址"])
+            return
+        }
+
+        let useTLS: Bool
+        if kind == .ftps {
+            useTLS = true
+        } else if kind == .webdav {
+            useTLS = (json["useTLS"] as? Bool) ?? true
+        } else {
+            useTLS = false
+        }
+        let allowInsecureTLS = (json["allowInsecureTLS"] as? Bool) ?? true
+
+        let defaultPort = (kind == .webdav) ? (useTLS ? 5006 : 5005) : kind.defaultPort
+        let parsedPort = (json["port"] as? Int) ?? Int((json["port"] as? String) ?? "") ?? defaultPort
+        let effectivePort = parsedPort > 0 ? parsedPort : defaultPort
+
+        var cleanShareOrExport = ((json["shareOrExport"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleanSubpath = ((json["subpath"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
+
+        if kind == .smb {
+            let parts = cleanShareOrExport
+                .replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                .split(separator: "/", omittingEmptySubsequences: true)
+                .map(String.init)
+            guard let first = parts.first else {
+                sendJSON(connection, status: "400 Bad Request", payload: ["error": "请填写 NAS 的 SMB 共享文件夹名（如 download）"])
+                return
+            }
+            cleanShareOrExport = first
+            let extraSub = parts.dropFirst().joined(separator: "/")
+            if !extraSub.isEmpty {
+                cleanSubpath = cleanSubpath.isEmpty ? extraSub : "\(extraSub)/\(cleanSubpath)"
+            }
+        } else if kind == .nfs {
+            guard !cleanShareOrExport.isEmpty else {
+                sendJSON(connection, status: "400 Bad Request", payload: ["error": "请填写 NFS 导出路径（如 /volume1/video）"])
+                return
+            }
+            if !cleanShareOrExport.hasPrefix("/") {
+                cleanShareOrExport = "/\(cleanShareOrExport)"
+            }
+            if cleanShareOrExport.count > 1 && cleanShareOrExport.hasSuffix("/") {
+                cleanShareOrExport.removeLast()
+            }
+        }
+
+        let cleanUser = ((json["username"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let keychainAccount = existingSource?.keychainAccount ?? "\(kind.rawValue)-\(sourceId.uuidString)"
+        let displayName: String = {
+            if !customName.isEmpty { return customName }
+            if !cleanSubpath.isEmpty { return cleanSubpath.split(separator: "/").last.map(String.init) ?? cleanHost }
+            if !cleanShareOrExport.isEmpty { return cleanShareOrExport.split(separator: "/").last.map(String.init) ?? cleanHost }
+            return "\(kind.shortBadge) (\(cleanHost))"
+        }()
+
+        candidate = MediaSource(
+            id: sourceId,
+            name: displayName,
+            kind: kind,
+            contentType: contentType,
+            smbHost: cleanHost,
+            smbPort: effectivePort,
+            smbShare: cleanShareOrExport.isEmpty ? nil : cleanShareOrExport,
+            smbSubpath: cleanSubpath,
+            smbUsername: cleanUser.isEmpty ? nil : cleanUser,
+            keychainAccount: (kind == .nfs || effectivePassword.isEmpty) ? nil : keychainAccount,
+            useTLS: useTLS,
+            allowInsecureTLS: allowInsecureTLS,
+            lastScannedAt: existingSource?.lastScannedAt
+        )
 
         // Build access with the effective password and test connectivity first
         let testAccess: RemoteSourceAccess? = {
@@ -2314,7 +2435,7 @@ final class RemoteWebServer: ObservableObject {
         }
     }
 
-    nonisolated private func scanAndProbeHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool, forceRefresh: Bool = false) async {
+    nonisolated private func scanAndProbeHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool, forceRefresh: Bool = false, retryFailed: Bool = false) async {
         if forceRefresh {
             db.resetProbeCache(sourceId: source.id)
             WebThumbnailByteCache.shared.clear(isPrivate: isPriv)
@@ -2323,6 +2444,9 @@ final class RemoteWebServer: ObservableObject {
             } else {
                 ThumbnailMemoryCache.shared.clear()
             }
+            invalidateSnapshotCache(isPrivate: isPriv)
+        } else if retryFailed {
+            db.resetFailedProbeStatus(sourceId: source.id)
             invalidateSnapshotCache(isPrivate: isPriv)
         }
         guard let access = buildRemoteAccess(for: source, isPrivate: isPriv) else { return }
@@ -2428,6 +2552,26 @@ final class RemoteWebServer: ObservableObject {
                 }
             }
 
+            var pendingBatch: [DatabaseManager.ProbeUpdateBatchItem] = []
+            var lastFlushAt = CFAbsoluteTimeGetCurrent()
+
+            func flushHeadlessBatch(force: Bool) {
+                let now = CFAbsoluteTimeGetCurrent()
+                guard force || pendingBatch.count >= 8 || (now - lastFlushAt >= 1.2 && !pendingBatch.isEmpty) else {
+                    return
+                }
+                guard !pendingBatch.isEmpty else { return }
+                guard isSpaceStillValid() else {
+                    pendingBatch.removeAll()
+                    return
+                }
+                let batch = pendingBatch
+                pendingBatch.removeAll(keepingCapacity: true)
+                lastFlushAt = now
+                db.batchUpdateProbeResults(batch)
+                invalidateSnapshotCache(isPrivate: isPriv)
+            }
+
             for _ in 0..<min(maxConcurrency, workItems.count) {
                 enqueueNext()
             }
@@ -2439,16 +2583,14 @@ final class RemoteWebServer: ObservableObject {
                 }
                 done += 1
                 if let result {
-                    if isSpaceStillValid() {
-                        db.updateProbeResult(
-                            itemId: item.id, duration: result.duration, width: result.width, height: result.height,
-                            videoCodec: result.videoCodec, audioCodec: result.audioCodec, frameRate: result.frameRate,
-                            hdrType: result.hdrType, thumbnailPath: result.thumbnailPath,
-                            status: result.isIncompleteDownload ? .downloading : .done,
-                            needsTimelineFix: result.needsTimelineFix, timelineIssue: result.timelineIssue,
-                            capturedAt: result.capturedAt, cameraModel: result.cameraModel
-                        )
-                    }
+                    pendingBatch.append(DatabaseManager.ProbeUpdateBatchItem(
+                        itemId: item.id, duration: result.duration, width: result.width, height: result.height,
+                        videoCodec: result.videoCodec, audioCodec: result.audioCodec, frameRate: result.frameRate,
+                        hdrType: result.hdrType, thumbnailPath: result.thumbnailPath,
+                        status: result.isIncompleteDownload ? .downloading : .done,
+                        needsTimelineFix: result.needsTimelineFix, timelineIssue: result.timelineIssue,
+                        capturedAt: result.capturedAt, cameraModel: result.cameraModel
+                    ))
                     if let tp = result.thumbnailPath {
                         if isPriv {
                             PrivateThumbnailCache.shared.remove(forPath: tp)
@@ -2456,10 +2598,18 @@ final class RemoteWebServer: ObservableObject {
                             ThumbnailMemoryCache.shared.remove(for: tp)
                         }
                     }
-                    invalidateSnapshotCache(isPrivate: isPriv)
                 } else {
                     failed += 1
+                    pendingBatch.append(DatabaseManager.ProbeUpdateBatchItem(
+                        itemId: item.id, duration: item.duration, width: item.width, height: item.height,
+                        videoCodec: item.videoCodec, audioCodec: item.audioCodec, frameRate: item.frameRate,
+                        hdrType: item.hdrType, thumbnailPath: item.thumbnailPath,
+                        status: .failed,
+                        needsTimelineFix: item.needsTimelineFix, timelineIssue: item.timelineIssue,
+                        capturedAt: item.capturedAt, cameraModel: item.cameraModel
+                    ))
                 }
+                flushHeadlessBatch(force: false)
                 let doneSnap = done
                 let failedSnap = failed
                 await MainActor.run {
@@ -2469,6 +2619,7 @@ final class RemoteWebServer: ObservableObject {
                 }
                 enqueueNext()
             }
+            flushHeadlessBatch(force: true)
         }
 
         let finalDone = done
@@ -2560,7 +2711,6 @@ final class RemoteWebServer: ObservableObject {
                 "kindRaw": src.kind.rawValue,
                 "contentType": src.contentType.rawValue,
                 "contentTypeLabel": src.contentType.label,
-                "localPath": src.localPath ?? "",
                 "host": src.smbHost ?? "",
                 "port": src.smbPort,
                 "share": src.smbShare ?? "",
@@ -3107,7 +3257,7 @@ final class RemoteWebServer: ObservableObject {
     nonisolated private func sendNotModified(_ connection: NWConnection, etag: String, cacheControl: String) {
         let session = httpSessionRegistry.lookup(for: connection)
         let keepAlive = session?.shouldKeepAlive ?? false
-        var resp = "HTTP/1.1 304 Not Modified\r\nETag: \(etag)\r\nCache-Control: \(cacheControl)\r\nVary: Accept-Encoding\r\nAccess-Control-Allow-Origin: *\r\n"
+        var resp = "HTTP/1.1 304 Not Modified\r\nETag: \(etag)\r\nCache-Control: \(cacheControl)\r\nVary: Accept-Encoding\r\n"
         resp += keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n\r\n" : "Connection: close\r\n\r\n"
         connection.send(content: Data(resp.utf8), completion: .contentProcessed { [weak self] error in
             self?.finishFixedLengthResponse(connection, session: keepAlive ? session : nil, error: error)
@@ -3142,7 +3292,6 @@ final class RemoteWebServer: ObservableObject {
         var header = "HTTP/1.1 \(status)\r\n"
         header += "Content-Type: \(contentType)\r\n"
         header += "Content-Length: \(bodyToSend.count)\r\n"
-        header += "Access-Control-Allow-Origin: *\r\n"
         header += encodingHeader
         header += extraHeaders
         header += keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n\r\n" : "Connection: close\r\n\r\n"
@@ -3350,7 +3499,9 @@ private final class RemoteAPIStateStore: @unchecked Sendable {
     private var _lanAddresses: [LocalIPv4Address] = []
     private let cachedHostName: String
 
-    private var privateSessionTokens: Set<String> = []
+    private var privateSessionTokens: [String: Date] = [:]
+    private static let privateTokenTTL: TimeInterval = 24 * 3600
+    private static let maxPrivateTokens = 32
     private var webPrivateDatabase: DatabaseManager?
     private var cachedNormalSnapshot: (version: Int64, snap: RemoteWebServer.NormalLibrarySnapshot)?
     private var cachedPrivateSnapshot: (version: Int64, snap: RemoteWebServer.NormalLibrarySnapshot)?
@@ -3400,38 +3551,76 @@ private final class RemoteAPIStateStore: @unchecked Sendable {
         return (cachedHostName, _activePort, _allowWebPrivateAccess, _lanAddresses)
     }
 
+    @discardableResult
+    private func pruneExpiredTokensUnsafe(now: Date = Date()) -> DatabaseManager? {
+        let cutoff = now.addingTimeInterval(-Self.privateTokenTTL)
+        let hadTokens = !privateSessionTokens.isEmpty
+        privateSessionTokens = privateSessionTokens.filter { $0.value >= cutoff }
+        if hadTokens && privateSessionTokens.isEmpty {
+            cachedPrivateSnapshot = nil
+            cachedPrivateLibraryJSON = nil
+            let db = webPrivateDatabase
+            webPrivateDatabase = nil
+            return db
+        }
+        return nil
+    }
+
     func insertPrivateToken(_ token: String) {
+        let now = Date()
         lock.lock()
-        privateSessionTokens.insert(token)
+        let expiredDB = pruneExpiredTokensUnsafe(now: now)
+        if privateSessionTokens.count >= Self.maxPrivateTokens,
+           let oldestKey = privateSessionTokens.min(by: { $0.value < $1.value })?.key {
+            privateSessionTokens.removeValue(forKey: oldestKey)
+        }
+        privateSessionTokens[token] = now
         lock.unlock()
+        expiredDB?.close()
     }
 
     var hasPrivateTokens: Bool {
         lock.lock()
-        defer { lock.unlock() }
-        return !privateSessionTokens.isEmpty
+        let expiredDB = pruneExpiredTokensUnsafe()
+        let result = !privateSessionTokens.isEmpty
+        lock.unlock()
+        expiredDB?.close()
+        return result
     }
 
     func isValidPrivateToken(_ token: String) -> Bool {
+        let now = Date()
         lock.lock()
-        defer { lock.unlock() }
-        return _allowWebPrivateAccess && privateSessionTokens.contains(token)
+        guard _allowWebPrivateAccess else {
+            lock.unlock()
+            return false
+        }
+        let expiredDB = pruneExpiredTokensUnsafe(now: now)
+        let valid = privateSessionTokens[token] != nil
+        if valid {
+            // Sliding idle expiration refresh
+            privateSessionTokens[token] = now
+        }
+        lock.unlock()
+        expiredDB?.close()
+        return valid
     }
 
     func removePrivateToken(_ token: String?) -> (isEmpty: Bool, dbToClose: DatabaseManager?) {
         lock.lock()
         defer { lock.unlock() }
         if let token {
-            privateSessionTokens.remove(token)
+            privateSessionTokens.removeValue(forKey: token)
         }
+        let expiredDB = pruneExpiredTokensUnsafe()
         if privateSessionTokens.isEmpty {
             cachedPrivateSnapshot = nil
             cachedPrivateLibraryJSON = nil
-            let db = webPrivateDatabase
+            let db = webPrivateDatabase ?? expiredDB
             webPrivateDatabase = nil
             return (true, db)
         }
-        return (false, nil)
+        return (false, expiredDB)
     }
 
     func revokeAllPrivateSessions() -> DatabaseManager? {
@@ -3568,7 +3757,7 @@ private final class RemoteAPIStateStore: @unchecked Sendable {
         if isPrivate {
             guard let gen = privateGen, let tok = token,
                   PrivateSpaceManager.shared.isSessionValid(generation: gen),
-                  privateSessionTokens.contains(tok) else {
+                  privateSessionTokens[tok] != nil else {
                 return
             }
             cachedPrivateLibraryJSON = (version, tok, data, gzip)

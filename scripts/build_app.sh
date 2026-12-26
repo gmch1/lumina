@@ -8,7 +8,7 @@ fi
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-CONFIG="${1:-debug}"
+CONFIG="${1:-release}"
 echo "==> Building Lumina ($CONFIG, arm64)..."
 swift build -c "$CONFIG" --arch arm64
 

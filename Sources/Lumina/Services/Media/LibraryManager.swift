@@ -68,7 +68,7 @@ final class LibraryManager: ObservableObject {
         restoreLocalBookmarks()
         // Silently prune orphan thumbnails in the background without blocking startup (zero disk writes if clean)
         Task.detached(priority: .background) {
-            StorageManager.pruneOrphansAndOptimize(clearSubtitles: false, compactIfClean: false)
+            StorageManager.pruneOrphansAndOptimize(clearSubtitles: false, compactIfClean: false, minOrphanAgeSeconds: 600)
         }
         // Only probes items that are still pending or missing a cached thumbnail
         startBackgroundProbing()
@@ -595,7 +595,35 @@ final class LibraryManager: ObservableObject {
 
         let workOutcome = await Task.detached(priority: .userInitiated) { () -> (deleted: [UUID], failures: [MediaDeleteFailure]) in
             var succeeded: [UUID] = []
+            var pendingDBDeleteItems: [MediaItem] = []
             var failures: [MediaDeleteFailure] = []
+            // In Private Space commit immediately per deleted file so a mid-batch auto-lock can never leave ghost rows
+            let batchLimit = capturedPrivate ? 1 : 16
+
+            func flushDeletedBatchToDB() {
+                guard !pendingDBDeleteItems.isEmpty else { return }
+                guard privateGen == nil || PrivateSpaceManager.shared.isSessionValid(generation: privateGen!) else {
+                    for dropped in pendingDBDeleteItems {
+                        failures.append(MediaDeleteFailure(id: dropped.id, title: dropped.title, reason: "隐私空间已锁定"))
+                    }
+                    pendingDBDeleteItems.removeAll()
+                    return
+                }
+                let batchIds = pendingDBDeleteItems.map(\.id)
+                pendingDBDeleteItems.removeAll(keepingCapacity: true)
+                let removedThumbs = targetDB.deleteItems(ids: batchIds)
+                for id in batchIds {
+                    SubtitleService.purgeItemCache(itemId: id)
+                }
+                for tp in removedThumbs {
+                    if capturedPrivate {
+                        PrivateThumbnailCache.shared.remove(forPath: tp)
+                    } else {
+                        ThumbnailMemoryCache.shared.remove(for: tp)
+                    }
+                }
+                succeeded.append(contentsOf: batchIds)
+            }
 
             for item in itemsToDelete {
                 if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
@@ -608,25 +636,15 @@ final class LibraryManager: ObservableObject {
                 }
                 do {
                     try access.deleteFile(relativePath: item.relativePath, isPrivate: capturedPrivate)
-                    // Immediately remove from SQLite & caches while session is valid to avoid ghost DB rows on mid-batch lock
-                    if privateGen == nil || PrivateSpaceManager.shared.isSessionValid(generation: privateGen!) {
-                        let removedThumbs = targetDB.deleteItems(ids: [item.id])
-                        SubtitleService.purgeItemCache(itemId: item.id)
-                        for tp in removedThumbs {
-                            if capturedPrivate {
-                                PrivateThumbnailCache.shared.remove(forPath: tp)
-                            } else {
-                                ThumbnailMemoryCache.shared.remove(for: tp)
-                            }
-                        }
-                        succeeded.append(item.id)
-                    } else {
-                        failures.append(MediaDeleteFailure(id: item.id, title: item.title, reason: "隐私空间已锁定"))
+                    pendingDBDeleteItems.append(item)
+                    if pendingDBDeleteItems.count >= batchLimit {
+                        flushDeletedBatchToDB()
                     }
                 } catch {
                     failures.append(MediaDeleteFailure(id: item.id, title: item.title, reason: error.localizedDescription))
                 }
             }
+            flushDeletedBatchToDB()
             return (succeeded, failures)
         }.value
 
@@ -704,6 +722,12 @@ final class LibraryManager: ObservableObject {
                 PrivateThumbnailCache.shared.clear()
             } else {
                 ThumbnailMemoryCache.shared.clear()
+            }
+            reloadFromDatabase()
+        } else if kind == .scrape {
+            // Manual "一键刮削" retries previously `.failed` items without wiping healthy `.done` thumbnails!
+            for src in targetSources {
+                activeDatabase.resetFailedProbeStatus(sourceId: src.id)
             }
             reloadFromDatabase()
         }
@@ -932,7 +956,8 @@ final class LibraryManager: ObservableObject {
             let pending: [MediaItem] = await Task.detached(priority: .utility) {
                 let fm = FileManager.default
                 return snapshotItems.filter { item in
-                    if item.probeStatus == .downloading { return false }
+                    // Skip downloading and previously failed items (failed only retries when file fingerprint changes or user clicks manual scrape)
+                    if item.probeStatus == .downloading || item.probeStatus == .failed { return false }
                     if item.probeStatus == .pending || item.thumbnailVersion < AppVersions.thumbnailVersion {
                         return true
                     }
@@ -1337,21 +1362,50 @@ final class LibraryManager: ObservableObject {
 
     // MARK: - Playback Progress & Episode Queue
 
-    func savePlaybackProgress(itemId: UUID, position: Double, duration: Double) {
+    /// Dedicated serial queue for async playback progress writes so earlier 25s heartbeats can never
+    /// race and overwrite a newer seek/close write in SQLite.
+    private let progressWriteQueue = DispatchQueue(label: "com.lumina.library.progressWrite", qos: .utility)
+
+    func savePlaybackProgress(
+        itemId: UUID,
+        position: Double,
+        duration: Double,
+        refreshShelves: Bool = false,
+        synchronousDB: Bool = false
+    ) {
         let watched = duration > 10 && (position / duration) >= 0.94
         let storedPos = watched ? 0 : position
-        activeDatabase.updatePlaybackProgress(
-            itemId: itemId,
-            position: storedPos,
-            duration: duration > 1 ? duration : nil,
-            isWatched: watched,
-            playedAt: Date()
-        )
-        if let idx = items.firstIndex(where: { $0.id == itemId }) {
+        let now = Date()
+        let targetDB = activeDatabase
+        let capturedPrivate = isPrivateMode
+        let privateGen: UInt64? = capturedPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+        if capturedPrivate && privateGen == nil { return }
+
+        let writeDB: @Sendable () -> Void = {
+            if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                return
+            }
+            targetDB.updatePlaybackProgress(
+                itemId: itemId,
+                position: storedPos,
+                duration: duration > 1 ? duration : nil,
+                isWatched: watched,
+                playedAt: now
+            )
+        }
+        if synchronousDB {
+            progressWriteQueue.sync(execute: writeDB)
+        } else {
+            progressWriteQueue.async(execute: writeDB)
+        }
+
+        // Only mutate `@Published items` & rebuild derived shelves when closing player or switching episodes
+        // (avoids synchronous DB I/O + full SwiftUI view-tree diffing on every seek / 25s heartbeat!)
+        if refreshShelves, let idx = items.firstIndex(where: { $0.id == itemId }) {
             items[idx].playbackPosition = storedPos
             if duration > 1 { items[idx].duration = duration }
             items[idx].isWatched = watched
-            items[idx].lastPlayedAt = Date()
+            items[idx].lastPlayedAt = now
             rebuildDerivedShelves()
         }
     }

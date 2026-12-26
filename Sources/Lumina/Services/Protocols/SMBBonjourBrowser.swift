@@ -8,6 +8,47 @@ struct DiscoveredSMBServer: Identifiable, Hashable {
     let port: Int
 }
 
+private final class BonjourResolverState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resolvedOrPendingKeys: Set<String> = []
+    private var activeConnections: [String: NWConnection] = [:]
+
+    func claimOrSkip(key: String, makeConnection: () -> NWConnection) -> NWConnection? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !resolvedOrPendingKeys.contains(key) else { return nil }
+        resolvedOrPendingKeys.insert(key)
+        let conn = makeConnection()
+        activeConnections[key] = conn
+        return conn
+    }
+
+    func finish(key: String, expected conn: NWConnection) -> NWConnection? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeConnections[key] === conn else { return nil }
+        return activeConnections.removeValue(forKey: key)
+    }
+
+    func expireIfStillPending(key: String, expected conn: NWConnection) -> NWConnection? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeConnections[key] === conn else { return nil }
+        activeConnections.removeValue(forKey: key)
+        resolvedOrPendingKeys.remove(key)
+        return conn
+    }
+
+    func cancelAll() -> [NWConnection] {
+        lock.lock()
+        let pending = Array(activeConnections.values)
+        activeConnections.removeAll()
+        resolvedOrPendingKeys.removeAll()
+        lock.unlock()
+        return pending
+    }
+}
+
 @MainActor
 final class SMBBonjourBrowser: ObservableObject {
     @Published var servers: [DiscoveredSMBServer] = []
@@ -15,6 +56,7 @@ final class SMBBonjourBrowser: ObservableObject {
 
     private var browser: NWBrowser?
     private let queue = DispatchQueue(label: "com.lumina.smb.bonjour")
+    nonisolated private let resolverState = BonjourResolverState()
 
     func start() {
         stop()
@@ -27,7 +69,7 @@ final class SMBBonjourBrowser: ObservableObject {
             guard let self else { return }
             for result in results {
                 if case let .service(name, type, domain, _) = result.endpoint {
-                    self.resolve(name: name, type: type, domain: domain)
+                    self.resolveIfNeeded(name: name, type: type, domain: domain)
                 }
             }
         }
@@ -43,11 +85,24 @@ final class SMBBonjourBrowser: ObservableObject {
     func stop() {
         browser?.cancel()
         browser = nil
+        for conn in resolverState.cancelAll() {
+            conn.cancel()
+        }
         isSearching = false
     }
 
-    private nonisolated func resolve(name: String, type: String, domain: String) {
-        let conn = NWConnection(to: .service(name: name, type: type, domain: domain, interface: nil), using: .tcp)
+    private nonisolated func resolveIfNeeded(name: String, type: String, domain: String) {
+        let key = "\(name)|\(type)|\(domain)"
+        guard let conn = resolverState.claimOrSkip(key: key, makeConnection: {
+            NWConnection(to: .service(name: name, type: type, domain: domain, interface: nil), using: .tcp)
+        }) else {
+            return
+        }
+
+        let finish: () -> Void = { [weak self] in
+            self?.resolverState.finish(key: key, expected: conn)?.cancel()
+        }
+
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
@@ -68,14 +123,19 @@ final class SMBBonjourBrowser: ObservableObject {
                         }
                     }
                 }
-                conn.cancel()
+                finish()
             case .failed, .cancelled:
-                conn.cancel()
+                finish()
             default:
                 break
             }
         }
         conn.start(queue: queue)
+
+        // Prevent `.waiting` connections from leaking indefinitely if a Bonjour host is unreachable
+        queue.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            self?.resolverState.expireIfStillPending(key: key, expected: conn)?.cancel()
+        }
     }
 
     private nonisolated static func cleanHost(_ host: NWEndpoint.Host) -> String {

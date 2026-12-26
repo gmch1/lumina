@@ -118,7 +118,7 @@ final class NetworkProtocolTests: XCTestCase {
         XCTAssertEqual(nfs.displaySubtitle, "nfs://192.168.1.100/fs/1000/nfs/download")
 
         XCTAssertEqual(DatabaseManager.shared.currentSchemaVersion, AppVersions.databaseSchemaVersion)
-        XCTAssertEqual(AppVersions.databaseSchemaVersion, 5)
+        XCTAssertGreaterThanOrEqual(AppVersions.databaseSchemaVersion, 6)
     }
 
     func testProtocolErrorTranslatorHumanReadableMessages() {

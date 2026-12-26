@@ -87,19 +87,30 @@ enum StorageManager {
     static func pruneOrphansAndOptimize(
         clearSubtitles: Bool = true,
         compactIfClean: Bool = true,
+        forceVacuum: Bool = false,
+        minOrphanAgeSeconds: TimeInterval = 0,
         database db: DatabaseManager = .shared
     ) -> (removedFiles: Int, freedBytes: Int64) {
         let fm = FileManager.default
         let referencedThumbs = Set(db.allReferencedThumbnailPaths().map(canonicalPath))
         let savedSubPaths = Set(db.allSavedSubtitlePaths().map(canonicalPath))
+        let cutoffDate = minOrphanAgeSeconds > 0 ? Date().addingTimeInterval(-minOrphanAgeSeconds) : nil
 
         var removed = 0
         var freed: Int64 = 0
 
-        if let thumbFiles = try? fm.contentsOfDirectory(at: db.thumbnailsDirectory, includingPropertiesForKeys: [.fileSizeKey]) {
+        if let thumbFiles = try? fm.contentsOfDirectory(
+            at: db.thumbnailsDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+        ) {
             for url in thumbFiles where !url.lastPathComponent.hasPrefix(".") {
                 if !referencedThumbs.contains(canonicalPath(url.path)) {
-                    let sz = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                    let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                    if let cutoff = cutoffDate, let mtime = vals?.contentModificationDate, mtime > cutoff {
+                        // Skip recently written thumbnails to avoid racing concurrent startup background probing
+                        continue
+                    }
+                    let sz = Int64(vals?.fileSize ?? 0)
                     if (try? fm.removeItem(at: url)) != nil {
                         removed += 1
                         freed += sz
@@ -139,8 +150,8 @@ enum StorageManager {
             }
         }
 
-        if removed > 0 || compactIfClean {
-            db.vacuumDatabase()
+        if removed > 0 || compactIfClean || forceVacuum {
+            db.vacuumDatabase(force: forceVacuum)
         }
         return (removed, freed)
     }

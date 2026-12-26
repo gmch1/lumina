@@ -570,9 +570,14 @@ final class SeekThumbnailService: @unchecked Sendable {
             old.terminate()
         }
 
+        let sem = DispatchSemaphore(value: 0)
+        // Register terminationHandler BEFORE proc.run() so fast exits never miss the signal and wait out the full timeout!
+        proc.terminationHandler = { _ in sem.signal() }
+
         do {
             try proc.run()
         } catch {
+            proc.terminationHandler = nil
             removeProcess(proc, itemKey: itemKey, isInteractive: isInteractive)
             return nil
         }
@@ -585,8 +590,6 @@ final class SeekThumbnailService: @unchecked Sendable {
             readGroup.leave()
         }
 
-        let sem = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in sem.signal() }
         if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
             proc.terminate()
             _ = sem.wait(timeout: .now() + 1.0)

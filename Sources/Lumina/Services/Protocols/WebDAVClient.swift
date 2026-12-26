@@ -39,15 +39,124 @@ enum WebDAVError: LocalizedError {
     }
 }
 
-private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
+private final class WebDAVRangeTaskContext {
+    let requestedOffset: Int
+    let requestedLength: Int
+    let maxBytesFor200: Int
+    let sem = DispatchSemaphore(value: 0)
+    var statusCode: Int = 0
+    var receivedData = Data()
+    var satisfiedEarly = false
+    var rejectedOversized200 = false
+    var error: Error?
+
+    init(offset: UInt64, length: Int, maxBytesFor200: Int = 8 * 1024 * 1024) {
+        self.requestedOffset = offset > UInt64(Int.max) ? Int.max : Int(offset)
+        self.requestedLength = length
+        self.maxBytesFor200 = maxBytesFor200
+    }
+}
+
+private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, URLSessionDataDelegate {
     let allowInsecureTLS: Bool
     let username: String?
     let password: String?
+    private let rangeLock = NSLock()
+    private var rangeContexts: [Int: WebDAVRangeTaskContext] = [:]
 
     init(allowInsecureTLS: Bool, username: String?, password: String?) {
         self.allowInsecureTLS = allowInsecureTLS
         self.username = username
         self.password = password
+    }
+
+    func registerRangeContext(_ ctx: WebDAVRangeTaskContext, for taskId: Int) {
+        rangeLock.lock()
+        rangeContexts[taskId] = ctx
+        rangeLock.unlock()
+    }
+
+    func removeRangeContext(for taskId: Int) -> WebDAVRangeTaskContext? {
+        rangeLock.lock()
+        defer { rangeLock.unlock() }
+        return rangeContexts.removeValue(forKey: taskId)
+    }
+
+    func lookupRangeContext(for taskId: Int) -> WebDAVRangeTaskContext? {
+        rangeLock.lock()
+        defer { rangeLock.unlock() }
+        return rangeContexts[taskId]
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let ctx = lookupRangeContext(for: dataTask.taskIdentifier) else {
+            completionHandler(.allow)
+            return
+        }
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        ctx.statusCode = http.statusCode
+        if http.statusCode == 206 {
+            let reserve = min(ctx.requestedLength, 4 * 1024 * 1024)
+            if reserve > 0 { ctx.receivedData.reserveCapacity(reserve) }
+            completionHandler(.allow)
+            return
+        }
+        if http.statusCode == 200 {
+            // Guard against WebDAV servers that ignore `Range:` and stream an entire multi-GB video!
+            let neededEnd = ctx.requestedOffset.addingReportingOverflow(ctx.requestedLength)
+            if neededEnd.overflow || neededEnd.partialValue > ctx.maxBytesFor200 {
+                ctx.rejectedOversized200 = true
+                completionHandler(.cancel)
+                return
+            }
+            ctx.receivedData.reserveCapacity(min(neededEnd.partialValue, ctx.maxBytesFor200))
+            completionHandler(.allow)
+            return
+        }
+        completionHandler(.cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let ctx = lookupRangeContext(for: dataTask.taskIdentifier) else { return }
+        if ctx.statusCode == 200 {
+            let neededEnd = ctx.requestedOffset + ctx.requestedLength
+            let remaining = neededEnd - ctx.receivedData.count
+            if remaining > 0 {
+                if data.count <= remaining {
+                    ctx.receivedData.append(data)
+                } else {
+                    ctx.receivedData.append(data.prefix(remaining))
+                }
+            }
+            if ctx.receivedData.count >= neededEnd {
+                ctx.satisfiedEarly = true
+                dataTask.cancel()
+            }
+        } else {
+            let hardCap = ctx.requestedLength
+            if ctx.receivedData.count < hardCap {
+                let take = min(data.count, hardCap - ctx.receivedData.count)
+                ctx.receivedData.append(data.prefix(take))
+            }
+            if ctx.receivedData.count >= hardCap {
+                ctx.satisfiedEarly = true
+                dataTask.cancel()
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let ctx = removeRangeContext(for: task.taskIdentifier) else { return }
+        ctx.error = error
+        ctx.sem.signal()
     }
 
     func urlSession(
@@ -219,19 +328,17 @@ final class WebDAVReadHandle {
         var req = WebDAVClient.makeRequest(url: fileURL, method: "GET", config: config)
         req.setValue("bytes=\(offset)-\(clampedEnd)", forHTTPHeaderField: "Range")
 
-        var outData: Data?
-        var outResp: URLResponse?
-        var outErr: Error?
-        let sem = DispatchSemaphore(value: 0)
-        let task = session.dataTask(with: req) { data, resp, err in
-            outData = data
-            outResp = resp
-            outErr = err
-            sem.signal()
+        let ctx = WebDAVRangeTaskContext(offset: offset, length: length)
+        guard let delegate = session.delegate as? WebDAVSessionDelegate else {
+            throw WebDAVError.networkError("WebDAV 会话已失效，请重试")
         }
+        let task = session.dataTask(with: req)
+        delegate.registerRangeContext(ctx, for: task.taskIdentifier)
+
         taskLock.lock()
         if isClosed {
             taskLock.unlock()
+            _ = delegate.removeRangeContext(for: task.taskIdentifier)
             task.cancel()
             throw WebDAVError.networkError("WebDAV 读取句柄已关闭")
         }
@@ -239,7 +346,7 @@ final class WebDAVReadHandle {
         taskLock.unlock()
 
         task.resume()
-        let waitResult = sem.wait(timeout: .now() + 35)
+        let waitResult = ctx.sem.wait(timeout: .now() + 35)
 
         taskLock.lock()
         if activeTask === task { activeTask = nil }
@@ -247,30 +354,36 @@ final class WebDAVReadHandle {
         taskLock.unlock()
 
         if waitResult == .timedOut {
+            _ = delegate.removeRangeContext(for: task.taskIdentifier)
             task.cancel()
             throw WebDAVError.networkError("WebDAV 分片读取超时")
         }
-        if closedNow && outErr != nil {
+        if ctx.rejectedOversized200 {
+            throw WebDAVError.networkError("WebDAV 服务器不支持 Range 分片读取，已中止全文件下载以防内存溢出")
+        }
+        if closedNow && !ctx.satisfiedEarly && ctx.error != nil {
             throw WebDAVError.networkError("WebDAV 读取句柄已关闭")
         }
-
-        if let err = outErr {
+        if !ctx.satisfiedEarly, let err = ctx.error {
+            if ctx.statusCode != 0 && ctx.statusCode != 200 && ctx.statusCode != 206 {
+                throw WebDAVError.httpError(ctx.statusCode, HTTPURLResponse.localizedString(forStatusCode: ctx.statusCode))
+            }
             throw WebDAVError.networkError(err.localizedDescription)
         }
-        guard let http = outResp as? HTTPURLResponse else {
-            throw WebDAVError.networkError("服务器未返回有效的 HTTP 响应")
+        guard ctx.statusCode == 206 || ctx.statusCode == 200 else {
+            if ctx.statusCode == 0 {
+                throw WebDAVError.networkError("服务器未返回有效的 HTTP 响应")
+            }
+            throw WebDAVError.httpError(ctx.statusCode, HTTPURLResponse.localizedString(forStatusCode: ctx.statusCode))
         }
-        guard http.statusCode == 206 || http.statusCode == 200 else {
-            throw WebDAVError.httpError(http.statusCode, HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
-        }
-        let data = outData ?? Data()
-        if http.statusCode == 200 {
-            let start = Int(offset)
+        let data = ctx.receivedData
+        if ctx.statusCode == 200 {
+            let start = ctx.requestedOffset
             guard start < data.count else { return Data() }
             let end = min(data.count, start + length)
             return data.subdata(in: start..<end)
         }
-        return data
+        return data.count > length ? data.prefix(length) : data
     }
 
     func close() {

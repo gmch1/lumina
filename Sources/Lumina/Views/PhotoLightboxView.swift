@@ -1,5 +1,27 @@
 import SwiftUI
 import AppKit
+import ImageIO
+
+enum PhotoLightboxDecoder {
+    /// Decodes a photo safely downsampled to `maxPixelSize` (default 3840px for 4K/Retina displays)
+    /// so 50MP+ photos use ~30 MB instead of ~200 MB+ uncompressed RGBA buffers.
+    static func decodeDownsampledImage(from data: Data, maxPixelSize: Int = 3840) -> NSImage? {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let src = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) else {
+            return NSImage(data: data)
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(512, maxPixelSize),
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        }
+        return NSImage(data: data)
+    }
+}
 
 /// Full-bleed Apple Photos style lightbox for Home Photos (local or user-space SMB).
 struct PhotoLightboxView: View {
@@ -302,16 +324,25 @@ struct PhotoLightboxView: View {
         } else {
             fullImage = nil
         }
+        let targetId = item.id
         let access = library.remoteAccess(for: src)
         let isPriv = library.isPrivateMode
 
-        let loaded = await Task.detached(priority: .userInitiated) {
+        let worker = Task.detached(priority: .userInitiated) { () -> NSImage? in
+            if Task.isCancelled { return nil }
             guard let data = PhotoProbeService.loadFullPhotoData(item: item, access: access, isPrivate: isPriv) else {
-                return nil as NSImage?
+                return nil
             }
-            return NSImage(data: data)
-        }.value
+            if Task.isCancelled { return nil }
+            return PhotoLightboxDecoder.decodeDownsampledImage(from: data, maxPixelSize: 3840)
+        }
+        let loaded = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
 
+        guard !Task.isCancelled, currentItem?.id == targetId else { return }
         if let loaded {
             fullImage = loaded
         }

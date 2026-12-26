@@ -504,7 +504,10 @@ enum FTPClient {
         var quoteList: UnsafeMutablePointer<curl_slist>?
         let cmd = "DELE \(fileName)"
         quoteList = cmd.withCString { curl_slist_append(quoteList, $0) }
-        defer { if let q = quoteList { curl_slist_free_all(q) } }
+        defer {
+            lumina_curl_setopt_slist(curl, CURLOPT_POSTQUOTE, nil)
+            if let q = quoteList { curl_slist_free_all(q) }
+        }
         lumina_curl_setopt_slist(curl, CURLOPT_POSTQUOTE, quoteList)
 
         let rc = curl_easy_perform(curl)

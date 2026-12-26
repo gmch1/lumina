@@ -339,6 +339,22 @@ final class RemoteWebServerTests: XCTestCase {
         let (headData, headResp) = try await session.data(for: headReq)
         XCTAssertEqual((headResp as? HTTPURLResponse)?.statusCode, 200)
         XCTAssertTrue(headData.isEmpty, "HEAD response must omit body bytes")
+        XCTAssertNil((headResp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Access-Control-Allow-Origin"), "Wildcard ACAO must not be emitted")
+
+        // 10. Verify Web security boundaries: block cross-site CSRF & block adding Mac local directories via Web
+        var csrfReq = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/clear-progress")!)
+        csrfReq.httpMethod = "POST"
+        csrfReq.setValue("https://evil.example", forHTTPHeaderField: "Origin")
+        let (_, csrfResp) = try await session.data(for: csrfReq)
+        XCTAssertEqual((csrfResp as? HTTPURLResponse)?.statusCode, 403, "Cross-site POST must be blocked with 403")
+
+        var localAddReq = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/sources")!)
+        localAddReq.httpMethod = "POST"
+        localAddReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        localAddReq.setValue("http://127.0.0.1:\(testPort)", forHTTPHeaderField: "Origin")
+        localAddReq.httpBody = Data(#"{"kind":"local","localPath":"/etc","name":"Root"}"#.utf8)
+        let (_, localAddResp) = try await session.data(for: localAddReq)
+        XCTAssertEqual((localAddResp as? HTTPURLResponse)?.statusCode, 403, "Adding Mac local directories from Web must be blocked with 403")
     }
 
     func testGzipCompressorRFC1952RoundTripAndSizeCheck() {
@@ -617,6 +633,158 @@ final class RemoteWebServerTests: XCTestCase {
         let jpeg = try XCTUnwrap(session.extractFrameSync(at: 0.5))
         let img = try XCTUnwrap(NSImage(data: jpeg))
         XCTAssertGreaterThan(img.size.height, img.size.width, "90°-rotated portrait video must decode upright (height > width), got \(img.size)")
+    }
+
+    func testWebSecurityHostValidationAndCSRFGuards() {
+        let lan = [LocalIPv4Address(interfaceName: "en0", displayLabel: "Wi-Fi", ip: "192.168.50.10")]
+
+        // Allowed hosts (loopback, LAN private IPv4, CGNAT/Tailscale, Bonjour .local)
+        XCTAssertTrue(RemoteWebServer.isAllowedHostHeader("localhost:8096", activePort: 8096, lanAddresses: lan))
+        XCTAssertTrue(RemoteWebServer.isAllowedHostHeader("127.0.0.1:8096", activePort: 8096, lanAddresses: lan))
+        XCTAssertTrue(RemoteWebServer.isAllowedHostHeader("192.168.50.10:8096", activePort: 8096, lanAddresses: lan))
+        XCTAssertTrue(RemoteWebServer.isAllowedHostHeader("10.0.0.5:8096", activePort: 8096, lanAddresses: lan))
+        XCTAssertTrue(RemoteWebServer.isAllowedHostHeader("100.64.1.2:8096", activePort: 8096, lanAddresses: lan))
+        XCTAssertTrue(RemoteWebServer.isAllowedHostHeader("my-macbook.local:8096", activePort: 8096, lanAddresses: lan))
+
+        // Blocked hosts (DNS rebinding external domains, public IPs, mismatched ports, empty)
+        XCTAssertFalse(RemoteWebServer.isAllowedHostHeader("evil.com:8096", activePort: 8096, lanAddresses: lan))
+        XCTAssertFalse(RemoteWebServer.isAllowedHostHeader("8.8.8.8:8096", activePort: 8096, lanAddresses: lan))
+        XCTAssertFalse(RemoteWebServer.isAllowedHostHeader("127.0.0.1:9999", activePort: 8096, lanAddresses: lan))
+        XCTAssertFalse(RemoteWebServer.isAllowedHostHeader(nil, activePort: 8096, lanAddresses: lan))
+
+        // Same-origin CSRF checks on state-mutating methods
+        XCTAssertTrue(RemoteWebServer.isSameOriginMutation(
+            method: "POST",
+            hostHeader: "192.168.50.10:8096",
+            originHeader: "http://192.168.50.10:8096",
+            refererHeader: nil
+        ))
+        XCTAssertFalse(RemoteWebServer.isSameOriginMutation(
+            method: "DELETE",
+            hostHeader: "192.168.50.10:8096",
+            originHeader: "https://evil.example",
+            refererHeader: nil
+        ))
+        XCTAssertFalse(RemoteWebServer.isSameOriginMutation(
+            method: "POST",
+            hostHeader: "192.168.50.10:8096",
+            originHeader: "null",
+            refererHeader: nil
+        ))
+        XCTAssertFalse(RemoteWebServer.isSameOriginMutation(
+            method: "POST",
+            hostHeader: "192.168.50.10:8096",
+            originHeader: nil,
+            refererHeader: "http://attacker.local:8096/pwn"
+        ))
+        XCTAssertFalse(RemoteWebServer.isSameOriginMutation(
+            method: "POST",
+            hostHeader: "192.168.50.10:8096",
+            originHeader: nil,
+            refererHeader: nil,
+            secFetchSiteHeader: "cross-site"
+        ))
+        // Safe read methods remain unaffected
+        XCTAssertTrue(RemoteWebServer.isSameOriginMutation(
+            method: "GET",
+            hostHeader: "192.168.50.10:8096",
+            originHeader: "https://other.site",
+            refererHeader: nil
+        ))
+    }
+
+    func testFailedProbeRemainsTerminalUntilFileFingerprintChanges() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumina_failed_probe_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let db = DatabaseManager(baseDirectory: tmpDir, dbFileName: "test.sqlite", isPrivate: false)
+        defer { db.close() }
+
+        let src = MediaSource(id: UUID(), name: "Test", kind: .local, localPath: tmpDir.path)
+        db.saveSource(src)
+        let modDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let broken = MediaItem(
+            id: UUID(), sourceId: src.id, relativePath: "corrupt.mkv", fileName: "corrupt.mkv",
+            fileSize: 4096, modifiedAt: modDate, title: "Corrupt", secondaryTitle: nil, year: nil,
+            mediaKind: .video, seriesName: nil, seriesKey: nil, seasonNumber: nil, episodeNumber: nil,
+            qualityTags: [], duration: 0, width: 0, height: 0,
+            videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
+            thumbnailPath: nil, probeStatus: .pending, playbackPosition: 0, isWatched: false,
+            lastPlayedAt: nil, addedAt: modDate
+        )
+        db.upsertScannedItems(sourceId: src.id, items: [broken])
+        db.updateProbeResult(
+            itemId: broken.id, duration: 0, width: 0, height: 0,
+            videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
+            thumbnailPath: nil, status: .failed
+        )
+
+        // Rescan with identical size & mtime must keep `.failed` (0 write amplification!)
+        let verBefore = db.currentDataVersion()
+        db.upsertScannedItems(sourceId: src.id, items: [broken])
+        XCTAssertEqual(db.fetchAllItems().first?.probeStatus, .failed)
+        XCTAssertEqual(db.currentDataVersion(), verBefore, "Unchanged failed item must hit zero-write fast path")
+
+        // Manual "一键刮削" resetFailedProbeStatus retries `.failed` without wiping healthy `.done` items
+        db.resetFailedProbeStatus(sourceId: src.id)
+        XCTAssertEqual(db.fetchAllItems().first?.probeStatus, .pending)
+
+        // Put back to `.failed` and verify file change (fingerprint change) also resets to `.pending`
+        db.updateProbeResult(
+            itemId: broken.id, duration: 0, width: 0, height: 0,
+            videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
+            thumbnailPath: nil, status: .failed
+        )
+        var repaired = broken
+        repaired.fileSize = 8192
+        db.upsertScannedItems(sourceId: src.id, items: [repaired])
+        XCTAssertEqual(db.fetchAllItems().first?.probeStatus, .pending)
+    }
+
+    func testOrphanPruneRespectsGraceAgeWindow() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumina_orphan_age_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let db = DatabaseManager(baseDirectory: tmpDir, dbFileName: "test.sqlite", isPrivate: false)
+        defer { db.close() }
+
+        let freshThumb = db.thumbnailsDirectory.appendingPathComponent("fresh.jpg")
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: freshThumb)
+
+        // With 600s grace window, newly written thumbnail must NOT be deleted (protects concurrent probing!)
+        let resProtected = StorageManager.pruneOrphansAndOptimize(
+            clearSubtitles: false,
+            compactIfClean: false,
+            minOrphanAgeSeconds: 600,
+            database: db
+        )
+        XCTAssertEqual(resProtected.removedFiles, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: freshThumb.path))
+
+        // With 0s grace window (manual cleanup), it IS deleted
+        let resManual = StorageManager.pruneOrphansAndOptimize(
+            clearSubtitles: false,
+            compactIfClean: false,
+            minOrphanAgeSeconds: 0,
+            database: db
+        )
+        XCTAssertEqual(resManual.removedFiles, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: freshThumb.path))
+    }
+
+    func testPhotoLightboxDecoderDownsamplesOversizedImage() throws {
+        // Generate a 2000x1000 PNG in memory and verify downsampling to maxPixelSize=512
+        let width = 2000, height = 1000
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        )
+        let pngData = try XCTUnwrap(rep?.representation(using: .png, properties: [:]))
+        let downsampled = try XCTUnwrap(PhotoLightboxDecoder.decodeDownsampledImage(from: pngData, maxPixelSize: 512))
+        XCTAssertLessThanOrEqual(Int(downsampled.size.width), 512)
+        XCTAssertLessThanOrEqual(Int(downsampled.size.height), 512)
+        XCTAssertGreaterThan(Int(downsampled.size.width), 200)
     }
 }
 

@@ -100,6 +100,7 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
         stateLock.unlock()
 
         var meta: FastAVVideoMetadata?
+        var shouldScheduleEvict = false
         serialQueue.sync {
             if self.cancelBox.flag.isSet { return }
             guard self.ensureOpenOnSerialQueue(),
@@ -109,6 +110,7 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
                   self.videoStreamIndex >= 0,
                   let vStream = streams[Int(self.videoStreamIndex)],
                   let vPar = vStream.pointee.codecpar else {
+                shouldScheduleEvict = self.isOpenNow
                 return
             }
 
@@ -176,6 +178,10 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
                 hasBFrames: hasBFrames,
                 creationTimeRaw: creationTimeRaw
             )
+            shouldScheduleEvict = self.isOpenNow
+        }
+        if shouldScheduleEvict {
+            scheduleIdleEviction()
         }
         return meta
     }

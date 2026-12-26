@@ -514,7 +514,7 @@ struct SettingsSheet: View {
                     buttonTitle: "清理",
                     prominent: true
                 ) {
-                    let res = StorageManager.pruneOrphansAndOptimize(clearSubtitles: true, database: library.activeDatabase)
+                    let res = StorageManager.pruneOrphansAndOptimize(clearSubtitles: true, forceVacuum: true, database: library.activeDatabase)
                     refreshStats()
                     feedbackMessage = "已清理 \(res.removedFiles) 个文件（释放 \(StorageStats.format(res.freedBytes))）"
                 }

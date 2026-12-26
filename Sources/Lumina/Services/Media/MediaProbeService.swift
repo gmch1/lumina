@@ -745,9 +745,14 @@ enum MediaProbeService {
         process.standardOutput = stdoutPipe
         process.standardError = FileHandle.nullDevice
 
+        let sem = DispatchSemaphore(value: 0)
+        // Register terminationHandler BEFORE process.run() so ultra-fast exits never miss the signal!
+        process.terminationHandler = { _ in sem.signal() }
+
         do {
             try process.run()
         } catch {
+            process.terminationHandler = nil
             print("[Probe] Failed to launch \(executable): \(error)")
             fflush(stdout)
             return nil
@@ -760,9 +765,6 @@ enum MediaProbeService {
             outData = (try? stdoutPipe.fileHandleForReading.readToEnd()) ?? Data()
             readGroup.leave()
         }
-
-        let sem = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in sem.signal() }
 
         if sem.wait(timeout: .now() + timeout) == .timedOut {
             process.terminate()

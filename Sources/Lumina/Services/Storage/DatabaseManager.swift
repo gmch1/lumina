@@ -111,6 +111,7 @@ final class DatabaseManager {
         }
 
         execute("PRAGMA busy_timeout = 5000;")
+        execute("PRAGMA auto_vacuum = INCREMENTAL;")
         execute("PRAGMA journal_mode = WAL;")
         execute("PRAGMA synchronous = NORMAL;")
         execute("PRAGMA temp_store = MEMORY;")
@@ -221,6 +222,26 @@ final class DatabaseManager {
             setUserVersionUnsafe(5)
             execute("COMMIT;")
         }
+
+        if current < 6 {
+            execute("BEGIN TRANSACTION;")
+            migrateToV6Unsafe()
+            recordMigrationUnsafe(version: 6, description: "Drop redundant idx_items_source and unused idx_items_played indexes to cut SSD write amplification")
+            setUserVersionUnsafe(6)
+            execute("COMMIT;")
+            // Activate `auto_vacuum = INCREMENTAL` once on upgraded existing DBs (required by SQLite when switching from NONE -> INCREMENTAL)
+            if current > 0 && scalarInt64Unsafe("PRAGMA auto_vacuum;") != 2 {
+                execute("PRAGMA auto_vacuum = INCREMENTAL;")
+                execute("VACUUM;")
+            }
+        }
+    }
+
+    private func migrateToV6Unsafe() {
+        // `UNIQUE(source_id, relative_path)` already provides an automatic leading-column index on `source_id`,
+        // and `last_played_at` is stored encrypted inside `encrypted_playback` (plaintext column is always NULL).
+        execute("DROP INDEX IF EXISTS idx_items_source;")
+        execute("DROP INDEX IF EXISTS idx_items_played;")
     }
 
     private func migrateToV1Unsafe() {
@@ -783,8 +804,8 @@ final class DatabaseManager {
     }
 
     /// Reclaims unused SQLite pages without causing SSD write amplification.
-    /// Full `VACUUM` rewrites the entire database file, so it only runs when `force` is true
-    /// or when freed pages exceed 20% of the database (or >2 MB); otherwise does a lightweight WAL checkpoint.
+    /// Full `VACUUM` rewrites the entire database (~2x DB size in WAL mode), so automatic maintenance uses
+    /// lightweight `PRAGMA incremental_vacuum` + passive WAL checkpoint; full `VACUUM` runs only when `force == true`.
     func vacuumDatabase(force: Bool = false) {
         queue.sync {
             vacuumDatabaseIfNeededUnsafe(force: force)
@@ -794,10 +815,10 @@ final class DatabaseManager {
     private func vacuumDatabaseIfNeededUnsafe(force: Bool) {
         execute("PRAGMA wal_checkpoint(PASSIVE);")
         if !force {
-            let pageCount = scalarInt64Unsafe("PRAGMA page_count;")
-            let freelistCount = scalarInt64Unsafe("PRAGMA freelist_count;")
-            let shouldVacuum = freelistCount > 512 || (pageCount > 0 && freelistCount * 5 >= pageCount)
-            guard shouldVacuum else { return }
+            if scalarInt64Unsafe("PRAGMA auto_vacuum;") == 2 && scalarInt64Unsafe("PRAGMA freelist_count;") > 0 {
+                execute("PRAGMA incremental_vacuum(256);")
+            }
+            return
         }
         execute("PRAGMA wal_checkpoint(TRUNCATE);")
         execute("VACUUM;")
@@ -912,7 +933,9 @@ final class DatabaseManager {
                     let thumbStillExists = old.thumbnailPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
                     let isMarkedDownloading = (item.probeStatus == .downloading)
                     let keepProbe = !isMarkedDownloading && unchanged && old.probeStatus == .done && thumbStillExists && old.thumbnailVersion >= AppVersions.thumbnailVersion
-                    let nextStatus: ProbeStatus = isMarkedDownloading ? .downloading : (keepProbe ? .done : .pending)
+                    // Keep `.failed` terminal for unchanged files so broken/unsupported media does NOT get re-probed & rewritten on every scan!
+                    let keepFailed = !isMarkedDownloading && unchanged && old.probeStatus == .failed
+                    let nextStatus: ProbeStatus = isMarkedDownloading ? .downloading : (keepProbe ? .done : (keepFailed ? .failed : .pending))
 
                     // Zero-write fast path: skip SQLite UPDATE entirely when file fingerprint, probe cache,
                     // and parsed metadata are all identical (eliminates scan SSD write amplification!).
@@ -920,7 +943,7 @@ final class DatabaseManager {
                         && old.fileFingerprint == fp
                         && old.scraperVersion == AppVersions.scraperVersion
                         && old.probeStatus == nextStatus
-                        && (keepProbe || (isMarkedDownloading && old.probeStatus == .downloading))
+                        && (keepProbe || keepFailed || (isMarkedDownloading && old.probeStatus == .downloading))
                         && old.fileName == item.fileName
                         && old.title == item.title
                         && old.secondaryTitle == item.secondaryTitle
@@ -1090,6 +1113,19 @@ final class DatabaseManager {
                 sqlite3_step(stmt)
             }
             sqlite3_reset(stmt)
+        }
+    }
+
+    /// Resets only `.failed` probe rows back to `.pending` for a source so manual "一键刮削" retries
+    /// transient failures without wiping healthy `.done` thumbnails.
+    func resetFailedProbeStatus(sourceId: UUID) {
+        queue.sync {
+            let sql = "UPDATE media_items SET probe_status = 'pending' WHERE source_id = ? AND probe_status = 'failed';"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, sourceId.uuidString)
+            sqlite3_step(stmt)
         }
     }
 

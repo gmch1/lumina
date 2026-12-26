@@ -382,6 +382,9 @@ struct PlayerOverlayView: View {
             }
         }
         .onChange(of: item.id) { oldId, _ in
+            if player.activeItemId == oldId && player.currentTime > 2 && player.duration > 5 {
+                library.savePlaybackProgress(itemId: oldId, position: player.currentTime, duration: player.duration, refreshShelves: true)
+            }
             SeekThumbnailService.shared.stopPrewarm(itemId: oldId, isPrivate: library.isPrivateMode)
             debouncedSeekWorkItem?.cancel()
             debouncedSeekWorkItem = nil
@@ -984,9 +987,27 @@ struct PlayerOverlayView: View {
                 selectedQuality = .q1080
                 reloadStream(at: resumePos, quality: .q1080)
             }
-        ) { pos, dur in
-            Task { @MainActor in
-                library.savePlaybackProgress(itemId: currentItem.id, position: pos, duration: dur)
+        ) { pos, dur, isTerminating in
+            if isTerminating && Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    library.savePlaybackProgress(
+                        itemId: currentItem.id,
+                        position: pos,
+                        duration: dur,
+                        refreshShelves: false,
+                        synchronousDB: true
+                    )
+                }
+            } else {
+                Task { @MainActor in
+                    library.savePlaybackProgress(
+                        itemId: currentItem.id,
+                        position: pos,
+                        duration: dur,
+                        refreshShelves: false,
+                        synchronousDB: false
+                    )
+                }
             }
         }
     }
@@ -1181,10 +1202,16 @@ struct PlayerOverlayView: View {
 
     private func closePlayer() {
         SeekThumbnailService.shared.stopPrewarm(itemId: item.id, isPrivate: library.isPrivateMode)
-        if player.currentTime > 2 && player.duration > 5 {
-            library.savePlaybackProgress(itemId: item.id, position: player.currentTime, duration: player.duration)
+        if player.activeItemId == item.id && player.currentTime > 2 && player.duration > 5 {
+            library.savePlaybackProgress(
+                itemId: item.id,
+                position: player.currentTime,
+                duration: player.duration,
+                refreshShelves: true,
+                synchronousDB: true
+            )
         }
-        player.shutdown()
+        player.shutdown(skipProgressFlush: true)
         onClose()
     }
 

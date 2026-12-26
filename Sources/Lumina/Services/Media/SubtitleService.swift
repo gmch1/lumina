@@ -109,6 +109,19 @@ enum SubtitleService {
 
     // MARK: - Enhanced Local & SMB Sidecar Subtitle Matching (includes Subs/ Subtitles/ subdirs)
 
+    /// Ephemeral URLSession with zero disk cache (`Cache.db`), zero cookies, and zero credential storage
+    /// so online subtitle searches never cause SSD cache writes or leave query history on disk.
+    private static let ephemeralSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 30
+        return URLSession(configuration: cfg)
+    }()
+
     private static let subtitleSubdirs = ["Subs", "Subtitles", "subs", "subtitles", "字幕"]
 
     /// In-memory subtitle track & UTF-8 content cache (5-minute TTL) to avoid redundant NAS listings
@@ -321,12 +334,52 @@ enum SubtitleService {
         diskSubtitleCache[key] = DiskSubtitleCacheEntry(urls: results, expiresAt: now.addingTimeInterval(subtitleCacheTTL))
         cacheLock.unlock()
 
+        if !isPrivate && !candidates.isEmpty {
+            enforceTempSubtitleDiskBudget(baseDir: baseSubDir, database: database, keepingItemId: item.id)
+        }
+
         if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
             try? fm.removeItem(at: itemSubDir)
             purgePrivateCache()
             return []
         }
         return results
+    }
+
+    /// Bounds temporary sidecar subtitle directories on disk (max 64 items) while strictly preserving `saved_subtitles`.
+    private static func enforceTempSubtitleDiskBudget(baseDir: URL, database: DatabaseManager, keepingItemId: UUID) {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: baseDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let maxDirs = 64
+        guard dirs.count > maxDirs else { return }
+        let savedPaths = Set(database.allSavedSubtitlePaths().map {
+            URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
+        })
+        let keepName = keepingItemId.uuidString
+        let candidates: [(url: URL, mtime: Date)] = dirs.compactMap { url in
+            guard url.lastPathComponent != keepName else { return nil }
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
+            guard vals?.isDirectory == true else { return nil }
+            return (url, vals?.contentModificationDate ?? .distantPast)
+        }.sorted { $0.mtime < $1.mtime }
+
+        var remainingCount = dirs.count
+        for entry in candidates where remainingCount > maxDirs {
+            // Never evict a directory that holds a user-saved subtitle
+            let children = (try? fm.contentsOfDirectory(at: entry.url, includingPropertiesForKeys: nil)) ?? []
+            let hasSaved = children.contains {
+                savedPaths.contains($0.resolvingSymlinksInPath().standardizedFileURL.path)
+            }
+            if !hasSaved {
+                if (try? fm.removeItem(at: entry.url)) != nil {
+                    remainingCount -= 1
+                }
+            }
+        }
     }
 
     static func scoreSubtitleMatch(subName: String, item: MediaItem, singleVideoInDir: Bool) -> Int {
@@ -476,7 +529,7 @@ enum SubtitleService {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.timeoutInterval = 15
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await ephemeralSession.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw SubtitleServiceError.networkFailed("OpenSubtitles HTTP \(code)")
@@ -528,7 +581,7 @@ enum SubtitleService {
         var req = URLRequest(url: comps.url!)
         req.timeoutInterval = 15
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await ephemeralSession.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw SubtitleServiceError.networkFailed("伪射手 HTTP \(code)")
@@ -578,7 +631,7 @@ enum SubtitleService {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             req.httpBody = try JSONSerialization.data(withJSONObject: ["file_id": fileId])
 
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await ephemeralSession.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let link = json["link"] as? String,
@@ -595,7 +648,7 @@ enum SubtitleService {
                 URLQueryItem(name: "token", value: token),
                 URLQueryItem(name: "id", value: "\(assrtId)")
             ]
-            let (data, _) = try await URLSession.shared.data(from: comps.url!)
+            let (data, _) = try await ephemeralSession.data(from: comps.url!)
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let sub = root["sub"] as? [String: Any],
                   let subs = sub["subs"] as? [[String: Any]],
@@ -612,7 +665,7 @@ enum SubtitleService {
             throw SubtitleServiceError.downloadFailed("缺少下载地址")
         }
 
-        let (rawBytes, _) = try await URLSession.shared.data(from: downloadURL)
+        let (rawBytes, _) = try await ephemeralSession.data(from: downloadURL)
         return try installSubtitleBytes(
             rawBytes,
             suggestedFileName: suggestedFileName,

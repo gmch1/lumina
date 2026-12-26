@@ -7,7 +7,7 @@ enum AppVersions {
     static let appVersion = "0.5.0"
 
     /// SQLite schema version tracked via `PRAGMA user_version` + `schema_migrations`.
-    static let databaseSchemaVersion: Int32 = 5
+    static let databaseSchemaVersion: Int32 = 6
 
     /// Local filename/directory parsing algorithm version.
     /// Bumping this triggers an instant offline re-parse from cached `relative_path` (0 NAS reads).

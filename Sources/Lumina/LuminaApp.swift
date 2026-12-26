@@ -38,6 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Flush playback progress synchronously & tear down active player BEFORE locking Private Space
+        ActivePlayerRegistry.shared.shutdownAllForTermination()
         SeekThumbnailService.shared.suspendAllActivity()
         RemoteWebServer.shared.stop()
         SMBStreamingServer.shared.suspendForSystemSleep()

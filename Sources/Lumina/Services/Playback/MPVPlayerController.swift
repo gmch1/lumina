@@ -226,16 +226,74 @@ private func mpvGetGLProcAddress(_ ctx: UnsafeMutableRawPointer?, _ name: Unsafe
     return CFBundleGetFunctionPointerForName(openGLBundle, symbol)
 }
 
+private final class MPVCallbackBox {
+    private let lock = NSLock()
+    private weak var controller: MPVPlayerController?
+
+    func bind(_ controller: MPVPlayerController) {
+        lock.lock()
+        self.controller = controller
+        lock.unlock()
+    }
+
+    func get() -> MPVPlayerController? {
+        lock.lock()
+        defer { lock.unlock() }
+        return controller
+    }
+
+    func clear() {
+        lock.lock()
+        controller = nil
+        lock.unlock()
+    }
+}
+
+/// Tracks active `MPVPlayerController` instances so `AppDelegate.applicationWillTerminate` (Cmd+Q)
+/// flushes playback progress synchronously and tears down libmpv cleanly before Private Space locks.
+final class ActivePlayerRegistry {
+    static let shared = ActivePlayerRegistry()
+    private let lock = NSLock()
+    private var entries: [ObjectIdentifier: WeakBox] = [:]
+
+    private struct WeakBox {
+        weak var controller: MPVPlayerController?
+    }
+
+    func register(_ controller: MPVPlayerController) {
+        lock.lock()
+        entries[ObjectIdentifier(controller)] = WeakBox(controller: controller)
+        entries = entries.filter { $0.value.controller != nil }
+        lock.unlock()
+    }
+
+    func unregister(_ controller: MPVPlayerController) {
+        lock.lock()
+        entries.removeValue(forKey: ObjectIdentifier(controller))
+        lock.unlock()
+    }
+
+    func shutdownAllForTermination() {
+        lock.lock()
+        let active = entries.values.compactMap(\.controller)
+        entries.removeAll()
+        lock.unlock()
+        for controller in active {
+            controller.shutdown(isTerminating: true)
+        }
+    }
+}
+
 private func mpvRenderUpdateCallback(_ ctx: UnsafeMutableRawPointer?) {
     guard let ctx else { return }
-    let controller = Unmanaged<MPVPlayerController>.fromOpaque(ctx).takeUnretainedValue()
-    controller.handleRenderUpdate()
+    let box = Unmanaged<MPVCallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+    box.get()?.handleRenderUpdate()
 }
 
 private func mpvEventWakeupCallback(_ ctx: UnsafeMutableRawPointer?) {
     guard let ctx else { return }
-    let controller = Unmanaged<MPVPlayerController>.fromOpaque(ctx).takeUnretainedValue()
-    controller.handleEventWakeup()
+    let box = Unmanaged<MPVCallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+    box.get()?.handleEventWakeup()
 }
 
 /// High-frequency playback telemetry isolated from `MPVPlayerController` so 4Hz time/buffer/stats updates
@@ -308,6 +366,10 @@ final class MPVPlayerController: ObservableObject {
     private let mpvQueue = DispatchQueue(label: "com.lumina.mpv.events", qos: .userInitiated)
     private let renderLock = NSRecursiveLock()
     private weak var glLayer: MPVOpenGLLayer?
+    private let callbackBox = MPVCallbackBox()
+    private var wakeupCallbackBoxPtr: UnsafeMutableRawPointer?
+    private var renderCallbackBoxPtr: UnsafeMutableRawPointer?
+    private var seekSaveWorkItem: DispatchWorkItem?
 
     private var pendingURL: String?
     private var pendingStartPosition: Double = 0
@@ -322,11 +384,11 @@ final class MPVPlayerController: ObservableObject {
     private var timelineBaseOffset: Double = 0
     private var knownTotalDuration: Double = 0
     private var isTranscodedStream = false
-    private var activeItemId: UUID?
+    private(set) var activeItemId: UUID?
 
     private var isShuttingDown = false
     private var statsTimer: Timer?
-    private var progressSaveCallback: ((Double, Double) -> Void)?
+    private var progressSaveCallback: ((Double, Double, Bool) -> Void)?
     private var transcodeFallbackCallback: ((Double) -> Void)?
     private var hasAutoRetriedTranscode = false
     private var lastSavedTime: Double = 0
@@ -367,9 +429,23 @@ final class MPVPlayerController: ObservableObject {
             guard self.duration > 5, pos > 1 else { return }
             if abs(pos - self.lastSavedTime) >= minDelta {
                 self.lastSavedTime = pos
-                self.progressSaveCallback?(pos, self.duration)
+                self.progressSaveCallback?(pos, self.duration, false)
             }
         }
+    }
+
+    /// Lock-synchronized snapshot of the live `mpv` handle so `mpvQueue` closures and helpers
+    /// never race `shutdown()` mutating `mpv` / `isShuttingDown` from the main thread.
+    private func activeMPVHandle() -> OpaquePointer? {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        return isShuttingDown ? nil : mpv
+    }
+
+    private func isShutdownFlagSet() -> Bool {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        return isShuttingDown
     }
 
     var hasRenderContext: Bool {
@@ -380,10 +456,22 @@ final class MPVPlayerController: ObservableObject {
 
     init() {
         setlocale(LC_NUMERIC, "C")
+        callbackBox.bind(self)
+        ActivePlayerRegistry.shared.register(self)
         setupMPV()
     }
 
     deinit {
+        if let timer = statsTimer {
+            if Thread.isMainThread {
+                timer.invalidate()
+            } else {
+                DispatchQueue.main.async { timer.invalidate() }
+            }
+            statsTimer = nil
+        }
+        seekSaveWorkItem?.cancel()
+        seekSaveWorkItem = nil
         shutdown()
     }
 
@@ -450,11 +538,13 @@ final class MPVPlayerController: ObservableObject {
         mpv_observe_property(handle, 9, "volume", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, 10, "mute", MPV_FORMAT_FLAG)
 
-        let opaqueSelf = Unmanaged.passUnretained(self).toOpaque()
-        mpv_set_wakeup_callback(handle, mpvEventWakeupCallback, opaqueSelf)
+        let rawWakeupCtx = Unmanaged.passRetained(callbackBox).toOpaque()
+        wakeupCallbackBoxPtr = rawWakeupCtx
+        mpv_set_wakeup_callback(handle, mpvEventWakeupCallback, rawWakeupCtx)
 
         DispatchQueue.main.async { [weak self] in
-            self?.statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, !self.isShutdownFlagSet() else { return }
+            self.statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
                 self?.refreshStatsAndSaveProgress()
             }
         }
@@ -513,8 +603,15 @@ final class MPVPlayerController: ObservableObject {
         renderLock.unlock()
 
         if status >= 0, let newCtx {
-            let opaqueSelf = Unmanaged.passUnretained(self).toOpaque()
-            mpv_render_context_set_update_callback(newCtx, mpvRenderUpdateCallback, opaqueSelf)
+            let rawRenderCtx = Unmanaged.passRetained(callbackBox).toOpaque()
+            renderLock.lock()
+            if !isShuttingDown && renderContext == newCtx {
+                renderCallbackBoxPtr = rawRenderCtx
+                mpv_render_context_set_update_callback(newCtx, mpvRenderUpdateCallback, rawRenderCtx)
+            } else {
+                Unmanaged<MPVCallbackBox>.fromOpaque(rawRenderCtx).release()
+            }
+            renderLock.unlock()
 
             if let url = urlToLoad {
                 mpvQueue.async { [weak self] in
@@ -566,7 +663,7 @@ final class MPVPlayerController: ObservableObject {
         knownDuration: Double = 0,
         externalSubtitles: [URL] = [],
         onFallbackToCompatibleStream: ((Double) -> Void)? = nil,
-        onSaveProgress: @escaping (Double, Double) -> Void
+        onSaveProgress: @escaping (Double, Double, Bool) -> Void
     ) {
         self.activeItemId = itemId
         self.progressSaveCallback = onSaveProgress
@@ -619,7 +716,7 @@ final class MPVPlayerController: ObservableObject {
     }
 
     private func loadMediaInternal(url: String, startPosition: Double, externalSubtitles: [URL]) {
-        guard mpv != nil, !isShuttingDown else { return }
+        guard activeMPVHandle() != nil else { return }
         pendingResumeAfterLoad = startPosition
         if isTranscodedStream {
             // Hard-cap rolling transcode RAM window: 384 MiB forward + 128 MiB backward = 512 MiB max
@@ -654,7 +751,7 @@ final class MPVPlayerController: ObservableObject {
             self.decodeMode = mode
         }
         mpvQueue.async { [weak self] in
-            guard let self, !self.isShuttingDown else { return }
+            guard let self, self.activeMPVHandle() != nil else { return }
             self.setProperty("hwdec", mode.mpvHwdecValue)
             self.setProperty("vd-lavc-threads", "0")
             if !self.isTranscodedStream && self.activeURL != nil {
@@ -671,7 +768,7 @@ final class MPVPlayerController: ObservableObject {
             self.bufferPreset = preset
         }
         mpvQueue.async { [weak self] in
-            guard let self, !self.isShuttingDown else { return }
+            guard let self, self.activeMPVHandle() != nil else { return }
             self.setProperty("demuxer-max-bytes", preset.rawValue)
             self.setProperty("demuxer-readahead-secs", preset.readaheadSecs)
         }
@@ -691,14 +788,14 @@ final class MPVPlayerController: ObservableObject {
 
     func pause() {
         mpvQueue.async { [weak self] in
-            guard let self, self.mpv != nil, !self.isShuttingDown else { return }
+            guard let self, self.activeMPVHandle() != nil else { return }
             self.setFlagProperty("pause", true)
         }
     }
 
     func togglePlayPause() {
         mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.mpv, !self.isShuttingDown else { return }
+            guard let self, let mpv = self.activeMPVHandle() else { return }
             var eof: Int32 = 0
             mpv_get_property(mpv, "eof-reached", MPV_FORMAT_FLAG, &eof)
             if eof != 0 {
@@ -723,12 +820,20 @@ final class MPVPlayerController: ObservableObject {
         _latestTimePos = clamped
         _lastPublishedTimePos = clamped
         uiStateLock.unlock()
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             self.telemetry.currentTime = clamped
-            if self.duration > 5 && abs(clamped - self.lastSavedTime) >= 4 {
-                self.lastSavedTime = clamped
-                self.progressSaveCallback?(clamped, self.duration)
+            // Debounce seek-triggered progress writes (1.5s) to avoid hammering SQLite during rapid scrubbing/arrow repeats
+            self.seekSaveWorkItem?.cancel()
+            let saveWork = DispatchWorkItem { [weak self] in
+                guard let self, !self.isShutdownFlagSet() else { return }
+                if self.duration > 5 && abs(clamped - self.lastSavedTime) >= 4 {
+                    self.lastSavedTime = clamped
+                    self.progressSaveCallback?(clamped, self.duration, false)
+                }
             }
+            self.seekSaveWorkItem = saveWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: saveWork)
         }
         if isTranscodedStream {
             guard canSeekInRAMCache(to: clamped) else { return }
@@ -762,7 +867,7 @@ final class MPVPlayerController: ObservableObject {
         UserDefaults.standard.set(clamped, forKey: "lumina.player.volume")
         DispatchQueue.main.async { self.volume = clamped }
         mpvQueue.async { [weak self] in
-            guard let mpv = self?.mpv, self?.isShuttingDown == false else { return }
+            guard let mpv = self?.activeMPVHandle() else { return }
             var v = clamped
             mpv_set_property(mpv, "volume", MPV_FORMAT_DOUBLE, &v)
         }
@@ -780,7 +885,7 @@ final class MPVPlayerController: ObservableObject {
         UserDefaults.standard.set(speed, forKey: "lumina.player.speed")
         DispatchQueue.main.async { self.playbackSpeed = speed }
         mpvQueue.async { [weak self] in
-            guard let mpv = self?.mpv, self?.isShuttingDown == false else { return }
+            guard let mpv = self?.activeMPVHandle() else { return }
             var s = speed
             mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &s)
         }
@@ -808,7 +913,7 @@ final class MPVPlayerController: ObservableObject {
     func setSubDelay(_ seconds: Double) {
         DispatchQueue.main.async { self.subDelay = seconds }
         mpvQueue.async { [weak self] in
-            guard let mpv = self?.mpv, self?.isShuttingDown == false else { return }
+            guard let mpv = self?.activeMPVHandle() else { return }
             var val = seconds
             mpv_set_property(mpv, "sub-delay", MPV_FORMAT_DOUBLE, &val)
         }
@@ -823,7 +928,9 @@ final class MPVPlayerController: ObservableObject {
         }
     }
 
-    func shutdown() {
+    func shutdown(isTerminating: Bool = false, skipProgressFlush: Bool = false) {
+        ActivePlayerRegistry.shared.unregister(self)
+
         renderLock.lock()
         if isShuttingDown {
             renderLock.unlock()
@@ -832,34 +939,67 @@ final class MPVPlayerController: ObservableObject {
         isShuttingDown = true
         let rctx = renderContext
         renderContext = nil
+        let ctxGL = glContext
+        glContext = nil
+        let renderPtr = renderCallbackBoxPtr
+        renderCallbackBoxPtr = nil
+        let mpvHandle = mpv
+        mpv = nil
+        let wakeupPtr = wakeupCallbackBoxPtr
+        wakeupCallbackBoxPtr = nil
         renderLock.unlock()
 
-        DispatchQueue.main.async { [weak self] in
-            self?.statsTimer?.invalidate()
-            self?.statsTimer = nil
-        }
+        // Neutralize all C callbacks immediately so no in-flight libmpv thread can touch `self`
+        callbackBox.clear()
 
-        uiStateLock.lock()
-        let finalPos = max(currentTime, _latestTimePos)
-        uiStateLock.unlock()
-        if finalPos > 2 && duration > 5 {
-            progressSaveCallback?(finalPos, duration)
+        if let timer = statsTimer {
+            if Thread.isMainThread {
+                timer.invalidate()
+            } else {
+                DispatchQueue.main.async { timer.invalidate() }
+            }
+            statsTimer = nil
         }
+        seekSaveWorkItem?.cancel()
+        seekSaveWorkItem = nil
+
+        if !skipProgressFlush {
+            uiStateLock.lock()
+            let finalPos = max(telemetry.currentTime, _latestTimePos)
+            uiStateLock.unlock()
+            if finalPos > 2 && duration > 5 {
+                progressSaveCallback?(finalPos, duration, isTerminating)
+            }
+        }
+        progressSaveCallback = nil
+        transcodeFallbackCallback = nil
         releaseSleepAssertion()
 
-        if let mpv {
-            mpv_set_wakeup_callback(mpv, nil, nil)
+        if let mpvHandle {
+            mpv_set_wakeup_callback(mpvHandle, nil, nil)
         }
         if let rctx {
             mpv_render_context_set_update_callback(rctx, nil, nil)
-            if let glContext {
-                CGLSetCurrentContext(glContext)
+            if let ctxGL {
+                CGLSetCurrentContext(ctxGL)
             }
             mpv_render_context_free(rctx)
         }
-        if let mpv {
-            mpv_terminate_destroy(mpv)
-            self.mpv = nil
+        if let renderPtr {
+            Unmanaged<MPVCallbackBox>.fromOpaque(renderPtr).release()
+        }
+
+        // Destroy mpv strictly on `mpvQueue` so it serializes AFTER any in-flight `mpv_wait_event`
+        // (eliminating UAF crashes) and NEVER blocks the main UI thread for up to 20s on stalled sockets!
+        if let mpvHandle {
+            mpvQueue.async {
+                mpv_terminate_destroy(mpvHandle)
+                if let wakeupPtr {
+                    Unmanaged<MPVCallbackBox>.fromOpaque(wakeupPtr).release()
+                }
+            }
+        } else if let wakeupPtr {
+            Unmanaged<MPVCallbackBox>.fromOpaque(wakeupPtr).release()
         }
     }
 
@@ -872,7 +1012,11 @@ final class MPVPlayerController: ObservableObject {
     }
 
     private func drainEvents() {
-        guard let mpv, !isShuttingDown else { return }
+        renderLock.lock()
+        let handle = self.mpv
+        let shuttingDown = self.isShuttingDown
+        renderLock.unlock()
+        guard let mpv = handle, !shuttingDown else { return }
         while true {
             guard let eventPtr = mpv_wait_event(mpv, 0) else { break }
             let event = eventPtr.pointee
@@ -1035,7 +1179,7 @@ final class MPVPlayerController: ObservableObject {
     }
 
     private func refreshTrackList() {
-        guard let mpv, !isShuttingDown else { return }
+        guard let mpv = activeMPVHandle() else { return }
         var count: Int64 = 0
         guard mpv_get_property(mpv, "track-list/count", MPV_FORMAT_INT64, &count) >= 0 else { return }
 
@@ -1095,7 +1239,7 @@ final class MPVPlayerController: ObservableObject {
                 idlePollTickCounter = 0
                 if duration > 5 && abs(currentTime - lastSavedTime) >= 25 {
                     lastSavedTime = currentTime
-                    progressSaveCallback?(currentTime, duration)
+                    progressSaveCallback?(currentTime, duration, false)
                 }
             }
             return
@@ -1103,7 +1247,7 @@ final class MPVPlayerController: ObservableObject {
         idlePollTickCounter = 0
 
         mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.mpv, !self.isShuttingDown else { return }
+            guard let self, let mpv = self.activeMPVHandle() else { return }
 
             var cacheSec: Double = 0
             mpv_get_property(mpv, "demuxer-cache-duration", MPV_FORMAT_DOUBLE, &cacheSec)
@@ -1224,7 +1368,7 @@ final class MPVPlayerController: ObservableObject {
                 let livePos = self.currentTime
                 if self.duration > 5 && abs(livePos - self.lastSavedTime) >= 25 {
                     self.lastSavedTime = livePos
-                    self.progressSaveCallback?(livePos, self.duration)
+                    self.progressSaveCallback?(livePos, self.duration, false)
                 }
             }
         }
@@ -1256,30 +1400,30 @@ final class MPVPlayerController: ObservableObject {
     // MARK: - Low-level libmpv helpers
 
     private func setOption(_ name: String, _ value: String) {
-        guard let mpv else { return }
+        guard let mpv = activeMPVHandle() else { return }
         mpv_set_option_string(mpv, name, value)
     }
 
     private func setProperty(_ name: String, _ value: String) {
-        guard let mpv else { return }
+        guard let mpv = activeMPVHandle() else { return }
         mpv_set_property_string(mpv, name, value)
     }
 
     private func setFlagProperty(_ name: String, _ value: Bool) {
-        guard let mpv else { return }
+        guard let mpv = activeMPVHandle() else { return }
         var flag: Int32 = value ? 1 : 0
         mpv_set_property(mpv, name, MPV_FORMAT_FLAG, &flag)
     }
 
     private func getStringProperty(_ name: String) -> String? {
-        guard let mpv else { return nil }
+        guard let mpv = activeMPVHandle() else { return nil }
         guard let ptr = mpv_get_property_string(mpv, name) else { return nil }
         defer { mpv_free(ptr) }
         return String(cString: ptr)
     }
 
     private func runCommand(_ args: [String]) {
-        guard let mpv else { return }
+        guard let mpv = activeMPVHandle() else { return }
         var cArgs: [UnsafePointer<CChar>?] = args.map { UnsafePointer(strdup($0)) }
         cArgs.append(nil)
         defer {

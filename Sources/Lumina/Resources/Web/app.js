@@ -1412,7 +1412,7 @@
       opt.classList.toggle('selected', opt.dataset.moreProto === k);
     });
 
-    $('asLocalSection').style.display = isLocal ? 'flex' : 'none';
+    if ($('asLocalSection')) $('asLocalSection').style.display = isLocal ? 'flex' : 'none';
     $('asRemoteSection').style.display = isLocal ? 'none' : 'flex';
     if (!isLocal) {
       const urlHints = {
@@ -1539,7 +1539,7 @@
     $('asSubpath').value = '';
     $('asUsername').value = '';
     $('asPassword').value = '';
-    $('asLocalPath').value = '';
+    if ($('asLocalPath')) $('asLocalPath').value = '';
     $('asDisplayName').value = '';
     $('asUseTls').checked = true;
     $('asAllowInsecure').checked = true;
@@ -1555,6 +1555,10 @@
     if (!src) return;
     closeMobileDrawer();
     const kindRaw = src.kindRaw || 'smb';
+    if (kindRaw === 'local') {
+      showToast('本地目录媒体库仅支持在 Mac 端应用中修改', true);
+      return;
+    }
     const ctype = src.contentType || 'mixed';
     addSrcState.kind = kindRaw;
     addSrcState.contentType = ctype;
@@ -1573,7 +1577,7 @@
     $('asSubpath').value = src.subpath || '';
     $('asUsername').value = src.username || '';
     $('asPassword').value = '';
-    $('asLocalPath').value = src.localPath || '';
+    if ($('asLocalPath')) $('asLocalPath').value = src.localPath || '';
     $('asDisplayName').value = src.name || '';
     $('asError').style.display = 'none';
     $('asSubmitBtn').disabled = false;
@@ -1658,12 +1662,8 @@
       name: $('asDisplayName').value.trim()
     };
     if (k === 'local') {
-      payload.localPath = $('asLocalPath').value.trim();
-      if (!payload.localPath) {
-        $('asError').textContent = '请填写 Mac 主机上的文件夹绝对路径';
-        $('asError').style.display = 'block';
-        return;
-      }
+      showToast('本地目录媒体库仅支持在 Mac 端应用中管理', true);
+      return;
     } else {
       payload.host = $('asHost').value.trim();
       payload.port = parseInt($('asPort').value.trim(), 10) || defaultPortForProto(k, $('asUseTls').checked);
@@ -2291,13 +2291,16 @@
   }
 
   let lastReportedPos = -1;
+  let lastReportedAt = 0;
   function reportProgress(force = false, useKeepalive = false) {
     const item = state.playingItem;
     if (!item || (!force && videoEl.paused)) return;
     const pos = effectiveCurrentTime();
     if (pos < 2) return;
-    if (!force && Math.abs(pos - lastReportedPos) < 4) return;
+    const now = Date.now();
+    if (!force && (now - lastReportedAt < 5000 || Math.abs(pos - lastReportedPos) < 10)) return;
     lastReportedPos = pos;
+    lastReportedAt = now;
     const url = state.isPrivate ? `/api/private/items/${item.id}/progress` : `/api/items/${item.id}/progress`;
     fetch(url, {
       method: 'POST',
@@ -2326,6 +2329,7 @@
     const closedItem = state.playingItem;
     reportProgress(true);
     lastReportedPos = -1;
+    lastReportedAt = 0;
     clearInterval(state.progressTimer);
     clearPendingDirectSeek();
     clearTimeout(seekDebounceTimer);
@@ -2453,8 +2457,11 @@
     const cacheKey = `${item.id}:${bucket}`;
     const blurEl = $('seekBlurBackdrop');
     if (previewCache.has(cacheKey)) {
+      const hitUrl = previewCache.get(cacheKey);
+      previewCache.delete(cacheKey);
+      previewCache.set(cacheKey, hitUrl);
       blurEl.onload = null;
-      blurEl.src = previewCache.get(cacheKey);
+      blurEl.src = hitUrl;
       blurEl.classList.add('show');
       $('playerLoading').classList.remove('show');
     } else if (!immediate) {
@@ -2660,7 +2667,7 @@
     clearTimeout(hudTimer);
     reportProgress(true);
   });
-  videoEl.addEventListener('seeked', () => reportProgress(true));
+  videoEl.addEventListener('seeked', () => reportProgress(false));
   videoEl.addEventListener('ended', () => reportProgress(true));
   videoEl.addEventListener('timeupdate', () => {
     if ($('playerStage').classList.contains('hud-hidden')) return;
@@ -2672,9 +2679,12 @@
     const previewEl = $('seekbarPreview');
     const imgEl = $('seekbarPreviewImg');
     if (previewCache.has(cacheKey)) {
+      const hitUrl = previewCache.get(cacheKey);
+      previewCache.delete(cacheKey);
+      previewCache.set(cacheKey, hitUrl);
       if (activeHoverBucket === bucket) {
         displayedPreviewBucket = bucket;
-        imgEl.src = previewCache.get(cacheKey);
+        imgEl.src = hitUrl;
         imgEl.classList.add('loaded');
         previewEl.classList.remove('loading');
       }
@@ -2693,7 +2703,27 @@
       const blob = await res.blob();
       if (!state.playingItem || state.playingItem.id !== item.id) return;
       const objUrl = URL.createObjectURL(blob);
+      // Bounded true-LRU cap (120 frames); never revokes a blob URL currently displayed in preview/backdrop
+      const MAX_PREVIEW_BLOBS = 120;
+      if (previewCache.has(cacheKey)) {
+        const old = previewCache.get(cacheKey);
+        previewCache.delete(cacheKey);
+        if (typeof old === 'string' && old.startsWith('blob:')
+            && old !== $('seekbarPreviewImg')?.src && old !== $('seekBlurBackdrop')?.src) {
+          URL.revokeObjectURL(old);
+        }
+      }
       previewCache.set(cacheKey, objUrl);
+      const activePreviewSrc = $('seekbarPreviewImg')?.src || '';
+      const activeBlurSrc = $('seekBlurBackdrop')?.src || '';
+      for (const [k, u] of Array.from(previewCache.entries())) {
+        if (previewCache.size <= MAX_PREVIEW_BLOBS) break;
+        if (k === cacheKey || u === activePreviewSrc || u === activeBlurSrc) continue;
+        previewCache.delete(k);
+        if (typeof u === 'string' && u.startsWith('blob:')) {
+          URL.revokeObjectURL(u);
+        }
+      }
       // Display immediately if this matches current hover OR we are actively sweeping and haven't landed on the final bucket yet
       if (activeHoverBucket === bucket || displayedPreviewBucket !== activeHoverBucket) {
         displayedPreviewBucket = bucket;
@@ -2730,8 +2760,11 @@
     const cacheKey = `${item.id}:${bucket}`;
     const imgEl = $('seekbarPreviewImg');
     if (previewCache.has(cacheKey)) {
+      const hitUrl = previewCache.get(cacheKey);
+      previewCache.delete(cacheKey);
+      previewCache.set(cacheKey, hitUrl);
       displayedPreviewBucket = bucket;
-      imgEl.src = previewCache.get(cacheKey);
+      imgEl.src = hitUrl;
       imgEl.classList.add('loaded');
       previewEl.classList.remove('loading');
       clearTimeout(previewDebounceTimer);
