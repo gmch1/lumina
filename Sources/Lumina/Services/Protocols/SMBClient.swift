@@ -209,12 +209,12 @@ final class SMBReadHandle {
         guard clampedLen > 0 else { return Data() }
 
         let sliceLimit = max(65_536, Int(maxReadSize))
-        // Fast path: single SMB2 PDU fits in one request
+        // Fast path: single SMB2 PDU fits in one request (use async pipelining for multi-slice reads!)
         if clampedLen <= sliceLimit {
             return try preadSingle(ctx: ctx, fh: fh, offset: offset, length: clampedLen)
         }
 
-        // High-throughput multi-credit pipelined async read (up to 4 concurrent SMB2 READs in flight!)
+        // High-throughput multi-credit pipelined async read (up to 8 concurrent SMB2 READs in flight!)
         return try preadPipelined(ctx: ctx, fh: fh, offset: offset, length: clampedLen, sliceSize: sliceLimit)
     }
 
@@ -263,7 +263,7 @@ final class SMBReadHandle {
         sliceSize: Int
     ) throws -> Data {
         let sliceCount = (length + sliceSize - 1) / sliceSize
-        let maxInFlight = 4
+        let maxInFlight = 8
         var buffer = Data(count: length)
         let state = AsyncPipelineState(sliceCount: sliceCount)
 
@@ -516,24 +516,43 @@ final class SMBReadHandle {
         }
     }
 
-    func close() {
-        guard let ctx else { return }
-        if isHealthy {
-            if let fh {
-                smb2_close(ctx, fh)
-                self.fh = nil
-            }
-            smb2_disconnect_share(ctx)
-        } else {
-            // Unhealthy/timed-out socket: skip blocking synchronous SMB2 CLOSE/DISCONNECT roundtrips
-            self.fh = nil
+    private static let asyncCloseQueue = DispatchQueue(label: "com.lumina.smb.asyncClose", qos: .utility, attributes: .concurrent)
+    private let closeLock = NSLock()
+
+    /// Closes this SMB handle without blocking the caller when the handle is unhealthy or expired.
+    /// For expired/evicted idle handles, tears down the socket off the caller's critical path (avoids up to 15s stalls!).
+    func close(nonBlocking: Bool = false) {
+        closeLock.lock()
+        guard let c = ctx else {
+            closeLock.unlock()
+            return
         }
-        smb2_destroy_context(ctx)
+        let f = fh
+        let healthy = isHealthy
         self.ctx = nil
+        self.fh = nil
+        closeLock.unlock()
+
+        if !healthy {
+            // Unhealthy/timed-out socket: skip blocking synchronous SMB2 CLOSE/DISCONNECT roundtrips immediately
+            smb2_destroy_context(c)
+            return
+        }
+        if nonBlocking {
+            Self.asyncCloseQueue.async {
+                if let f { smb2_close(c, f) }
+                smb2_disconnect_share(c)
+                smb2_destroy_context(c)
+            }
+        } else {
+            if let f { smb2_close(c, f) }
+            smb2_disconnect_share(c)
+            smb2_destroy_context(c)
+        }
     }
 
     deinit {
-        close()
+        close(nonBlocking: true)
     }
 }
 

@@ -263,6 +263,7 @@ final class PrivateSpaceManager: ObservableObject {
         lockObj.lock()
         sessionGeneration &+= 1
         masterKey = nil
+        privateCredentialsCache = nil
         shredTempSubtitlesUnsafe()
         lockObj.unlock()
 
@@ -279,6 +280,7 @@ final class PrivateSpaceManager: ObservableObject {
         lockObj.lock()
         sessionGeneration &+= 1
         masterKey = nil
+        privateCredentialsCache = nil
         try? FileManager.default.removeItem(at: privateRootDirectory)
         lockObj.unlock()
 
@@ -384,7 +386,9 @@ final class PrivateSpaceManager: ObservableObject {
         return stillValid ? img : nil
     }
 
-    // MARK: - Isolated Private Credential Vault
+    // MARK: - Isolated Private Credential Vault (RAM-cached while unlocked, zeroed on lock)
+
+    private var privateCredentialsCache: [String: String]?
 
     func savePrivatePassword(_ password: String, account: String) throws {
         lockObj.lock()
@@ -399,6 +403,7 @@ final class PrivateSpaceManager: ObservableObject {
         ensureDirectoriesUnsafe()
         try sealed.write(to: credentialsURL, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: credentialsURL.path)
+        privateCredentialsCache = map
     }
 
     func loadPrivatePassword(account: String) -> String? {
@@ -418,15 +423,19 @@ final class PrivateSpaceManager: ObservableObject {
            let sealed = try? AES.GCM.seal(json, using: key).combined {
             try? sealed.write(to: credentialsURL, options: .atomic)
         }
+        privateCredentialsCache = map
     }
 
     private func loadPrivateCredentialsUnsafe(using key: SymmetricKey) -> [String: String] {
+        if let cached = privateCredentialsCache { return cached }
         guard let raw = try? Data(contentsOf: credentialsURL),
               let box = try? AES.GCM.SealedBox(combined: raw),
               let plain = try? AES.GCM.open(box, using: key),
               let map = try? JSONDecoder().decode([String: String].self, from: plain) else {
+            privateCredentialsCache = [:]
             return [:]
         }
+        privateCredentialsCache = map
         return map
     }
 

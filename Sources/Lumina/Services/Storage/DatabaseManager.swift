@@ -854,6 +854,9 @@ final class DatabaseManager {
             execute("BEGIN TRANSACTION;")
             defer { execute("COMMIT;") }
 
+            let saveStmt = prepareSaveItemStatementUnsafe()
+            defer { if let saveStmt { sqlite3_finalize(saveStmt) } }
+
             for var item in items {
                 let ct = sourceTypes[item.sourceId] ?? .mixed
                 let parsed = FilenameParser.parse(relativePath: item.relativePath, contentType: ct)
@@ -867,8 +870,13 @@ final class DatabaseManager {
                 item.episodeNumber = parsed.episodeNumber
                 item.qualityTags = parsed.qualityTags
                 item.scraperVersion = AppVersions.scraperVersion
-                saveItemUnsafe(item)
+                if let saveStmt {
+                    executeSaveItemUnsafe(item, stmt: saveStmt)
+                } else {
+                    saveItemUnsafe(item)
+                }
             }
+            if let saveStmt { sqlite3_reset(saveStmt) }
             return items.count
         }
     }
@@ -922,6 +930,9 @@ final class DatabaseManager {
                     sqlite3_finalize(delStmt)
                 }
             }
+
+            let saveStmt = prepareSaveItemStatementUnsafe()
+            defer { if let saveStmt { sqlite3_finalize(saveStmt) } }
 
             for var item in items {
                 let fp = MediaItem.makeFingerprint(size: item.fileSize, modifiedAt: item.modifiedAt)
@@ -1000,7 +1011,11 @@ final class DatabaseManager {
                     item.scraperVersion = AppVersions.scraperVersion
                     item.thumbnailVersion = 0
                 }
-                saveItemUnsafe(item)
+                if let saveStmt {
+                    executeSaveItemUnsafe(item, stmt: saveStmt)
+                } else {
+                    saveItemUnsafe(item)
+                }
             }
         }
     }
@@ -1250,7 +1265,7 @@ final class DatabaseManager {
         return try? jsonDecoder.decode(EncryptedPlaybackPayload.self, from: data)
     }
 
-    private func saveItemUnsafe(_ item: MediaItem) {
+    private func prepareSaveItemStatementUnsafe() -> OpaquePointer? {
         // Use ON CONFLICT(id) DO UPDATE instead of INSERT OR REPLACE so SQLite updates in-place
         // without DELETE+INSERT index churn or triggering ON DELETE CASCADE on saved_subtitles!
         let sql = """
@@ -1302,8 +1317,19 @@ final class DatabaseManager {
             camera_model = excluded.camera_model;
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        return stmt
+    }
+
+    private func saveItemUnsafe(_ item: MediaItem) {
+        guard let stmt = prepareSaveItemStatementUnsafe() else { return }
         defer { sqlite3_finalize(stmt) }
+        executeSaveItemUnsafe(item, stmt: stmt)
+    }
+
+    private func executeSaveItemUnsafe(_ item: MediaItem, stmt: OpaquePointer?) {
+        sqlite3_reset(stmt)
+        sqlite3_clear_bindings(stmt)
 
         bindText(stmt, 1, item.id.uuidString)
         bindText(stmt, 2, item.sourceId.uuidString)

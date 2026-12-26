@@ -1023,26 +1023,53 @@ struct PlayerOverlayView: View {
         }
 
         let isPriv = library.isPrivateMode
-        // Instant 0ms hit from RAM cache (exact bucket, or nearest prewarmed frame as 0ms placeholder)
-        if let cached = SeekThumbnailService.shared.cachedJPEG(itemId: item.id, bucketSeconds: bucket, isPrivate: isPriv),
-           let img = NSImage(data: cached) {
+        let itemId = item.id
+        // Instant 0ms hit from pre-decoded image cache (zero main-thread JPEG decoding!)
+        if let decodedHit = SeekThumbnailService.shared.cachedDecodedImage(itemId: itemId, bucketSeconds: bucket, isPrivate: isPriv) {
             hoverPreviewWorkItem?.cancel()
             hoverPreviewBucket = bucket
-            hoverPreviewImage = img
+            hoverPreviewImage = decodedHit
             return
         }
-        if let nearest = SeekThumbnailService.shared.nearestCachedJPEG(itemId: item.id, seconds: seconds, maxDeltaSeconds: 90, isPrivate: isPriv),
-           let img = NSImage(data: nearest.data) {
+        if let cached = SeekThumbnailService.shared.cachedJPEG(itemId: itemId, bucketSeconds: bucket, isPrivate: isPriv) {
+            hoverPreviewWorkItem?.cancel()
+            Task.detached(priority: .userInitiated) {
+                if let img = SeekThumbnailService.shared.decodeAndCacheImage(from: cached, itemId: itemId, bucketSeconds: bucket, isPrivate: isPriv) {
+                    await MainActor.run {
+                        guard self.item.id == itemId, (!isPriv || library.isPrivateMode), hoverRequestedBucket == bucket else { return }
+                        hoverPreviewBucket = bucket
+                        hoverPreviewImage = img
+                    }
+                }
+            }
+            return
+        }
+        if let nearest = SeekThumbnailService.shared.nearestCachedJPEG(itemId: itemId, seconds: seconds, maxDeltaSeconds: 90, isPrivate: isPriv) {
             let currentDist = hoverPreviewBucket >= 0 ? abs(hoverPreviewBucket - bucket) : Int.max
             let nearestDist = abs(nearest.bucket - bucket)
             if hoverPreviewImage == nil || nearestDist < currentDist {
-                hoverPreviewBucket = nearest.bucket
-                hoverPreviewImage = img
+                if let decodedNearest = SeekThumbnailService.shared.cachedDecodedImage(itemId: itemId, bucketSeconds: nearest.bucket, isPrivate: isPriv) {
+                    hoverPreviewBucket = nearest.bucket
+                    hoverPreviewImage = decodedNearest
+                } else {
+                    Task.detached(priority: .userInitiated) {
+                        if let img = SeekThumbnailService.shared.decodeAndCacheImage(from: nearest.data, itemId: itemId, bucketSeconds: nearest.bucket, isPrivate: isPriv) {
+                            await MainActor.run {
+                                guard self.item.id == itemId, (!isPriv || library.isPrivateMode), hoverPreviewBucket != hoverRequestedBucket else { return }
+                                let liveCurDist = hoverPreviewBucket >= 0 ? abs(hoverPreviewBucket - hoverRequestedBucket) : Int.max
+                                let liveNewDist = abs(nearest.bucket - hoverRequestedBucket)
+                                if hoverPreviewImage == nil || liveNewDist < liveCurDist {
+                                    hoverPreviewBucket = nearest.bucket
+                                    hoverPreviewImage = img
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
         guard let inputStr = cachedOriginalInput ?? library.mediaInputString(for: item, quality: .original) else { return }
-        let itemId = item.id
         let dispatchFetch = {
             lastHoverDispatchAt = Date()
             Task {
@@ -1052,12 +1079,17 @@ struct PlayerOverlayView: View {
                     seconds: seconds,
                     duration: dur,
                     isPrivate: isPriv
-                ), let img = NSImage(data: data) {
-                    await MainActor.run {
-                        guard self.item.id == itemId else { return }
-                        if hoverPreviewBucket != hoverRequestedBucket || bucket == hoverRequestedBucket {
-                            hoverPreviewBucket = bucket
-                            hoverPreviewImage = img
+                ) {
+                    let img = await Task.detached(priority: .userInitiated) {
+                        SeekThumbnailService.shared.decodeAndCacheImage(from: data, itemId: itemId, bucketSeconds: bucket, isPrivate: isPriv)
+                    }.value
+                    if let img {
+                        await MainActor.run {
+                            guard self.item.id == itemId, (!isPriv || library.isPrivateMode) else { return }
+                            if hoverPreviewBucket != hoverRequestedBucket || bucket == hoverRequestedBucket {
+                                hoverPreviewBucket = bucket
+                                hoverPreviewImage = img
+                            }
                         }
                     }
                 }
@@ -1092,11 +1124,25 @@ struct PlayerOverlayView: View {
 
             let dur = player.duration > 1 ? player.duration : item.duration
             let isPriv = library.isPrivateMode
+            let itemId = item.id
             let bucket = SeekThumbnailService.quantizedBucket(seconds: clamped, duration: dur)
-            if let cached = SeekThumbnailService.shared.cachedJPEG(itemId: item.id, bucketSeconds: bucket, isPrivate: isPriv)
-                ?? SeekThumbnailService.shared.nearestCachedJPEG(itemId: item.id, seconds: clamped, maxDeltaSeconds: 90, isPrivate: isPriv)?.data,
-               let img = NSImage(data: cached) {
+            let fallbackCached: (data: Data, bucket: Int)? =
+                SeekThumbnailService.shared.cachedJPEG(itemId: itemId, bucketSeconds: bucket, isPrivate: isPriv).map { ($0, bucket) }
+                ?? SeekThumbnailService.shared.nearestCachedJPEG(itemId: itemId, seconds: clamped, maxDeltaSeconds: 90, isPrivate: isPriv)
+
+            if let img = SeekThumbnailService.shared.cachedDecodedImage(itemId: itemId, bucketSeconds: bucket, isPrivate: isPriv) {
                 seekBlurPreviewImage = img
+            } else if let fb = fallbackCached {
+                Task.detached(priority: .userInitiated) {
+                    // Store under `fb.bucket` (NOT `bucket`) so nearest-frame fallback never poisons exact hover buckets!
+                    if let img = SeekThumbnailService.shared.decodeAndCacheImage(from: fb.data, itemId: itemId, bucketSeconds: fb.bucket, isPrivate: isPriv) {
+                        await MainActor.run {
+                            if self.item.id == itemId && (!isPriv || library.isPrivateMode) && (player.isBuffering || pendingDebouncedSeekTarget != nil) {
+                                seekBlurPreviewImage = img
+                            }
+                        }
+                    }
+                }
             } else if let inputStr = cachedOriginalInput ?? library.mediaInputString(for: item, quality: .original) {
                 let itemId = item.id
                 Task {

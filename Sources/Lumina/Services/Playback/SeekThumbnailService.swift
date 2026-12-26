@@ -15,8 +15,21 @@ final class SeekThumbnailService: @unchecked Sendable {
 
     private let normalCache = NSCache<NSString, NSData>()
     private let privateCache = NSCache<NSString, NSData>()
+    private let normalImageCache = NSCache<NSString, NSImage>()
+    private let privateImageCache = NSCache<NSString, NSImage>()
     private let interactiveQueue = DispatchQueue(label: "com.lumina.seek.thumbnails.interactive", qos: .userInitiated, attributes: .concurrent)
     private let backgroundQueue = DispatchQueue(label: "com.lumina.seek.thumbnails.bg", qos: .background)
+
+    private struct PendingInteractiveRequest {
+        let itemId: UUID
+        let itemKey: String
+        let cacheKey: String
+        let input: String
+        let bucket: Int
+        let isPrivate: Bool
+        let privateGen: UInt64?
+        let cancelPrevious: Bool
+    }
 
     private let lock = NSLock()
     private struct PooledAVSession {
@@ -28,6 +41,9 @@ final class SeekThumbnailService: @unchecked Sendable {
     private let maxAVSessions = 6
     /// Tracks the latest interactive hover bucket per `itemKey` so stale queued decodes skip immediately.
     private var latestInteractiveBucketByItem: [String: Int] = [:]
+    /// Strict 1-active + 1-pending latest-wins scheduler per itemKey (prevents GCD thread explosion on rapid scrubbing!).
+    private var runningInteractiveItems: Set<String> = []
+    private var pendingInteractiveByItem: [String: PendingInteractiveRequest] = [:]
     /// Track cached bucket timestamps per `itemKey` for O(1) nearest-neighbor 0ms fallback previews.
     private var cachedBucketsByItem: [String: Set<Int>] = [:]
     /// Up to 3 concurrent interactive fallback ffmpeg processes per itemKey.
@@ -98,8 +114,35 @@ final class SeekThumbnailService: @unchecked Sendable {
     }
 
     private init() {
-        normalCache.totalCostLimit = 32 * 1024 * 1024   // 32 MB RAM cap (~4,000+ preview frames)
-        privateCache.totalCostLimit = 16 * 1024 * 1024  // 16 MB RAM cap, wiped on lock
+        normalCache.totalCostLimit = 32 * 1024 * 1024        // 32 MB JPEG bytes RAM cap (~4,000+ preview frames)
+        privateCache.totalCostLimit = 16 * 1024 * 1024       // 16 MB JPEG bytes RAM cap, wiped on lock
+        normalImageCache.totalCostLimit = 24 * 1024 * 1024   // 24 MB pre-decoded CGImage hover cache (~90 frames)
+        privateImageCache.totalCostLimit = 12 * 1024 * 1024  // 12 MB private pre-decoded hover cache, wiped on lock
+    }
+
+    /// Returns a pre-decoded `NSImage` for zero-cost main-thread hover display (never decodes JPEG on UI thread).
+    func cachedDecodedImage(itemId: UUID, bucketSeconds: Int, isPrivate: Bool) -> NSImage? {
+        let key = cacheKey(itemId: itemId, bucket: bucketSeconds, isPrivate: isPrivate) as NSString
+        let cache = isPrivate ? privateImageCache : normalImageCache
+        return cache.object(forKey: key)
+    }
+
+    /// Eagerly decodes JPEG preview bytes on a background thread and stores the resulting image in RAM.
+    func decodeAndCacheImage(from jpeg: Data, itemId: UUID, bucketSeconds: Int, isPrivate: Bool) -> NSImage? {
+        let privateGen: UInt64? = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+        if isPrivate && privateGen == nil { return nil }
+        let key = cacheKey(itemId: itemId, bucket: bucketSeconds, isPrivate: isPrivate) as NSString
+        let cache = isPrivate ? privateImageCache : normalImageCache
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let img = ThumbnailMemoryCache.decodeEagerly(fromData: jpeg, maxPixelSize: 480) else { return nil }
+        if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { return nil }
+        let cost = max(1, Int(img.size.width * img.size.height) * 4)
+        cache.setObject(img, forKey: key, cost: cost)
+        if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            privateImageCache.removeAllObjects()
+            return nil
+        }
+        return img
     }
 
     /// Bucket interval scales with duration: 5s for short clips (<10m), 10s for standard movies/episodes.
@@ -119,6 +162,7 @@ final class SeekThumbnailService: @unchecked Sendable {
         var toTerminate: [Process] = []
         var sessionsToClose: [PersistentAVPreviewSession] = []
         var keysToRemove: [String] = []
+        var droppedWaiters: [CheckedContinuation<Data?, Never>] = []
         for itemId in itemIds {
             let key = prefix + itemId.uuidString
             prewarmTokens.removeValue(forKey: key)
@@ -128,6 +172,12 @@ final class SeekThumbnailService: @unchecked Sendable {
                 }
             }
             latestInteractiveBucketByItem.removeValue(forKey: key)
+            if let pending = pendingInteractiveByItem.removeValue(forKey: key) {
+                if let w = inFlightWaiters.removeValue(forKey: pending.cacheKey) {
+                    droppedWaiters.append(contentsOf: w)
+                    activeInteractiveCount = max(0, activeInteractiveCount - 1)
+                }
+            }
             if let sess = avSessionsByItem.removeValue(forKey: key) {
                 sessionsToClose.append(sess.session)
             }
@@ -139,8 +189,11 @@ final class SeekThumbnailService: @unchecked Sendable {
             }
         }
         lock.unlock()
+        for w in droppedWaiters { w.resume(returning: nil) }
+        let imgCache = isPrivate ? privateImageCache : normalImageCache
         for ck in keysToRemove {
             cache.removeObject(forKey: ck as NSString)
+            imgCache.removeObject(forKey: ck as NSString)
         }
         for s in sessionsToClose { s.close() }
         for p in toTerminate where p.isRunning { p.terminate() }
@@ -148,12 +201,21 @@ final class SeekThumbnailService: @unchecked Sendable {
 
     func purgePrivateCache() {
         privateCache.removeAllObjects()
+        privateImageCache.removeAllObjects()
         lock.lock()
         var toTerminate: [Process] = []
         var sessionsToClose: [PersistentAVPreviewSession] = []
+        var droppedWaiters: [CheckedContinuation<Data?, Never>] = []
         for (k, sess) in avSessionsByItem where k.hasPrefix("prv:") {
             sessionsToClose.append(sess.session)
             avSessionsByItem.removeValue(forKey: k)
+        }
+        for (k, pending) in pendingInteractiveByItem where k.hasPrefix("prv:") {
+            pendingInteractiveByItem.removeValue(forKey: k)
+            if let w = inFlightWaiters.removeValue(forKey: pending.cacheKey) {
+                droppedWaiters.append(contentsOf: w)
+                activeInteractiveCount = max(0, activeInteractiveCount - 1)
+            }
         }
         cachedBucketsByItem = cachedBucketsByItem.filter { !$0.key.hasPrefix("prv:") }
         latestInteractiveBucketByItem = latestInteractiveBucketByItem.filter { !$0.key.hasPrefix("prv:") }
@@ -167,6 +229,7 @@ final class SeekThumbnailService: @unchecked Sendable {
         }
         prewarmTokens = prewarmTokens.filter { !$0.key.hasPrefix("prv:") }
         lock.unlock()
+        for w in droppedWaiters { w.resume(returning: nil) }
         for s in sessionsToClose { s.close() }
         for p in toTerminate where p.isRunning { p.terminate() }
     }
@@ -194,8 +257,10 @@ final class SeekThumbnailService: @unchecked Sendable {
     func trimMemoryCache(isPrivate: Bool) {
         if isPrivate {
             privateCache.removeAllObjects()
+            privateImageCache.removeAllObjects()
         } else {
             normalCache.removeAllObjects()
+            normalImageCache.removeAllObjects()
         }
         let prefix = isPrivate ? "prv:" : "pub:"
         lock.lock()
@@ -228,6 +293,14 @@ final class SeekThumbnailService: @unchecked Sendable {
         let sessionsToClose = avSessionsByItem.values.map(\.session)
         avSessionsByItem.removeAll()
         latestInteractiveBucketByItem.removeAll()
+        var droppedWaiters: [CheckedContinuation<Data?, Never>] = []
+        for pending in pendingInteractiveByItem.values {
+            if let w = inFlightWaiters.removeValue(forKey: pending.cacheKey) {
+                droppedWaiters.append(contentsOf: w)
+                activeInteractiveCount = max(0, activeInteractiveCount - 1)
+            }
+        }
+        pendingInteractiveByItem.removeAll()
         var toTerminate: [Process] = Array(activeBackgroundProcByItem.values)
         activeBackgroundProcByItem.removeAll()
         for procs in activeInteractiveProcsByItem.values {
@@ -235,6 +308,7 @@ final class SeekThumbnailService: @unchecked Sendable {
         }
         activeInteractiveProcsByItem.removeAll()
         lock.unlock()
+        for w in droppedWaiters { w.resume(returning: nil) }
         for s in sessionsToClose { s.close() }
         for p in toTerminate where p.isRunning { p.terminate() }
     }
@@ -309,7 +383,8 @@ final class SeekThumbnailService: @unchecked Sendable {
             if !buckets.contains(b) { buckets.append(b) }
         }
 
-        backgroundQueue.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+        // Delay pre-warming by 3.5s so initial video playback startup gets 100% of NAS Wi-Fi bandwidth!
+        backgroundQueue.asyncAfter(deadline: .now() + 3.5) { [weak self] in
             guard let self else { return }
             defer {
                 self.lock.lock()
@@ -402,11 +477,34 @@ final class SeekThumbnailService: @unchecked Sendable {
         let cKey = cacheKey(itemId: itemId, bucket: bucket, isPrivate: isPrivate)
 
         return await withCheckedContinuation { cont in
+            var supersededWaiters: [CheckedContinuation<Data?, Never>] = []
+            var shouldSpawnWorker = false
+            let req = PendingInteractiveRequest(
+                itemId: itemId,
+                itemKey: itemKey,
+                cacheKey: cKey,
+                input: input,
+                bucket: bucket,
+                isPrivate: isPrivate,
+                privateGen: privateGen,
+                cancelPrevious: cancelPrevious
+            )
+
             lock.lock()
             if var waiters = inFlightWaiters[cKey] {
                 waiters.append(cont)
                 inFlightWaiters[cKey] = waiters
+                if cancelPrevious {
+                    // User hovered back onto an already in-flight bucket -> restore it as latest & drop stale pending!
+                    latestInteractiveBucketByItem[itemKey] = bucket
+                    if let pending = pendingInteractiveByItem[itemKey], pending.cacheKey != cKey {
+                        pendingInteractiveByItem.removeValue(forKey: itemKey)
+                        supersededWaiters = inFlightWaiters.removeValue(forKey: pending.cacheKey) ?? []
+                        activeInteractiveCount = max(0, activeInteractiveCount - 1)
+                    }
+                }
                 lock.unlock()
+                for w in supersededWaiters { w.resume(returning: nil) }
                 return
             }
             inFlightWaiters[cKey] = [cont]
@@ -414,98 +512,128 @@ final class SeekThumbnailService: @unchecked Sendable {
             if cancelPrevious {
                 latestInteractiveBucketByItem[itemKey] = bucket
             }
+            if runningInteractiveItems.contains(itemKey) {
+                // Overwrite pending slot (latest-wins!) and immediately unblock any superseded waiters
+                if let replaced = pendingInteractiveByItem.updateValue(req, forKey: itemKey),
+                   replaced.cacheKey != cKey {
+                    supersededWaiters = inFlightWaiters.removeValue(forKey: replaced.cacheKey) ?? []
+                    activeInteractiveCount = max(0, activeInteractiveCount - 1)
+                }
+            } else {
+                runningInteractiveItems.insert(itemKey)
+                shouldSpawnWorker = true
+            }
             lock.unlock()
+
+            for w in supersededWaiters {
+                w.resume(returning: nil)
+            }
+            guard shouldSpawnWorker else { return }
 
             interactiveQueue.async { [weak self] in
                 guard let self else {
                     cont.resume(returning: nil)
                     return
                 }
-                defer {
-                    self.lock.lock()
-                    self.activeInteractiveCount = max(0, self.activeInteractiveCount - 1)
-                    self.lock.unlock()
-                }
-
-                let isPrivateStillValid: () -> Bool = {
-                    guard let gen = privateGen else { return true }
-                    return PrivateSpaceManager.shared.isSessionValid(generation: gen)
-                }
-
-                let checkSuperseded: () -> Bool = {
-                    guard cancelPrevious else { return false }
-                    self.lock.lock()
-                    defer { self.lock.unlock() }
-                    if let latest = self.latestInteractiveBucketByItem[itemKey], latest != bucket {
-                        return true
-                    }
-                    return false
-                }
-                let isSuperseded = checkSuperseded()
-
-                let result: Data?
-                if !isPrivateStillValid() {
-                    result = nil
-                } else if let hit = self.cachedJPEG(itemId: itemId, bucketSeconds: bucket, isPrivate: isPrivate) {
-                    result = isPrivateStillValid() ? hit : nil
-                } else if isSuperseded {
-                    result = nil
-                } else {
-                    // Primary fast path: persistent in-process CLibAV session (~30–80ms, zero fork/exec!)
-                    let session = self.sessionFor(itemKey: itemKey, input: input)
-                    if let fastJPEG = session.extractFrameSync(
-                        at: Double(bucket),
-                        shouldAbort: { !isPrivateStillValid() || checkSuperseded() }
-                    ) {
-                        if isPrivateStillValid() {
-                            self.storeCachedJPEG(fastJPEG, itemId: itemId, itemKey: itemKey, bucket: bucket, isPrivate: isPrivate)
-                            if !isPrivateStillValid() {
-                                self.purgePrivateCache()
-                                result = nil
-                            } else {
-                                result = fastJPEG
-                            }
-                        } else {
-                            if isPrivate { self.purgePrivateCache() }
-                            result = nil
-                        }
-                    } else if !isPrivateStillValid() || checkSuperseded() {
-                        // Never spawn external ffmpeg CLI fallback if Private Space locked or mouse moved past!
-                        if isPrivate && !isPrivateStillValid() { self.purgePrivateCache() }
-                        result = nil
-                    } else if let fallbackJPEG = self.extractFrameSync(
-                        itemKey: itemKey,
-                        input: Self.previewTaggedInput(input),
-                        bucket: bucket,
-                        isInteractive: true,
-                        maxConcurrentForItem: cancelPrevious ? 3 : 4,
-                        timeoutSeconds: 8.0
-                    ) {
-                        if isPrivateStillValid() {
-                            self.storeCachedJPEG(fallbackJPEG, itemId: itemId, itemKey: itemKey, bucket: bucket, isPrivate: isPrivate)
-                            if !isPrivateStillValid() {
-                                self.purgePrivateCache()
-                                result = nil
-                            } else {
-                                result = fallbackJPEG
-                            }
-                        } else {
-                            if isPrivate { self.purgePrivateCache() }
-                            result = nil
-                        }
-                    } else {
-                        result = nil
-                    }
-                }
-
-                self.lock.lock()
-                let waiters = self.inFlightWaiters.removeValue(forKey: cKey) ?? []
-                self.lock.unlock()
-                for w in waiters {
-                    w.resume(returning: result)
-                }
+                self.drainInteractiveLoop(initialRequest: req)
             }
         }
+    }
+
+    /// Strict 1-worker-per-item latest-wins loop: processes `initialRequest`, then immediately picks up
+    /// the latest pending bucket if the user kept hovering, without spawning unbounded GCD threads.
+    private func drainInteractiveLoop(initialRequest: PendingInteractiveRequest) {
+        var current: PendingInteractiveRequest? = initialRequest
+        while let req = current {
+            let result = executeInteractiveRequest(req)
+
+            lock.lock()
+            let waiters = inFlightWaiters.removeValue(forKey: req.cacheKey) ?? []
+            activeInteractiveCount = max(0, activeInteractiveCount - 1)
+            if let next = pendingInteractiveByItem.removeValue(forKey: req.itemKey) {
+                current = next
+            } else {
+                runningInteractiveItems.remove(req.itemKey)
+                current = nil
+            }
+            lock.unlock()
+
+            for w in waiters {
+                w.resume(returning: result)
+            }
+        }
+    }
+
+    private func executeInteractiveRequest(_ req: PendingInteractiveRequest) -> Data? {
+        let isPrivateStillValid: () -> Bool = {
+            guard let gen = req.privateGen else { return true }
+            return PrivateSpaceManager.shared.isSessionValid(generation: gen)
+        }
+
+        let checkSuperseded: () -> Bool = {
+            guard req.cancelPrevious else { return false }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            if let latest = self.latestInteractiveBucketByItem[req.itemKey], latest != req.bucket {
+                return true
+            }
+            return false
+        }
+
+        if !isPrivateStillValid() {
+            if req.isPrivate { purgePrivateCache() }
+            return nil
+        }
+        if let hit = cachedJPEG(itemId: req.itemId, bucketSeconds: req.bucket, isPrivate: req.isPrivate) {
+            return isPrivateStillValid() ? hit : nil
+        }
+        if checkSuperseded() {
+            return nil
+        }
+
+        // Primary fast path: persistent in-process CLibAV + VideoToolbox session (~10–40ms, zero fork/exec!)
+        let session = sessionFor(itemKey: req.itemKey, input: req.input)
+        if let fastJPEG = session.extractFrameSync(
+            at: Double(req.bucket),
+            shouldAbort: { !isPrivateStillValid() || checkSuperseded() }
+        ) {
+            if isPrivateStillValid() {
+                storeCachedJPEG(fastJPEG, itemId: req.itemId, itemKey: req.itemKey, bucket: req.bucket, isPrivate: req.isPrivate)
+                if !isPrivateStillValid() {
+                    purgePrivateCache()
+                    return nil
+                }
+                return fastJPEG
+            } else {
+                if req.isPrivate { purgePrivateCache() }
+                return nil
+            }
+        }
+        if !isPrivateStillValid() || checkSuperseded() {
+            if req.isPrivate && !isPrivateStillValid() { purgePrivateCache() }
+            return nil
+        }
+        if let fallbackJPEG = extractFrameSync(
+            itemKey: req.itemKey,
+            input: Self.previewTaggedInput(req.input),
+            bucket: req.bucket,
+            isInteractive: true,
+            maxConcurrentForItem: req.cancelPrevious ? 2 : 3,
+            timeoutSeconds: 8.0
+        ) {
+            if isPrivateStillValid() {
+                storeCachedJPEG(fallbackJPEG, itemId: req.itemId, itemKey: req.itemKey, bucket: req.bucket, isPrivate: req.isPrivate)
+                if !isPrivateStillValid() {
+                    purgePrivateCache()
+                    return nil
+                }
+                return fallbackJPEG
+            } else {
+                if req.isPrivate { purgePrivateCache() }
+                return nil
+            }
+        }
+        return nil
     }
 
     private func extractFrameSync(

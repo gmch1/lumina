@@ -182,6 +182,55 @@ enum FilenameParser {
         )
     }
 
+    // MARK: - Pre-compiled Static Regular Expressions (compiled once, reused across 20k+ files!)
+
+    private static func compileRegex(_ pattern: String) -> NSRegularExpression {
+        try! NSRegularExpression(pattern: pattern)
+    }
+
+    private static let seasonEpisodeRegexes: [(regex: NSRegularExpression, hasSeason: Bool)] = [
+        (compileRegex(#"(?i)(?:^|[\s._\-\[\(])S(\d{1,2})[\s._\-]?E(\d{1,3})(?:$|[\s._\-\]\)])"#), true),
+        (compileRegex(#"(?i)(?:^|[\s._\-])(\d{1,2})x(\d{1,3})(?:$|[\s._\-])"#), true),
+        (compileRegex(#"第\s*(\d{1,2})\s*季\s*第\s*(\d{1,3})\s*[集话話]"#), true),
+        (compileRegex(#"(?i)(?:^|[\s._\-\[\(])EP?(\d{1,3})(?:$|[\s._\-\]\)])"#), false),
+        (compileRegex(#"第\s*(\d{1,3})\s*[集话話]"#), false)
+    ]
+
+    private static let seasonOnlyRegexes: [NSRegularExpression] = [
+        compileRegex(#"(?i)(?:^|[\s._\-\[\(])S(\d{1,2})(?:$|[\s._\-\]\)])"#),
+        compileRegex(#"(?i)Season[\s._\-]*(\d{1,2})"#),
+        compileRegex(#"第\s*(\d{1,2})\s*季"#)
+    ]
+
+    private static let seasonFolderRegex = compileRegex(#"^(season\s*\d+|s\d{1,2}|第\s*\d+\s*季)$"#)
+    private static let cnPromoRegex = compileRegex(#"【[^】]*】"#)
+    private static let bracketMetaRegex = compileRegex(#"\[[^\]]*\]"#)
+    private static let techCutRegex = compileRegex(#"(?i)(?:^|[\s._\-])(?:(?:19\d{2}|20\d{2})(?:[\s._\-]|$)|S\d{1,2}(?:E\d{1,3})?(?:[\s._\-]|$)|2160p|1080p|720p|480p|4K|UHD|WEB[\-.]?DL|WEBRip|BluRay|BDRip|REMUX|HDR\d*|DV|DoVi|H\.?265|H\.?264|x265|x264|HEVC|AV1|HQ\.WEB|DSNP|NF\.WEB|ATVP|DTS|DDP|AAC|120fps|60fps)"#)
+    private static let trailingGroupRegex = compileRegex(#"-[A-Za-z0-9]+$"#)
+    private static let bilingualSplitRegex = compileRegex(#"^([\p{Han}\p{Hiragana}\p{Katakana}0-9：:·\-\s]+?)\s+([A-Za-z][A-Za-z0-9\s':,\-&]+)$"#)
+    private static let multiSpaceRegex = compileRegex(#"\s+"#)
+    private static let seriesKeyNormRegex = compileRegex(#"[\s._\-:：·]+"#)
+    private static let seriesKeyFallbackRegex = compileRegex(#"[\s._\-]+"#)
+    private static let yearRegex = compileRegex(#"(?:^|[\s._\-\(\[])((?:19|20)\d{2})(?:$|[\s._\-\)\]])"#)
+
+    private static let qualityTagRules: [(regex: NSRegularExpression, label: String)] = [
+        (compileRegex(#"(?i)(?:2160p|4K|UHD)"#), "4K"),
+        (compileRegex(#"(?i)1080p"#), "1080p"),
+        (compileRegex(#"(?i)720p"#), "720p"),
+        (compileRegex(#"(?i)(?:\bDV\b|DoVi|Dolby[\s.]?Vision)"#), "DV"),
+        (compileRegex(#"(?i)HDR10\+"#), "HDR10+"),
+        (compileRegex(#"(?i)\bHDR\d*\b"#), "HDR"),
+        (compileRegex(#"(?i)(?:H\.?265|x265|HEVC)"#), "HEVC"),
+        (compileRegex(#"(?i)\bAV1\b"#), "AV1"),
+        (compileRegex(#"(?i)(?:120fps|120帧)"#), "120fps"),
+        (compileRegex(#"(?i)60fps"#), "60fps"),
+        (compileRegex(#"(?i)Atmos"#), "Atmos"),
+        (compileRegex(#"(?i)DTS"#), "DTS"),
+        (compileRegex(#"(?i)DDP"#), "DDP"),
+        (compileRegex(#"高码版"#), "高码"),
+        (compileRegex(#"国粤"#), "国粤双语")
+    ]
+
     // MARK: - Season & Episode Extraction
 
     private struct SeasonEpisodeMatch {
@@ -191,23 +240,10 @@ enum FilenameParser {
     }
 
     private static func extractSeasonEpisode(from text: String) -> SeasonEpisodeMatch? {
-        let patterns: [(String, Bool)] = [
-            // S01E02 or S1E2 or S01.E02 or S01_E02
-            (#"(?i)(?:^|[\s._\-\[\(])S(\d{1,2})[\s._\-]?E(\d{1,3})(?:$|[\s._\-\]\)])"#, true),
-            // 1x02
-            (#"(?i)(?:^|[\s._\-])(\d{1,2})x(\d{1,3})(?:$|[\s._\-])"#, true),
-            // 第1季第2集
-            (#"第\s*(\d{1,2})\s*季\s*第\s*(\d{1,3})\s*[集话話]"#, true),
-            // EP02 / E02
-            (#"(?i)(?:^|[\s._\-\[\(])EP?(\d{1,3})(?:$|[\s._\-\]\)])"#, false),
-            // 第02集 / 第2话
-            (#"第\s*(\d{1,3})\s*[集话話]"#, false)
-        ]
+        let ns = text as NSString
+        let range = NSRange(location: 0, length: ns.length)
 
-        for (pattern, hasSeason) in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            let ns = text as NSString
-            let range = NSRange(location: 0, length: ns.length)
+        for (regex, hasSeason) in seasonEpisodeRegexes {
             if let match = regex.firstMatch(in: text, range: range) {
                 let prefix = ns.substring(to: match.range.location)
                 if hasSeason, match.numberOfRanges >= 3 {
@@ -228,16 +264,11 @@ enum FilenameParser {
     }
 
     private static func extractSeasonOnly(from text: String) -> Int? {
-        let patterns = [
-            #"(?i)(?:^|[\s._\-\[\(])S(\d{1,2})(?:$|[\s._\-\]\)])"#,
-            #"(?i)Season[\s._\-]*(\d{1,2})"#,
-            #"第\s*(\d{1,2})\s*季"#
-        ]
-        for p in patterns {
-            if let regex = try? NSRegularExpression(pattern: p),
-               let m = regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)),
-               m.numberOfRanges >= 2 {
-                return Int((text as NSString).substring(with: m.range(at: 1)))
+        let ns = text as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        for regex in seasonOnlyRegexes {
+            if let m = regex.firstMatch(in: text, range: range), m.numberOfRanges >= 2 {
+                return Int(ns.substring(with: m.range(at: 1)))
             }
         }
         return nil
@@ -253,7 +284,8 @@ enum FilenameParser {
 
     private static func isSeasonFolderName(_ name: String) -> Bool {
         let lower = name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        return lower.range(of: #"^(season\s*\d+|s\d{1,2}|第\s*\d+\s*季)$"#, options: .regularExpression) != nil
+        let range = NSRange(location: 0, length: (lower as NSString).length)
+        return seasonFolderRegex.firstMatch(in: lower, range: range) != nil
     }
 
     // MARK: - Title Cleaning & Bilingual Splitting
@@ -262,25 +294,24 @@ enum FilenameParser {
         var s = raw
 
         // 1. Strip site promo blocks like 【高清影视之家发布 www.xxx.com】
-        s = replaceRegex(s, pattern: #"【[^】]*】"#, with: " ")
+        s = replaceRegex(s, regex: cnPromoRegex, with: " ")
         // 2. Strip bracketed metadata like [全8集], [120帧率版本], [EZTVx.to], [简繁英字幕]
-        s = replaceRegex(s, pattern: #"\[[^\]]*\]"#, with: " ")
+        s = replaceRegex(s, regex: bracketMetaRegex, with: " ")
         // 3. Truncate from release tech boundary onwards (year, resolution, season, WEB-DL, BluRay, H265...)
-        let cutPattern = #"(?i)(?:^|[\s._\-])(?:(?:19\d{2}|20\d{2})(?:[\s._\-]|$)|S\d{1,2}(?:E\d{1,3})?(?:[\s._\-]|$)|2160p|1080p|720p|480p|4K|UHD|WEB[\-.]?DL|WEBRip|BluRay|BDRip|REMUX|HDR\d*|DV|DoVi|H\.?265|H\.?264|x265|x264|HEVC|AV1|HQ\.WEB|DSNP|NF\.WEB|ATVP|DTS|DDP|AAC|120fps|60fps)"#
-        if let regex = try? NSRegularExpression(pattern: cutPattern),
-           let m = regex.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)),
+        let ns = s as NSString
+        if let m = techCutRegex.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)),
            m.range.location > 0 {
-            s = (s as NSString).substring(to: m.range.location)
+            s = ns.substring(to: m.range.location)
         }
 
         // Remove trailing release group like -DreamHD if still present
-        s = replaceRegex(s, pattern: #"-[A-Za-z0-9]+$"#, with: "")
+        s = replaceRegex(s, regex: trailingGroupRegex, with: "")
 
         // Split Chinese primary title + English secondary title if both exist
         // e.g. "戏台 .The.Stage" or "杀人者的购物中心2 .A.Shop.for.Killers"
         let cleaned = cleanRawTitle(s)
         if containsCJK(cleaned) {
-            if let match = firstRegexMatch(in: cleaned, pattern: #"^([\p{Han}\p{Hiragana}\p{Katakana}0-9：:·\-\s]+?)\s+([A-Za-z][A-Za-z0-9\s':,\-&]+)$"#) {
+            if let match = firstRegexMatch(in: cleaned, regex: bilingualSplitRegex) {
                 let cjk = match[1].trimmingCharacters(in: .whitespacesAndNewlines)
                 let eng = match[2].trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cjk.isEmpty && eng.count >= 2 {
@@ -297,27 +328,25 @@ enum FilenameParser {
 
     private static func cleanRawTitle(_ raw: String) -> String {
         var s = raw
-        s = replaceRegex(s, pattern: #"【[^】]*】"#, with: " ")
-        s = replaceRegex(s, pattern: #"\[[^\]]*\]"#, with: " ")
+        s = replaceRegex(s, regex: cnPromoRegex, with: " ")
+        s = replaceRegex(s, regex: bracketMetaRegex, with: " ")
         s = s.replacingOccurrences(of: ".", with: " ")
         s = s.replacingOccurrences(of: "_", with: " ")
-        s = replaceRegex(s, pattern: #"\s+"#, with: " ")
+        s = replaceRegex(s, regex: multiSpaceRegex, with: " ")
         return s.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—")))
     }
 
     private static func normalizeSeriesKey(_ title: String, secondary: String?) -> String {
-        let base = title.lowercased()
-            .replacingOccurrences(of: #"[\s._\-:：·]+"#, with: "", options: .regularExpression)
+        let lowerTitle = title.lowercased()
+        let base = replaceRegex(lowerTitle, regex: seriesKeyNormRegex, with: "")
         if !base.isEmpty { return base }
-        return (secondary ?? title).lowercased()
-            .replacingOccurrences(of: #"[\s._\-]+"#, with: "", options: .regularExpression)
+        let fallback = (secondary ?? title).lowercased()
+        return replaceRegex(fallback, regex: seriesKeyFallbackRegex, with: "")
     }
 
     private static func extractYear(from text: String) -> Int? {
-        let pattern = #"(?:^|[\s._\-\(\[])((?:19|20)\d{2})(?:$|[\s._\-\)\]])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let ns = text as NSString
-        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        let matches = yearRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
         for m in matches where m.numberOfRanges >= 2 {
             if let y = Int(ns.substring(with: m.range(at: 1))), (1920...2035).contains(y) {
                 return y
@@ -328,25 +357,9 @@ enum FilenameParser {
 
     private static func extractQualityTags(from text: String) -> [String] {
         var tags: [String] = []
-        let rules: [(String, String)] = [
-            (#"(?i)(?:2160p|4K|UHD)"#, "4K"),
-            (#"(?i)1080p"#, "1080p"),
-            (#"(?i)720p"#, "720p"),
-            (#"(?i)(?:\bDV\b|DoVi|Dolby[\s.]?Vision)"#, "DV"),
-            (#"(?i)HDR10\+"#, "HDR10+"),
-            (#"(?i)\bHDR\d*\b"#, "HDR"),
-            (#"(?i)(?:H\.?265|x265|HEVC)"#, "HEVC"),
-            (#"(?i)\bAV1\b"#, "AV1"),
-            (#"(?i)(?:120fps|120帧)"#, "120fps"),
-            (#"(?i)60fps"#, "60fps"),
-            (#"(?i)Atmos"#, "Atmos"),
-            (#"(?i)DTS"#, "DTS"),
-            (#"(?i)DDP"#, "DDP"),
-            (#"高码版"#, "高码"),
-            (#"国粤"#, "国粤双语")
-        ]
-        for (pattern, label) in rules {
-            if text.range(of: pattern, options: .regularExpression) != nil, !tags.contains(label) {
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        for (regex, label) in qualityTagRules {
+            if regex.firstMatch(in: text, range: range) != nil, !tags.contains(label) {
                 tags.append(label)
             }
         }
@@ -354,7 +367,13 @@ enum FilenameParser {
     }
 
     private static func containsCJK(_ s: String) -> Bool {
-        s.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+        s.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return (0x4E00...0x9FFF).contains(v)
+                || (0x3400...0x4DBF).contains(v)
+                || (0xF900...0xFAFF).contains(v)
+                || (0x20000...0x2FA1F).contains(v)
+        }
     }
 
     private static func smartTitleCase(_ s: String) -> String {
@@ -368,14 +387,12 @@ enum FilenameParser {
         }.joined(separator: " ")
     }
 
-    private static func replaceRegex(_ input: String, pattern: String, with replacement: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return input }
+    private static func replaceRegex(_ input: String, regex: NSRegularExpression, with replacement: String) -> String {
         let range = NSRange(location: 0, length: (input as NSString).length)
         return regex.stringByReplacingMatches(in: input, range: range, withTemplate: replacement)
     }
 
-    private static func firstRegexMatch(in input: String, pattern: String) -> [String]? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+    private static func firstRegexMatch(in input: String, regex: NSRegularExpression) -> [String]? {
         let ns = input as NSString
         guard let m = regex.firstMatch(in: input, range: NSRange(location: 0, length: ns.length)) else { return nil }
         return (0..<m.numberOfRanges).map { idx in

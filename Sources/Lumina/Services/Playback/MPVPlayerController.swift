@@ -40,7 +40,7 @@ enum DecodeMode: String, CaseIterable, Identifiable, Hashable {
 enum BufferPreset: String, CaseIterable, Identifiable, Hashable {
     case standard = "120MiB"
     case large = "250MiB"
-    case huge = "500MiB"
+    case huge = "384MiB"
 
     var id: String { rawValue }
 
@@ -48,7 +48,7 @@ enum BufferPreset: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .standard: return "标准缓冲 (120 MB)"
         case .large: return "大缓冲 (250 MB)"
-        case .huge: return "超大缓冲 (500 MB)"
+        case .huge: return "超大缓冲 (384 MB)"
         }
     }
 
@@ -106,6 +106,55 @@ struct PlayerStats {
 final class MPVOpenGLLayer: CAOpenGLLayer {
     weak var controller: MPVPlayerController?
     private var cglContextRef: CGLContextObj?
+    private let drawFlagLock = NSLock()
+    private var drawDispatchPending = false
+    private var forceRedrawOnce = true
+    private var playbackActive = false
+    private var windowOccluded = false
+
+    override var bounds: CGRect {
+        didSet {
+            if bounds.size != oldValue.size {
+                drawFlagLock.lock()
+                forceRedrawOnce = true
+                drawFlagLock.unlock()
+            }
+        }
+    }
+
+    func setPlaybackActive(_ playing: Bool) {
+        drawFlagLock.lock()
+        playbackActive = playing
+        let effectiveAsync = playing && !windowOccluded
+        drawFlagLock.unlock()
+        applyAsyncModeOnMain(effectiveAsync)
+    }
+
+    func setWindowOccluded(_ occluded: Bool) {
+        drawFlagLock.lock()
+        windowOccluded = occluded
+        let effectiveAsync = playbackActive && !occluded
+        if !occluded { forceRedrawOnce = true }
+        drawFlagLock.unlock()
+        applyAsyncModeOnMain(effectiveAsync)
+    }
+
+    private func applyAsyncModeOnMain(_ asyncEnabled: Bool) {
+        let apply = { [weak self] in
+            guard let self else { return }
+            if self.isAsynchronous != asyncEnabled {
+                self.isAsynchronous = asyncEnabled
+                if !asyncEnabled {
+                    self.setNeedsDisplay()
+                }
+            }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
 
     override init() {
         super.init()
@@ -154,7 +203,16 @@ final class MPVOpenGLLayer: CAOpenGLLayer {
         forLayerTime t: CFTimeInterval,
         displayTime ts: UnsafePointer<CVTimeStamp>?
     ) -> Bool {
-        return controller?.hasRenderContext ?? false
+        return controller?.hasRenderContext ?? false ? {
+            drawFlagLock.lock()
+            let forced = forceRedrawOnce
+            let asyncMode = playbackActive
+            drawFlagLock.unlock()
+            if forced || !asyncMode {
+                return true
+            }
+            return controller?.pollNeedsRenderUpdate(cglContext: ctx) ?? false
+        }() : false
     }
 
     override func draw(
@@ -163,6 +221,11 @@ final class MPVOpenGLLayer: CAOpenGLLayer {
         forLayerTime t: CFTimeInterval,
         displayTime ts: UnsafePointer<CVTimeStamp>?
     ) {
+        drawFlagLock.lock()
+        drawDispatchPending = false
+        forceRedrawOnce = false
+        drawFlagLock.unlock()
+
         guard let controller else { return }
         CGLSetCurrentContext(ctx)
         var fbo: GLint = 0
@@ -174,17 +237,43 @@ final class MPVOpenGLLayer: CAOpenGLLayer {
 
         controller.renderFrame(fbo: fbo, width: width, height: height)
         glFlush()
+        controller.reportFrameSwap()
     }
 
     func triggerDraw() {
+        drawFlagLock.lock()
+        if playbackActive && !windowOccluded {
+            drawFlagLock.unlock()
+            return
+        }
+        let occluded = windowOccluded
+        if drawDispatchPending {
+            drawFlagLock.unlock()
+            return
+        }
+        drawDispatchPending = true
+        forceRedrawOnce = true
+        drawFlagLock.unlock()
         DispatchQueue.main.async { [weak self] in
-            self?.setNeedsDisplay()
+            guard let self else { return }
+            self.drawFlagLock.lock()
+            self.drawDispatchPending = false
+            self.drawFlagLock.unlock()
+            if occluded {
+                // Keep libmpv's advanced-control render queue pumped while window is hidden/minimized (audio playback!)
+                if let ctx = self.cglContextRef {
+                    _ = self.controller?.pollNeedsRenderUpdate(cglContext: ctx)
+                }
+            } else {
+                self.setNeedsDisplay()
+            }
         }
     }
 }
 
 final class MPVContainerNSView: NSView {
     let mpvLayer = MPVOpenGLLayer()
+    private var occlusionObserver: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -196,6 +285,12 @@ final class MPVContainerNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        if let obs = occlusionObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
     override func makeBackingLayer() -> CALayer {
         mpvLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         return mpvLayer
@@ -203,8 +298,21 @@ final class MPVContainerNSView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let scale = window?.backingScaleFactor {
-            mpvLayer.contentsScale = scale
+        if let obs = occlusionObserver {
+            NotificationCenter.default.removeObserver(obs)
+            occlusionObserver = nil
+        }
+        if let win = window {
+            mpvLayer.contentsScale = win.backingScaleFactor
+            mpvLayer.setWindowOccluded(!win.occlusionState.contains(.visible))
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: win,
+                queue: .main
+            ) { [weak self, weak win] _ in
+                guard let self, let win else { return }
+                self.mpvLayer.setWindowOccluded(!win.occlusionState.contains(.visible))
+            }
         }
         mpvLayer.setNeedsDisplay()
     }
@@ -494,6 +602,9 @@ final class MPVPlayerController: ObservableObject {
 
         // Smooth LAN/SMB HTTP Range streaming buffer; disable keep-alive & proxy for 127.0.0.1 bridge
         setOption("cache", "yes")
+        setOption("cache-pause-initial", "no")
+        setOption("cache-pause-wait", "1")
+        setOption("video-timing-offset", "0")
         setOption("force-seekable", "yes")
         setOption("demuxer-max-bytes", bufferPreset.rawValue)
         setOption("demuxer-max-back-bytes", "100MiB")
@@ -625,6 +736,23 @@ final class MPVPlayerController: ObservableObject {
         }
     }
 
+    func pollNeedsRenderUpdate(cglContext: CGLContextObj) -> Bool {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        guard let renderContext, !isShuttingDown else { return false }
+        // Required by libmpv when MPV_RENDER_PARAM_ADVANCED_CONTROL = 1: GL context MUST be current!
+        CGLSetCurrentContext(cglContext)
+        let flags = mpv_render_context_update(renderContext)
+        return (flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue)) != 0
+    }
+
+    func reportFrameSwap() {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        guard let renderContext, !isShuttingDown else { return }
+        mpv_render_context_report_swap(renderContext)
+    }
+
     func renderFrame(fbo: GLint, width: Int32, height: Int32) {
         renderLock.lock()
         guard let renderContext, !isShuttingDown else {
@@ -635,15 +763,19 @@ final class MPVPlayerController: ObservableObject {
 
         var fboStruct = mpv_opengl_fbo(fbo: fbo, w: width, h: height, internal_format: 0)
         var flipY: Int32 = 1
+        var blockForTargetTime: Int32 = 0
 
         withUnsafeMutablePointer(to: &fboStruct) { fboPtr in
             withUnsafeMutablePointer(to: &flipY) { flipPtr in
-                var params: [mpv_render_param] = [
-                    mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_FBO, data: UnsafeMutableRawPointer(fboPtr)),
-                    mpv_render_param(type: MPV_RENDER_PARAM_FLIP_Y, data: UnsafeMutableRawPointer(flipPtr)),
-                    mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil)
-                ]
-                mpv_render_context_render(renderContext, &params)
+                withUnsafeMutablePointer(to: &blockForTargetTime) { blockPtr in
+                    var params: [mpv_render_param] = [
+                        mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_FBO, data: UnsafeMutableRawPointer(fboPtr)),
+                        mpv_render_param(type: MPV_RENDER_PARAM_FLIP_Y, data: UnsafeMutableRawPointer(flipPtr)),
+                        mpv_render_param(type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: UnsafeMutableRawPointer(blockPtr)),
+                        mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil)
+                    ]
+                    mpv_render_context_render(renderContext, &params)
+                }
             }
         }
         renderLock.unlock()
@@ -729,6 +861,25 @@ final class MPVPlayerController: ObservableObject {
             setProperty("demuxer-readahead-secs", bufferPreset.readaheadSecs)
             setProperty("demuxer-max-bytes", bufferPreset.rawValue)
             setProperty("demuxer-max-back-bytes", "128MiB")
+        }
+        if url.hasPrefix("http://") || url.hasPrefix("https://") {
+            // Fast 1 MiB/0.5s for transcoded fMP4; 2 MiB/1.0s for standard LAN direct play;
+            // keep 5 MiB/1.5s for transport streams (.ts/.m2ts) so late TrueHD/PGS tracks are never missed!
+            let lowerPath = url.lowercased()
+            if isTranscodedStream {
+                setProperty("demuxer-lavf-probesize", "1048576")
+                setProperty("demuxer-lavf-analyzeduration", "0.5")
+            } else if lowerPath.contains(".m2ts") || lowerPath.contains(".ts") {
+                setProperty("demuxer-lavf-probesize", "5000000")
+                setProperty("demuxer-lavf-analyzeduration", "1.5")
+            } else {
+                setProperty("demuxer-lavf-probesize", "2097152")
+                setProperty("demuxer-lavf-analyzeduration", "1.0")
+            }
+        } else {
+            // libmpv rejects `demuxer-lavf-probesize=0` (must be >= 32); restore FFmpeg's 5 MB default for local files
+            setProperty("demuxer-lavf-probesize", "5000000")
+            setProperty("demuxer-lavf-analyzeduration", "0")
         }
         // Use pre-load `start` on Stage-1 direct-play resume when safely before EOF (skips buffering t=0 opening!),
         // while Stage-2 fallback retries cleanly from `start = 0` + post-load seek via `pendingResumeAfterLoad`.
@@ -949,6 +1100,9 @@ final class MPVPlayerController: ObservableObject {
         wakeupCallbackBoxPtr = nil
         renderLock.unlock()
 
+        // Stop CVDisplayLink immediately on teardown so CAOpenGLLayer stops polling canDraw
+        glLayer?.setPlaybackActive(false)
+
         // Neutralize all C callbacks immediately so no in-flight libmpv thread can touch `self`
         callbackBox.clear()
 
@@ -1143,6 +1297,7 @@ final class MPVPlayerController: ObservableObject {
                     releaseSleepAssertion()
                     flushPlaybackProgressIfNeeded(minDelta: 1.5)
                 }
+                glLayer?.setPlaybackActive(playing)
                 DispatchQueue.main.async { self.isPlaying = playing }
             }
         case "paused-for-cache":

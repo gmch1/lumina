@@ -487,7 +487,7 @@ final class SMBStreamingServer {
             smbHandlePool.removeValue(forKey: k)
         }
         smbPoolLock.unlock()
-        for h in toClose { h.close() }
+        for h in toClose { h.close(nonBlocking: true) }
     }
 
     private func purgeAllSMBHandles() {
@@ -498,7 +498,7 @@ final class SMBStreamingServer {
         }
         smbHandlePool.removeAll()
         smbPoolLock.unlock()
-        for h in toClose { h.close() }
+        for h in toClose { h.close(nonBlocking: true) }
     }
 
     private func smbPoolKey(config: SMBConfig, relativePath: String, isPrivate: Bool) -> String {
@@ -529,7 +529,7 @@ final class SMBStreamingServer {
         }
         smbPoolLock.unlock()
 
-        for old in staleToClose { old.close() }
+        for old in staleToClose { old.close(nonBlocking: true) }
         if let picked {
             return (picked, true, key)
         }
@@ -539,7 +539,7 @@ final class SMBStreamingServer {
 
     private func releaseSMBHandle(_ handle: SMBReadHandle, key: String, isPrivate: Bool, healthy: Bool) {
         guard healthy else {
-            handle.close()
+            handle.close(nonBlocking: true)
             return
         }
         let now = Date()
@@ -591,7 +591,7 @@ final class SMBStreamingServer {
         }
         smbPoolLock.unlock()
 
-        for old in evicted { old.close() }
+        for old in evicted { old.close(nonBlocking: true) }
     }
 
     private func purgePrivateSMBHandles() {
@@ -602,7 +602,7 @@ final class SMBStreamingServer {
             smbHandlePool.removeValue(forKey: k)
         }
         smbPoolLock.unlock()
-        for h in toClose { h.close() }
+        for h in toClose { h.close(nonBlocking: true) }
     }
 
     // MARK: - Idle NFS Handle Pool (20s TTL)
@@ -2883,8 +2883,11 @@ final class NonBlockingPipeStreamer: @unchecked Sendable {
     private let onFinish: () -> Void
     private var isSuspended = true
     private var isStopped = false
+    private var eofSeen = false
+    private var inFlightSends = 0
+    private let maxInFlightSends = 2
     private let scratchBuffer: UnsafeMutableRawPointer
-    private let scratchCapacity = 65_536
+    private let scratchCapacity = 262_144
 
     init(
         readHandle: FileHandle,
@@ -2955,8 +2958,16 @@ final class NonBlockingPipeStreamer: @unchecked Sendable {
         onFinish()
     }
 
+    private func finishEOFIfDrainedOnQueue() {
+        guard eofSeen && inFlightSends == 0 && !isStopped else { return }
+        stopOnQueue()
+        connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
+            self.connection.cancel()
+        })
+    }
+
     private func handleReadableOnQueue() {
-        guard !isStopped else { return }
+        guard !isStopped && !eofSeen else { return }
         let fd = readHandle.fileDescriptor
         var n: Int = 0
         while true {
@@ -2965,25 +2976,30 @@ final class NonBlockingPipeStreamer: @unchecked Sendable {
             break
         }
         if n > 0 {
-            pauseOnQueue()
             let chunk = Data(bytes: scratchBuffer, count: n)
+            inFlightSends += 1
+            if inFlightSends >= maxInFlightSends {
+                pauseOnQueue()
+            }
             onBytesSent?(n)
             connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
                 guard let self else { return }
                 self.queue.async {
+                    self.inFlightSends = max(0, self.inFlightSends - 1)
                     if error != nil || self.isStopped {
                         self.stopOnQueue()
                         self.connection.cancel()
-                    } else {
+                    } else if self.eofSeen {
+                        self.finishEOFIfDrainedOnQueue()
+                    } else if self.inFlightSends < self.maxInFlightSends {
                         self.resumeOnQueue()
                     }
                 }
             })
         } else if n == 0 {
-            stopOnQueue()
-            connection.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
-                self.connection.cancel()
-            })
+            eofSeen = true
+            pauseOnQueue()
+            finishEOFIfDrainedOnQueue()
         } else {
             let err = errno
             if err == EAGAIN || err == EWOULDBLOCK {

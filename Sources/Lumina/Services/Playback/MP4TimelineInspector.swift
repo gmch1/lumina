@@ -147,34 +147,65 @@ enum MP4TimelineInspector {
         return inspect(reader: reader)
     }
 
+    private final class MemorySliceByteReader: RandomAccessByteReader {
+        let baseOffset: Int64
+        let data: Data
+        var totalSize: Int64 { baseOffset + Int64(data.count) }
+
+        init(baseOffset: Int64, data: Data) {
+            self.baseOffset = baseOffset
+            self.data = data
+        }
+
+        func read(at offset: Int64, count: Int) -> Data? {
+            guard count > 0, offset >= baseOffset else { return nil }
+            let localStart = Int(offset - baseOffset)
+            guard localStart < data.count else { return nil }
+            let localEnd = localStart + min(count, data.count - localStart)
+            return data.subdata(in: localStart..<localEnd)
+        }
+    }
+
     static func inspect(reader: RandomAccessByteReader) -> MP4TimelineInspectResult {
         let topBoxes = parseBoxes(reader: reader, start: 0, end: reader.totalSize, tolerateTailJunk: true)
         guard let moov = topBoxes.first(where: { $0.type == "moov" }) else {
             return .notMP4
         }
 
-        let moovKids = parseBoxes(reader: reader, start: moov.offset + moov.headerSize, end: moov.offset + moov.size)
+        // Single-read fast path: pull the entire `moov` atom (up to 16 MB) into RAM in 1 network roundtrip
+        // instead of issuing 20–50 separate 8-byte SMB/WebDAV/NFS box-header reads!
+        let moovReader: RandomAccessByteReader
+        let maxSingleMoovRead: Int64 = 16 * 1024 * 1024
+        if moov.size > moov.headerSize && moov.size <= maxSingleMoovRead,
+           let moovBlob = reader.read(at: moov.offset, count: Int(moov.size)),
+           Int64(moovBlob.count) == moov.size {
+            moovReader = MemorySliceByteReader(baseOffset: moov.offset, data: moovBlob)
+        } else {
+            moovReader = reader
+        }
+
+        let moovKids = parseBoxes(reader: moovReader, start: moov.offset + moov.headerSize, end: moov.offset + moov.size)
         for trak in moovKids where trak.type == "trak" {
-            let trakKids = parseBoxes(reader: reader, start: trak.offset + trak.headerSize, end: trak.offset + trak.size)
+            let trakKids = parseBoxes(reader: moovReader, start: trak.offset + trak.headerSize, end: trak.offset + trak.size)
             guard let mdia = trakKids.first(where: { $0.type == "mdia" }) else { continue }
-            let mdiaKids = parseBoxes(reader: reader, start: mdia.offset + mdia.headerSize, end: mdia.offset + mdia.size)
+            let mdiaKids = parseBoxes(reader: moovReader, start: mdia.offset + mdia.headerSize, end: mdia.offset + mdia.size)
 
             // Verify handler == "vide"
             guard let hdlr = mdiaKids.first(where: { $0.type == "hdlr" }),
-                  let handlerType = readHandlerType(reader: reader, hdlr: hdlr),
+                  let handlerType = readHandlerType(reader: moovReader, hdlr: hdlr),
                   handlerType == "vide" else {
                 continue
             }
 
             guard let minf = mdiaKids.first(where: { $0.type == "minf" }) else { continue }
-            let minfKids = parseBoxes(reader: reader, start: minf.offset + minf.headerSize, end: minf.offset + minf.size)
+            let minfKids = parseBoxes(reader: moovReader, start: minf.offset + minf.headerSize, end: minf.offset + minf.size)
             guard let stbl = minfKids.first(where: { $0.type == "stbl" }) else { continue }
-            let stblKids = parseBoxes(reader: reader, start: stbl.offset + stbl.headerSize, end: stbl.offset + stbl.size)
+            let stblKids = parseBoxes(reader: moovReader, start: stbl.offset + stbl.headerSize, end: stbl.offset + stbl.size)
 
             guard let ctts = stblKids.first(where: { $0.type == "ctts" }) else {
                 return .missingCTTS
             }
-            return isCTTSAllZero(reader: reader, ctts: ctts) ? .allZeroCTTS : .healthy
+            return isCTTSAllZero(reader: moovReader, ctts: ctts) ? .allZeroCTTS : .healthy
         }
 
         return .notMP4

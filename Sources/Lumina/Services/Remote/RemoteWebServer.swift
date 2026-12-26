@@ -2012,6 +2012,7 @@ final class RemoteWebServer: ObservableObject {
             let startSec = max(0, Double(queryItems.first(where: { $0.name == "ss" })?.value ?? "0") ?? 0)
             let qualityParam = queryItems.first(where: { $0.name == "q" })?.value ?? "original"
             let clientSupportsHEVC = (queryItems.first(where: { $0.name == "hevc" })?.value == "1")
+            let clientSessionId = queryItems.first(where: { $0.name == "sid" })?.value.flatMap { $0.isEmpty ? nil : $0 }
             let canRemuxVideo = (qualityParam == "original") && Self.isBrowserVideoRemuxable(item: item, supportsHEVC: clientSupportsHEVC)
             let isHEVCRemux = canRemuxVideo && Self.isHEVCVideoCodec(item.videoCodec)
             let (maxH, bitrateKbps): (Int, Int) = {
@@ -2053,6 +2054,7 @@ final class RemoteWebServer: ObservableObject {
                 self?.serveBrowserTranscodeFMP4(
                     method: method,
                     itemId: itemId,
+                    clientSessionId: clientSessionId,
                     inputArg: inputSource,
                     isHTTPInput: isHTTPInput,
                     remuxVideoCopy: canRemuxVideo,
@@ -2900,6 +2902,7 @@ final class RemoteWebServer: ObservableObject {
     nonisolated private func serveBrowserTranscodeFMP4(
         method: String,
         itemId: UUID,
+        clientSessionId: String? = nil,
         inputArg: String,
         isHTTPInput: Bool,
         remuxVideoCopy: Bool,
@@ -2923,15 +2926,32 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
+        let registry = isPrivate ? privateTranscoderRegistry : transcoderRegistry
+        // Kill any previous transcode for this SAME browser tab session (or same item if legacy caller omits `sid`)
+        // so rapid seeking never stacks competing VideoToolbox encoders while multi-device playback of the same movie stays unaffected!
+        if let sid = clientSessionId {
+            registry.terminate(sessionId: sid, itemId: itemId)
+        } else {
+            registry.terminate(itemIds: [itemId])
+        }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.ffmpegPath)
-        // Keep safe 2M/1M probe budget for 4K/remux (protects multi-track UHD audio),
-        // tighten 1080p re-encode to 1M/500k; always flush fMP4 fragments immediately.
+        // Tighten probe budget on mid-file seeks (codec/layout already known) while preserving safe budgets for initial 4K/remux.
         let useLargeProbe = remuxVideoCopy || sourceHeight >= 2000
+        let isMidFileSeek = startSeconds > 0.5
+        let probeSizeArg: String = {
+            if useLargeProbe { return isMidFileSeek ? "1000000" : "2000000" }
+            return isMidFileSeek ? "512000" : "1000000"
+        }()
+        let analyzeDurArg: String = {
+            if useLargeProbe { return isMidFileSeek ? "500000" : "1000000" }
+            return isMidFileSeek ? "250000" : "500000"
+        }()
         var args: [String] = [
             "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-probesize", useLargeProbe ? "2000000" : "1000000",
-            "-analyzeduration", useLargeProbe ? "1000000" : "500000",
+            "-probesize", probeSizeArg,
+            "-analyzeduration", analyzeDurArg,
             "-fflags", "+genpts+discardcorrupt",
             // Burst first 12s at full speed for instant playback start, then pace at 1.6x so transcode
             // doesn't run far ahead and bloat browser memory!
@@ -2978,9 +2998,11 @@ final class RemoteWebServer: ObservableObject {
             args += [
                 "-c:v", "h264_videotoolbox",
                 "-realtime", "1",
+                "-prio_speed", "1",
+                "-bf", "0",
                 "-g", "24",
                 "-keyint_min", "24",
-                "-profile:v", "high",
+                "-profile:v", "main",
                 "-pix_fmt", "yuv420p",
                 "-b:v", "\(bitrateKbps)k",
                 "-maxrate", "\(Int(Double(bitrateKbps) * 1.3))k",
@@ -2993,6 +3015,9 @@ final class RemoteWebServer: ObservableObject {
             "-ac", "2",
             "-b:a", "192k",
             "-flush_packets", "1",
+            "-frag_duration", "500000",
+            "-muxdelay", "0",
+            "-muxpreload", "0",
             "-movflags", "frag_keyframe+empty_moov+default_base_moof",
             "-f", "mp4",
             "pipe:1"
@@ -3016,8 +3041,7 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        let registry = isPrivate ? privateTranscoderRegistry : transcoderRegistry
-        registry.register(id: procId, itemId: itemId, process: process)
+        registry.register(id: procId, itemId: itemId, sessionId: clientSessionId, process: process, maxConcurrent: 4)
 
         // Guard against Private Space lock racing with process launch before registry registration
         if isPrivate, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
@@ -3295,13 +3319,27 @@ final class RemoteWebServer: ObservableObject {
         header += encodingHeader
         header += extraHeaders
         header += keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n\r\n" : "Connection: close\r\n\r\n"
-        var full = Data(header.utf8)
-        if !isHead {
+        let headerData = Data(header.utf8)
+        if isHead || bodyToSend.isEmpty {
+            connection.send(content: headerData, completion: .contentProcessed { [weak self] error in
+                self?.finishFixedLengthResponse(connection, session: keepAlive ? session : nil, error: error)
+            })
+        } else if bodyToSend.count > 65_536 {
+            // Coalesce header + large body into a single TCP writev without duplicating multi-MB heap buffers
+            connection.batch {
+                connection.send(content: headerData, completion: .idempotent)
+                connection.send(content: bodyToSend, completion: .contentProcessed { [weak self] error in
+                    self?.finishFixedLengthResponse(connection, session: keepAlive ? session : nil, error: error)
+                })
+            }
+        } else {
+            var full = Data(capacity: headerData.count + bodyToSend.count)
+            full.append(headerData)
             full.append(bodyToSend)
+            connection.send(content: full, completion: .contentProcessed { [weak self] error in
+                self?.finishFixedLengthResponse(connection, session: keepAlive ? session : nil, error: error)
+            })
         }
-        connection.send(content: full, completion: .contentProcessed { [weak self] error in
-            self?.finishFixedLengthResponse(connection, session: keepAlive ? session : nil, error: error)
-        })
     }
 
     nonisolated private static func videoMimeType(for fileName: String) -> String {
@@ -3445,12 +3483,23 @@ private final class HTTPConnectionSessionRegistry: @unchecked Sendable {
 
 private final class RemoteProcessRegistry: @unchecked Sendable {
     private let lock = NSLock()
-    private var processes: [UUID: (itemId: UUID, process: Process)] = [:]
+    private var processes: [UUID: (itemId: UUID, sessionId: String?, process: Process, startedAt: Date)] = [:]
 
-    func register(id: UUID, itemId: UUID, process: Process) {
+    func register(id: UUID, itemId: UUID, sessionId: String? = nil, process: Process, maxConcurrent: Int = 4) {
+        var evicted: [Process] = []
         lock.lock()
-        processes[id] = (itemId, process)
+        // Prune already-exited processes first
+        processes = processes.filter { $0.value.process.isRunning }
+        while processes.count >= maxConcurrent,
+              let oldest = processes.min(by: { $0.value.startedAt < $1.value.startedAt }) {
+            evicted.append(oldest.value.process)
+            processes.removeValue(forKey: oldest.key)
+        }
+        processes[id] = (itemId, sessionId, process, Date())
         lock.unlock()
+        for proc in evicted where proc.isRunning {
+            proc.terminate()
+        }
     }
 
     func unregister(id: UUID) {
@@ -3463,6 +3512,19 @@ private final class RemoteProcessRegistry: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return processes.values.filter { $0.process.isRunning }.count
+    }
+
+    func terminate(sessionId: String, itemId: UUID) {
+        var procs: [Process] = []
+        lock.lock()
+        for (id, entry) in processes where entry.sessionId == sessionId && entry.itemId == itemId {
+            procs.append(entry.process)
+            processes.removeValue(forKey: id)
+        }
+        lock.unlock()
+        for proc in procs where proc.isRunning {
+            proc.terminate()
+        }
     }
 
     func terminate(itemIds: Set<UUID>) {

@@ -150,7 +150,7 @@ final class NFSReadHandle {
         sliceSize: Int
     ) throws -> Data {
         let sliceCount = (length + sliceSize - 1) / sliceSize
-        let maxInFlight = 4
+        let maxInFlight = 8
         var buffer = Data(count: length)
         let state = AsyncNFSReadState(sliceCount: sliceCount)
         var serviceError: NFSError?

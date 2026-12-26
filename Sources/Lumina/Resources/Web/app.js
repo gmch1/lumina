@@ -2268,7 +2268,8 @@
         : `${apiPrefix}/direct/${item.id}.mp4`;
     } else {
       const reqQ = (q === 'original' && forceH264Fallback) ? 'auto' : q;
-      videoEl.src = `${apiPrefix}/transcode/${item.id}.mp4?ss=${state.streamOffset.toFixed(1)}&q=${encodeURIComponent(reqQ)}${hevcQuery}${ptQuery}`;
+      const sidQuery = `&sid=${encodeURIComponent(TAB_STREAM_SESSION_ID)}`;
+      videoEl.src = `${apiPrefix}/transcode/${item.id}.mp4?ss=${state.streamOffset.toFixed(1)}&q=${encodeURIComponent(reqQ)}${hevcQuery}${sidQuery}${ptQuery}`;
     }
     videoEl.playbackRate = Number($('speedSelect').value) || 1;
     applySelectedSubtitleTrack();
@@ -2427,7 +2428,11 @@
     return false;
   }
 
-  function seekSmart(targetAbsSec, osdLabel, immediate = false) {
+  const TAB_STREAM_SESSION_ID = (typeof crypto !== 'undefined' && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+  function seekSmart(targetAbsSec, osdLabel, immediate = false, debounceMs = 240, allowRemoteBlur = !immediate) {
     const item = state.playingItem;
     if (!item) return;
     const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
@@ -2464,7 +2469,7 @@
       blurEl.src = hitUrl;
       blurEl.classList.add('show');
       $('playerLoading').classList.remove('show');
-    } else if (!immediate) {
+    } else if (allowRemoteBlur) {
       // Only fetch preview backdrop during debounced keyboard seeks so clicks don't compete with the stream socket
       blurEl.onload = () => {
         if (pendingSeekTarget !== null || videoEl.readyState < 3) {
@@ -2491,7 +2496,7 @@
           pendingSeekTarget = null;
           startStreamAt(finalTarget, true);
         }
-      }, 240);
+      }, debounceMs);
     }
   }
 
@@ -2853,7 +2858,9 @@
     seekCommittedClientX = e.clientX;
     const rect = $('seekbarWrap').getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    seekSmart(ratio * dur, null, true);
+    // 160ms debounce on transcoded clicks coalesces rapid multi-clicks into 1 ffmpeg launch
+    // (Direct Play & in-buffer seeks still execute synchronously in 0ms; allowRemoteBlur=false prevents competing preview fetch!)
+    seekSmart(ratio * dur, null, !state.isTranscoded, 160, false);
   };
 
   $('closePlayerBtn').onclick = () => closePlayer({ updateUrl: true });

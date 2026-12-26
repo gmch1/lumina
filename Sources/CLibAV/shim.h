@@ -10,6 +10,7 @@
 #include <libavutil/imgutils.h>
 #include <libavutil/error.h>
 #include <libavutil/dict.h>
+#include <libavutil/hwcontext.h>
 
 // Swift cannot import function-like C macros such as AVERROR(EAGAIN), AVERROR_EOF, or AV_NOPTS_VALUE.
 static inline int lumina_av_err_eagain(void) {
@@ -79,4 +80,16 @@ static inline int lumina_av_has_dovi(const AVStream *st, const AVFrame *frame) {
         }
     }
     return 0;
+}
+
+/// Prefers Apple Silicon VideoToolbox hardware pixel format when offered by libavcodec,
+/// seamlessly falling back to the decoder's default software pixel format otherwise.
+static inline enum AVPixelFormat lumina_av_get_vt_format(struct AVCodecContext *ctx, const enum AVPixelFormat *pix_fmts) {
+    (void)ctx;
+    for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+        if (*p == AV_PIX_FMT_VIDEOTOOLBOX) {
+            return *p;
+        }
+    }
+    return pix_fmts[0];
 }

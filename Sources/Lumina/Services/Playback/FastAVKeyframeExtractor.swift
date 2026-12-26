@@ -58,12 +58,17 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
     // Exclusively owned & mutated on `serialQueue`
     private var fmtCtx: UnsafeMutablePointer<AVFormatContext>?
     private var codecCtx: UnsafeMutablePointer<AVCodecContext>?
+    private var hwDeviceCtx: UnsafeMutablePointer<AVBufferRef>?
     private var swsCtx: UnsafeMutablePointer<SwsContext>?
     private var videoStreamIndex: Int32 = -1
     private var packet: UnsafeMutablePointer<AVPacket>?
     private var frame: UnsafeMutablePointer<AVFrame>?
+    private var swFrame: UnsafeMutablePointer<AVFrame>?
     private var rgbaBuffer: [UInt8] = []
     private var interruptOpaque: UnsafeMutableRawPointer?
+    /// Tracks whether VideoToolbox hardware decode is active / disabled for this stream (e.g. Hi10P, 4:2:2, interlaced fallback).
+    private var isUsingVideoToolbox = false
+    private var vtDisabledForSession = false
     /// Cooldown deadline after a transient open failure (prevents permanently disabling CLibAV on one NAS hiccup).
     private var failedOpenUntil: CFAbsoluteTime = 0
     private var isOpenNow: Bool { fmtCtx != nil && codecCtx != nil && videoStreamIndex >= 0 }
@@ -336,32 +341,13 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
                 }
             }
         }
-        guard vIdx >= 0,
-              let streams = openedFmt.pointee.streams,
-              let vStream = streams[Int(vIdx)],
-              let codecPar = vStream.pointee.codecpar,
-              let decoder = avcodec_find_decoder(codecPar.pointee.codec_id),
-              let decCtx = avcodec_alloc_context3(decoder) else {
+        guard vIdx >= 0 else {
             teardownOnSerialQueue()
             setFailureCooldown()
             return false
         }
-        self.codecCtx = decCtx
         self.videoStreamIndex = vIdx
-
-        guard avcodec_parameters_to_context(decCtx, codecPar) >= 0 else {
-            teardownOnSerialQueue()
-            setFailureCooldown()
-            return false
-        }
-
-        // Slice-only threading avoids multi-frame-thread `EAGAIN` stall on single I-frame decoding!
-        decCtx.pointee.thread_type = FF_THREAD_SLICE
-        decCtx.pointee.thread_count = 2
-        decCtx.pointee.flags2 |= AV_CODEC_FLAG2_FAST
-        decCtx.pointee.skip_frame = AVDISCARD_NONKEY
-
-        guard avcodec_open2(decCtx, decoder, nil) == 0 else {
+        guard openVideoDecoderOnSerialQueue(allowVideoToolbox: !vtDisabledForSession) else {
             teardownOnSerialQueue()
             setFailureCooldown()
             return false
@@ -369,7 +355,8 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
 
         self.packet = av_packet_alloc()
         self.frame = av_frame_alloc()
-        guard self.packet != nil && self.frame != nil else {
+        self.swFrame = av_frame_alloc()
+        guard self.packet != nil && self.frame != nil && self.swFrame != nil else {
             teardownOnSerialQueue()
             setFailureCooldown()
             return false
@@ -378,7 +365,80 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
         return true
     }
 
-    private func decodeKeyframeOnSerialQueue(at seconds: Double) -> Data? {
+    /// Allocates and opens a fresh `AVCodecContext` (always re-allocating on fallback per FFmpeg API contract).
+    private func openVideoDecoderOnSerialQueue(allowVideoToolbox: Bool) -> Bool {
+        if codecCtx != nil {
+            avcodec_free_context(&codecCtx)
+        }
+        if hwDeviceCtx != nil {
+            av_buffer_unref(&hwDeviceCtx)
+        }
+        isUsingVideoToolbox = false
+
+        guard let fmt = fmtCtx,
+              videoStreamIndex >= 0,
+              let streams = fmt.pointee.streams,
+              let vStream = streams[Int(videoStreamIndex)],
+              let codecPar = vStream.pointee.codecpar,
+              let decoder = avcodec_find_decoder(codecPar.pointee.codec_id) else {
+            return false
+        }
+
+        let codecId = codecPar.pointee.codec_id
+        let vtEligible = allowVideoToolbox && (codecId == AV_CODEC_ID_H264
+            || codecId == AV_CODEC_ID_HEVC
+            || codecId == AV_CODEC_ID_VP9
+            || codecId == AV_CODEC_ID_AV1
+            || codecId == AV_CODEC_ID_PRORES)
+
+        func allocAndOpen(useVT: Bool) -> Bool {
+            guard let decCtx = avcodec_alloc_context3(decoder) else { return false }
+            guard avcodec_parameters_to_context(decCtx, codecPar) >= 0 else {
+                var tmp: UnsafeMutablePointer<AVCodecContext>? = decCtx
+                avcodec_free_context(&tmp)
+                return false
+            }
+            // Slice-only threading avoids multi-frame-thread `EAGAIN` stall on single I-frame decoding!
+            decCtx.pointee.thread_type = FF_THREAD_SLICE
+            decCtx.pointee.thread_count = 2
+            decCtx.pointee.flags2 |= AV_CODEC_FLAG2_FAST
+            decCtx.pointee.skip_frame = AVDISCARD_NONKEY
+            decCtx.pointee.skip_loop_filter = AVDISCARD_NONKEY
+
+            var createdHWDev: UnsafeMutablePointer<AVBufferRef>?
+            if useVT {
+                if av_hwdevice_ctx_create(&createdHWDev, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nil, nil, 0) == 0,
+                   let hw = createdHWDev {
+                    decCtx.pointee.hw_device_ctx = av_buffer_ref(hw)
+                    decCtx.pointee.get_format = lumina_av_get_vt_format
+                }
+            }
+
+            if avcodec_open2(decCtx, decoder, nil) == 0 {
+                self.codecCtx = decCtx
+                self.hwDeviceCtx = createdHWDev
+                self.isUsingVideoToolbox = (createdHWDev != nil)
+                return true
+            }
+            // Failed `avcodec_open2`: free context cleanly (never reuse a failed AVCodecContext!)
+            var tmp: UnsafeMutablePointer<AVCodecContext>? = decCtx
+            avcodec_free_context(&tmp)
+            if createdHWDev != nil {
+                av_buffer_unref(&createdHWDev)
+            }
+            return false
+        }
+
+        if vtEligible && allocAndOpen(useVT: true) {
+            return true
+        }
+        if vtEligible {
+            vtDisabledForSession = true
+        }
+        return allocAndOpen(useVT: false)
+    }
+
+    private func decodeKeyframeOnSerialQueue(at seconds: Double, allowVTFallbackRetry: Bool = true) -> Data? {
         guard let fmtCtx, let codecCtx, let packet, let frame,
               videoStreamIndex >= 0,
               let streams = fmtCtx.pointee.streams,
@@ -414,6 +474,7 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
         var decoded = false
         var packetsRead = 0
         var videoPacketsSent = 0
+        var hadSendError = false
         let maxPacketsToScan = 160
 
         while packetsRead < maxPacketsToScan && !cancelBox.flag.isSet {
@@ -432,6 +493,7 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
 
             let sendRC = avcodec_send_packet(codecCtx, packet)
             if sendRC < 0 && sendRC != eagain {
+                hadSendError = true
                 continue
             }
             videoPacketsSent += 1
@@ -457,9 +519,36 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
             avcodec_flush_buffers(codecCtx)
         }
 
-        guard decoded else { return nil }
+        // Runtime VideoToolbox fallback: unsupported profiles (Hi10P, 4:2:2, interlaced, M1/M2 AV1) fail on
+        // first packet decode rather than `avcodec_open2` -> switch this session permanently to CPU SW decode and retry once!
+        if !decoded {
+            if allowVTFallbackRetry && isUsingVideoToolbox && (hadSendError || packetsRead > 0) && !cancelBox.flag.isSet {
+                vtDisabledForSession = true
+                if openVideoDecoderOnSerialQueue(allowVideoToolbox: false) {
+                    return decodeKeyframeOnSerialQueue(at: seconds, allowVTFallbackRetry: false)
+                }
+            }
+            return nil
+        }
+
         defer { av_frame_unref(frame) }
         let rotCW = Int(lumina_av_rotation_degrees(vStream, frame))
+
+        // If decoded via VideoToolbox hardware surface, transfer to NV12/P010 system RAM for sws_scale
+        if AVPixelFormat(rawValue: frame.pointee.format) == AV_PIX_FMT_VIDEOTOOLBOX, let swFrame {
+            defer { av_frame_unref(swFrame) }
+            if av_hwframe_transfer_data(swFrame, frame, 0) != 0 {
+                if allowVTFallbackRetry && isUsingVideoToolbox && !cancelBox.flag.isSet {
+                    vtDisabledForSession = true
+                    if openVideoDecoderOnSerialQueue(allowVideoToolbox: false) {
+                        return decodeKeyframeOnSerialQueue(at: seconds, allowVTFallbackRetry: false)
+                    }
+                }
+                return nil
+            }
+            _ = av_frame_copy_props(swFrame, frame)
+            return encodeFrameToJPEGOnSerialQueue(swFrame, stream: vStream, rotationCW: rotCW)
+        }
         return encodeFrameToJPEGOnSerialQueue(frame, stream: vStream, rotationCW: rotCW)
     }
 
@@ -560,11 +649,8 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
         }
         guard scaledRows > 0 else { return nil }
 
-        // Rotate RGBA pixels in RAM when DisplayMatrix specifies 90/180/270° (portrait smartphone videos!)
-        let outW: Int
-        let outH: Int
-        let outStride: Int
-        let rgbData: Data
+        // Rotate RGBA pixels in RAM when DisplayMatrix specifies 90/180/270° (portrait smartphone videos!).
+        // For non-rotated frames (99% of movies/TV), wrap `rgbaBuffer` directly with zero extra heap copy!
         if rotationCW == 90 || rotationCW == 270 || rotationCW == 180 {
             let rotated = Self.rotateRGBA(
                 source: rgbaBuffer,
@@ -573,25 +659,45 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
                 srcStride: dstStride,
                 clockwiseDegrees: rotationCW
             )
-            outW = rotated.width
-            outH = rotated.height
-            outStride = rotated.stride
-            rgbData = rotated.data
-        } else {
-            outW = dstW
-            outH = dstH
-            outStride = dstStride
-            rgbData = Data(rgbaBuffer[0..<neededBytes])
+            return Self.jpegEncodeRGBA(
+                data: rotated.data,
+                width: rotated.width,
+                height: rotated.height,
+                stride: rotated.stride,
+                quality: jpegQuality
+            )
         }
 
-        guard let provider = CGDataProvider(data: rgbData as CFData),
+        return rgbaBuffer.withUnsafeMutableBytes { rawBuf -> Data? in
+            guard let base = rawBuf.baseAddress else { return nil }
+            return autoreleasepool {
+                let view = Data(bytesNoCopy: base, count: neededBytes, deallocator: .none)
+                return Self.jpegEncodeRGBA(
+                    data: view,
+                    width: dstW,
+                    height: dstH,
+                    stride: dstStride,
+                    quality: jpegQuality
+                )
+            }
+        }
+    }
+
+    private static func jpegEncodeRGBA(
+        data: Data,
+        width: Int,
+        height: Int,
+        stride: Int,
+        quality: CGFloat
+    ) -> Data? {
+        guard let provider = CGDataProvider(data: data as CFData),
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let cgImage = CGImage(
-                  width: outW,
-                  height: outH,
+                  width: width,
+                  height: height,
                   bitsPerComponent: 8,
                   bitsPerPixel: 32,
-                  bytesPerRow: outStride,
+                  bytesPerRow: stride,
                   space: colorSpace,
                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
                   provider: provider,
@@ -606,7 +712,7 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
         guard let dest = CGImageDestinationCreateWithData(mutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
             return nil
         }
-        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: jpegQuality]
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
         CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
         let out = mutableData as Data
@@ -665,6 +771,9 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
             sws_freeContext(sws)
             swsCtx = nil
         }
+        if swFrame != nil {
+            av_frame_free(&swFrame)
+        }
         if frame != nil {
             av_frame_free(&frame)
         }
@@ -674,6 +783,10 @@ final class PersistentAVPreviewSession: @unchecked Sendable {
         if codecCtx != nil {
             avcodec_free_context(&codecCtx)
         }
+        if hwDeviceCtx != nil {
+            av_buffer_unref(&hwDeviceCtx)
+        }
+        isUsingVideoToolbox = false
         if fmtCtx != nil {
             avformat_close_input(&fmtCtx)
         }
