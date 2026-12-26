@@ -170,6 +170,7 @@ final class BackgroundTaskCenter: ObservableObject {
 
     @discardableResult
     func registerTask(
+        id: UUID = UUID(),
         kind: LuminaTaskRecord.Kind,
         title: String,
         isPrivate: Bool,
@@ -180,7 +181,7 @@ final class BackgroundTaskCenter: ObservableObject {
     ) -> UUID {
         let now = Date()
         let record = LuminaTaskRecord(
-            id: UUID(),
+            id: id,
             kind: kind,
             title: title,
             isPrivate: isPrivate,

@@ -1,5 +1,88 @@
 import Foundation
 
+struct ScanSnapshot: Sendable {
+    let items: [MediaItem]
+    let skipped: Set<String>
+
+    var summarySuffix: String {
+        skipped.isEmpty ? "" : "，跳过 \(skipped.count) 个不可访问的路径，已保留原记录"
+    }
+
+    static func isMissing(_ error: Error) -> Bool {
+        let e = error as NSError
+        return (e.domain == NSCocoaErrorDomain && [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(e.code))
+            || (e.domain == NSPOSIXErrorDomain && e.code == Int(ENOENT))
+    }
+
+    static func isDenied(_ error: Error) -> Bool {
+        let e = error as NSError
+        return (e.domain == NSCocoaErrorDomain && e.code == NSFileReadNoPermissionError)
+            || (e.domain == NSPOSIXErrorDomain && [Int(EACCES), Int(EPERM)].contains(e.code))
+    }
+
+    static func protects(_ path: String, skipped: Set<String>) -> Bool {
+        guard !skipped.isEmpty else { return false }
+        var prefix = ""
+        for part in path.split(separator: "/") {
+            if !prefix.isEmpty { prefix += "/" }
+            prefix += part
+            if skipped.contains(prefix) { return true }
+        }
+        return false
+    }
+}
+
+enum RemoteDirectoryWalk {
+    static let depthLimit = 256
+
+    static func collect(
+        maxDepth: Int = depthLimit,
+        maxDirectories: Int = 250_000,
+        onSkipped: ((String) -> Void)? = nil,
+        list: (String) throws -> ([String], [SMBFileEntry])
+    ) throws -> [SMBFileEntry] {
+        var pending = [("", 0)]
+        var visited: Set<String> = [""]
+        var files: [SMBFileEntry] = []
+        while let (path, depth) = pending.popLast() {
+            try Task.checkCancellation()
+            let listing: ([String], [SMBFileEntry])
+            do {
+                listing = try list(path)
+            } catch {
+                guard !path.isEmpty, let onSkipped, ScanSnapshot.isDenied(error) else { throw error }
+                onSkipped(path)
+                continue
+            }
+            files.append(contentsOf: listing.1)
+            for child in listing.0.reversed() {
+                try Task.checkCancellation()
+                guard !visited.contains(child) else { continue }
+                let prefix = path.isEmpty ? "" : path + "/"
+                let name = String(child.dropFirst(prefix.count))
+                guard child.hasPrefix(prefix), !name.isEmpty, name != ".", name != "..",
+                      !name.contains("/"), !name.contains("\0") else { throw CocoaError(.fileReadCorruptFile) }
+                if DownloadCompletenessDetector.isIgnoredDirectory(name) { continue }
+                guard visited.count < maxDirectories else {
+                    throw NSError(domain: "LuminaScan", code: 2, userInfo: [
+                        NSLocalizedDescriptionKey: "目录数量超过扫描上限，已保留原有索引"
+                    ])
+                }
+                visited.insert(child)
+                guard depth < maxDepth else {
+                    if let onSkipped { onSkipped(child); continue }
+                    throw NSError(domain: "LuminaScan", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "目录层级超过扫描上限，已保留原有索引"
+                    ])
+                }
+                pending.append((child, depth + 1))
+            }
+        }
+        try Task.checkCancellation()
+        return files
+    }
+}
+
 /// Translates raw C / libsmb2 / libcurl / libnfs / NSURLError codes into clear, actionable Chinese messages.
 enum ProtocolErrorTranslator {
     static func translateSMB(_ raw: String, context: String = "连接 SMB 共享失败") -> String {
@@ -189,18 +272,18 @@ enum RemoteSourceAccess: Sendable {
         }
     }
 
-    func listFilesRecursive(maxDepth: Int = 6) throws -> [SMBFileEntry] {
+    func listFilesRecursive(maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [SMBFileEntry] {
         switch self {
         case .local:
             return []
         case .smb(let cfg):
-            return try SMBClient.listFilesRecursive(cfg, maxDepth: maxDepth)
+            return try SMBClient.listFilesRecursive(cfg, maxDepth: maxDepth, onSkipped: onSkipped)
         case .webdav(let cfg):
-            return try WebDAVClient.listFilesRecursive(cfg, maxDepth: maxDepth)
+            return try WebDAVClient.listFilesRecursive(cfg, maxDepth: maxDepth, onSkipped: onSkipped)
         case .ftp(let cfg):
-            return try FTPClient.listFilesRecursive(cfg, maxDepth: maxDepth)
+            return try FTPClient.listFilesRecursive(cfg, maxDepth: maxDepth, onSkipped: onSkipped)
         case .nfs(let cfg):
-            return try NFSClient.listFilesRecursive(cfg, maxDepth: maxDepth)
+            return try NFSClient.listFilesRecursive(cfg, maxDepth: maxDepth, onSkipped: onSkipped)
         }
     }
 
@@ -266,10 +349,13 @@ enum RemoteSourceAccess: Sendable {
     }
 
     /// Deletes a single media file on disk or NAS.
-    /// - Local disk: moves the file to macOS Trash (`trashItem`) with `removeItem` fallback (recoverable on local volumes).
+    /// - Local disk: moves the file to macOS Trash or reports the failure.
     /// - NAS protocols (SMB / WebDAV / NFS / FTPS / FTP): permanently unlinks the remote file.
     /// - Idempotent: if the file is already gone on disk/NAS, succeeds cleanly so orphan DB records can be purged.
-    func deleteFile(relativePath: String, isPrivate: Bool = false) throws {
+    func deleteFile(
+        relativePath: String, isPrivate: Bool = false,
+        trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+    ) throws {
         let safeRel = try Self.validateRelativeFilePath(relativePath)
         switch self {
         case .local(let rootPath):
@@ -301,18 +387,15 @@ enum RemoteSourceAccess: Sendable {
                     userInfo: [NSLocalizedDescriptionKey: "目标是文件夹而非媒体文件，已拦截删除"]
                 )
             }
-            let fm = FileManager.default
+            // A failed Trash operation never authorizes permanent deletion.
             do {
-                try fm.trashItem(at: safeTargetURL, resultingItemURL: nil)
-            } catch let err as NSError {
-                if err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError { return }
-                // Fallback for external volumes without a macOS Trash directory
-                do {
-                    try fm.removeItem(at: safeTargetURL)
-                } catch let rmErr as NSError {
-                    if rmErr.domain == NSCocoaErrorDomain && rmErr.code == NSFileNoSuchFileError { return }
-                    throw rmErr
-                }
+                try trash(safeTargetURL)
+            } catch {
+                if ScanSnapshot.isMissing(error), lstat(safeTargetURL.path, &st) != 0, errno == ENOENT { return }
+                throw NSError(domain: "LuminaDelete", code: 500, userInfo: [
+                    NSLocalizedDescriptionKey: "无法移至废纸篓，请检查磁盘是否支持废纸篓以及文件权限。未执行永久删除。",
+                    NSUnderlyingErrorKey: error
+                ])
             }
         case .smb(let cfg):
             try SMBClient.deleteFile(cfg, relativePath: safeRel)

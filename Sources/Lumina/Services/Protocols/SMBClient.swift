@@ -617,24 +617,28 @@ enum SMBClient {
     }
 
     /// Recursively enumerates all files under config.subpath (up to maxDepth).
-    static func listFilesRecursive(_ config: SMBConfig, maxDepth: Int = 6) throws -> [SMBFileEntry] {
+    static func listFilesRecursive(_ config: SMBConfig, maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [SMBFileEntry] {
         let smb = try connect(config)
         defer {
             smb2_disconnect_share(smb)
             smb2_destroy_context(smb)
         }
 
-        var collected: [SMBFileEntry] = []
-
-        func walk(relDir: String, depth: Int) {
-            guard depth <= maxDepth else { return }
+        return try RemoteDirectoryWalk.collect(maxDepth: maxDepth, onSkipped: onSkipped) { relDir in
             let fullDir = normalizeSharePath(subpath: config.subpath, relativePath: relDir)
             guard let dir = smb2_opendir(smb, fullDir) else {
-                return
+                let message = lastError(smb)
+                if !relDir.isEmpty && ["status_access_denied", "0xc0000022", "permission denied", "access denied"]
+                    .contains(where: { message.lowercased().contains($0) }) {
+                    throw CocoaError(.fileReadNoPermission)
+                }
+                throw SMBError.openDirFailed(fullDir, message)
             }
-
+            defer { smb2_closedir(smb, dir) }
+            var collected: [SMBFileEntry] = []
             var subdirs: [String] = []
             while let entPtr = smb2_readdir(smb, dir) {
+                try Task.checkCancellation()
                 let ent = entPtr.pointee
                 guard let namePtr = ent.name else { continue }
                 let name = String(cString: namePtr)
@@ -661,15 +665,8 @@ enum SMBClient {
                     )
                 }
             }
-            smb2_closedir(smb, dir)
-
-            for sub in subdirs {
-                walk(relDir: sub, depth: depth + 1)
-            }
+            return (subdirs, collected)
         }
-
-        walk(relDir: "", depth: 0)
-        return collected
     }
 
     /// Lists files in a specific directory (non-recursive), useful for finding sidecar subtitles.

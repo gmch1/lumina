@@ -97,6 +97,14 @@ final class PrivateSpaceManager: ObservableObject {
         return masterKey != nil && sessionGeneration == generation
     }
 
+    /// Serialize the final SQLite write with lock/reset. Never wait for a DB queue inside this closure.
+    func withSession<T>(generation: UInt64, _ body: () throws -> T) throws -> T {
+        lockObj.lock()
+        defer { lockObj.unlock() }
+        guard masterKey != nil, generation == sessionGeneration else { throw CancellationError() }
+        return try body()
+    }
+
     let privateRootDirectory: URL
     let privateThumbnailsDirectory: URL
     let privateSubtitlesDirectory: URL
@@ -296,15 +304,9 @@ final class PrivateSpaceManager: ObservableObject {
 
     private static let stringPrefix = "prv:v1:"
 
-    func encryptString(_ plain: String) -> String {
-        guard !plain.isEmpty else { return "" }
-        lockObj.lock()
-        let key = masterKey
-        lockObj.unlock()
-        guard let key,
-              let sealed = try? AES.GCM.seal(Data(plain.utf8), using: key),
-              let combined = sealed.combined else {
-            return plain
+    func encryptString(_ plain: String) throws -> String {
+        guard let combined = encryptData(Data(plain.utf8)) else {
+            throw CocoaError(.fileWriteUnknown)
         }
         return Self.stringPrefix + combined.base64EncodedString()
     }
@@ -326,9 +328,9 @@ final class PrivateSpaceManager: ObservableObject {
         return str
     }
 
-    func encryptOptionalString(_ plain: String?) -> String? {
+    func encryptOptionalString(_ plain: String?) throws -> String? {
         guard let plain else { return nil }
-        return encryptString(plain)
+        return try encryptString(plain)
     }
 
     func decryptOptionalString(_ stored: String?) -> String? {
@@ -390,11 +392,12 @@ final class PrivateSpaceManager: ObservableObject {
 
     private var privateCredentialsCache: [String: String]?
 
-    func savePrivatePassword(_ password: String, account: String) throws {
+    func savePrivatePassword(_ password: String, account: String, generation: UInt64? = nil) throws {
         lockObj.lock()
         defer { lockObj.unlock() }
+        if let generation, generation != sessionGeneration { throw CancellationError() }
         guard let key = masterKey else { throw PrivatePinError.notConfigured }
-        var map = loadPrivateCredentialsUnsafe(using: key)
+        var map = try loadPrivateCredentialsUnsafe(using: key)
         map[account] = password
         let json = try JSONEncoder().encode(map)
         guard let sealed = try AES.GCM.seal(json, using: key).combined else {
@@ -410,31 +413,36 @@ final class PrivateSpaceManager: ObservableObject {
         lockObj.lock()
         defer { lockObj.unlock() }
         guard let key = masterKey else { return nil }
-        return loadPrivateCredentialsUnsafe(using: key)[account]
+        return try? loadPrivateCredentialsUnsafe(using: key)[account]
     }
 
-    func deletePrivatePassword(account: String) {
+    func deletePrivatePassword(account: String, generation: UInt64? = nil) {
         lockObj.lock()
         defer { lockObj.unlock() }
+        if let generation, generation != sessionGeneration { return }
         guard let key = masterKey else { return }
-        var map = loadPrivateCredentialsUnsafe(using: key)
+        guard var map = try? loadPrivateCredentialsUnsafe(using: key) else { return }
         map.removeValue(forKey: account)
         if let json = try? JSONEncoder().encode(map),
            let sealed = try? AES.GCM.seal(json, using: key).combined {
-            try? sealed.write(to: credentialsURL, options: .atomic)
+            do {
+                try sealed.write(to: credentialsURL, options: .atomic)
+                privateCredentialsCache = map
+            } catch { return }
         }
-        privateCredentialsCache = map
     }
 
-    private func loadPrivateCredentialsUnsafe(using key: SymmetricKey) -> [String: String] {
+    private func loadPrivateCredentialsUnsafe(using key: SymmetricKey) throws -> [String: String] {
         if let cached = privateCredentialsCache { return cached }
-        guard let raw = try? Data(contentsOf: credentialsURL),
-              let box = try? AES.GCM.SealedBox(combined: raw),
-              let plain = try? AES.GCM.open(box, using: key),
-              let map = try? JSONDecoder().decode([String: String].self, from: plain) else {
-            privateCredentialsCache = [:]
+        let raw: Data
+        do {
+            raw = try Data(contentsOf: credentialsURL)
+        } catch CocoaError.fileReadNoSuchFile {
             return [:]
         }
+        let box = try AES.GCM.SealedBox(combined: raw)
+        let plain = try AES.GCM.open(box, using: key)
+        let map = try JSONDecoder().decode([String: String].self, from: plain)
         privateCredentialsCache = map
         return map
     }

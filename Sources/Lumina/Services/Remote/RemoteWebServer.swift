@@ -1038,6 +1038,10 @@ final class RemoteWebServer: ObservableObject {
         let privateToken: String?
         let privateGen: UInt64?
 
+        var sourceSession: WebSourceSession {
+            WebSourceSession(database: database, token: privateToken, generation: privateGen)
+        }
+
         var apiPrefix: String { isPrivate ? "/api/private" : "/api" }
         var mediaCacheHeader: String { isPrivate ? "Cache-Control: no-store, private\r\n" : "Cache-Control: public, max-age=86400\r\n" }
         var previewCacheHeader: String { isPrivate ? "Cache-Control: no-store, private\r\n" : "Cache-Control: public, max-age=3600\r\n" }
@@ -1137,6 +1141,7 @@ final class RemoteWebServer: ObservableObject {
         let snap = context.snapshot
         let db = context.database
         let isPriv = context.isPrivate
+        let sourceSession = context.sourceSession
 
         if method == "GET" && segments == ["library"] {
             let etag = "\"lib-v5-\(isPriv ? "p" : "n")-\(snap.dataVersion)\""
@@ -1285,7 +1290,7 @@ final class RemoteWebServer: ObservableObject {
                 let allSources = db.fetchSources()
                 Task.detached(priority: .utility) {
                     for src in allSources {
-                        await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: false)
+                        await self.scanAndProbeHeadless(source: src, session: sourceSession, forceRefresh: false)
                     }
                 }
             }
@@ -1308,7 +1313,7 @@ final class RemoteWebServer: ObservableObject {
                 let allSources = db.fetchSources()
                 Task.detached(priority: .utility) {
                     for src in allSources {
-                        await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: force, retryFailed: true)
+                        await self.scanAndProbeHeadless(source: src, session: sourceSession, forceRefresh: force, retryFailed: true)
                     }
                 }
             }
@@ -1318,7 +1323,7 @@ final class RemoteWebServer: ObservableObject {
 
         // POST /sources — Add a new media library from Web (supports SMB/WebDAV/FTPS/FTP/NFS/Local in Normal or Private Space)
         if method == "POST" && segments == ["sources"] {
-            await handleSaveSourceFromWeb(existingSource: nil, body: body, database: db, isPrivate: isPriv, connection: connection)
+            await handleSaveSourceFromWeb(existingSource: nil, body: body, session: sourceSession, connection: connection)
             return
         }
 
@@ -1330,7 +1335,7 @@ final class RemoteWebServer: ObservableObject {
                 sendJSON(connection, status: "404 Not Found", payload: ["error": "未找到该媒体库"])
                 return
             }
-            await handleSaveSourceFromWeb(existingSource: existing, body: body, database: db, isPrivate: isPriv, connection: connection)
+            await handleSaveSourceFromWeb(existingSource: existing, body: body, session: sourceSession, connection: connection)
             return
         }
 
@@ -1352,7 +1357,18 @@ final class RemoteWebServer: ObservableObject {
                 return
             }
             src.name = trimmed
-            db.saveSource(src)
+            do {
+                let saved = try apiState.withSourceSession(sourceSession) {
+                    db.saveSource(src, expected: snap.sourcesById[sourceId])
+                }
+                guard saved else {
+                    sendJSON(connection, status: "409 Conflict", payload: ["error": "媒体库已被修改或删除，请刷新后重试"])
+                    return
+                }
+            } catch {
+                sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私空间已锁定"])
+                return
+            }
             invalidateSnapshotCache(isPrivate: isPriv)
             await MainActor.run {
                 if let library, library.isPrivateMode == isPriv {
@@ -1385,7 +1401,7 @@ final class RemoteWebServer: ObservableObject {
                 return false
             }
             if !handledByActiveLibrary {
-                Task.detached(priority: .utility) { await self.scanAndProbeHeadless(source: src, database: db, isPrivate: isPriv, forceRefresh: force, retryFailed: isScrapeAction) }
+                Task.detached(priority: .utility) { await self.scanAndProbeHeadless(source: src, session: sourceSession, forceRefresh: force, retryFailed: isScrapeAction) }
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true])
             return
@@ -1399,22 +1415,27 @@ final class RemoteWebServer: ObservableObject {
                 sendJSON(connection, status: "404 Not Found", payload: ["error": "未找到该媒体库"])
                 return
             }
+            let removedItemIds: [UUID]
+            do {
+                guard let removed = try apiState.withSourceSession(sourceSession, {
+                    db.deleteSource(id: src.id, expected: src)
+                }) else {
+                    sendJSON(connection, status: "409 Conflict", payload: ["error": "媒体库已变更或移除失败，请刷新后重试"])
+                    return
+                }
+                removedItemIds = removed
+            } catch {
+                sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私会话已失效，请重新解锁"])
+                return
+            }
             let handledByActiveLibrary = await MainActor.run { () -> Bool in
                 if let library, library.isPrivateMode == isPriv {
-                    library.removeSource(src)
+                    library.finishSourceRemoval(src, removedItemIds: removedItemIds)
                     return true
                 }
                 return false
             }
             if !handledByActiveLibrary {
-                if let account = src.keychainAccount {
-                    if isPriv {
-                        PrivateSpaceManager.shared.deletePrivatePassword(account: account)
-                    } else {
-                        KeychainService.deletePassword(account: account)
-                    }
-                }
-                let removedItemIds = db.deleteSource(id: src.id)
                 SMBStreamingServer.shared.unregister(itemIds: removedItemIds)
                 SeekThumbnailService.shared.purgeItems(removedItemIds, isPrivate: isPriv)
                 if isPriv {
@@ -1831,12 +1852,13 @@ final class RemoteWebServer: ObservableObject {
             SMBStreamingServer.shared.prepareForFileDeletion(itemIds: targetIds, isPrivate: isPriv)
             SeekThumbnailService.shared.purgeItems(targetIds, isPrivate: isPriv)
 
+            let apiState = self.apiState
             let outcome = await Task.detached(priority: .userInitiated) { () -> (deleted: [UUID], failed: [[String: String]]) in
                 var deleted: [UUID] = []
                 var failed: [[String: String]] = []
 
                 for item in targetItems {
-                    if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                    if isPriv && (!apiState.isCurrent(sourceSession) || (privateGen.map { !PrivateSpaceManager.shared.isSessionValid(generation: $0) } ?? true)) {
                         failed.append(["id": item.id.uuidString, "title": item.title, "error": "隐私空间已锁定"])
                         continue
                     }
@@ -1848,7 +1870,7 @@ final class RemoteWebServer: ObservableObject {
                         try access.deleteFile(relativePath: item.relativePath, isPrivate: isPriv)
                         // Immediately remove succeeded item from SQLite & caches before moving to the next item
                         // so a mid-batch Private Space lock cannot leave already-deleted NAS files as DB ghosts!
-                        if privateGen == nil || PrivateSpaceManager.shared.isSessionValid(generation: privateGen!) {
+                        if !isPriv || (apiState.isCurrent(sourceSession) && (privateGen.map { PrivateSpaceManager.shared.isSessionValid(generation: $0) } ?? false)) {
                             let removedThumbs = db.deleteItems(ids: [item.id])
                             SubtitleService.purgeItemCache(itemId: item.id)
                             for tp in removedThumbs {
@@ -1869,7 +1891,7 @@ final class RemoteWebServer: ObservableObject {
                 return (deleted, failed)
             }.value
 
-            if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            if isPriv && (!apiState.isCurrent(sourceSession) || (privateGen.map { !PrivateSpaceManager.shared.isSessionValid(generation: $0) } ?? true)) {
                 sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私空间已锁定"])
                 return
             }
@@ -2222,13 +2244,22 @@ final class RemoteWebServer: ObservableObject {
 
     // MARK: - Web Source Creation / Editing & Headless Space Scan/Probe
 
+    nonisolated static func needsSourceScan(previous: MediaSource?, candidate: MediaSource, password: String) -> Bool {
+        previous?.hasSameScanConfiguration(as: candidate) != true || !password.isEmpty
+    }
+
     nonisolated private func handleSaveSourceFromWeb(
         existingSource: MediaSource?,
         body: Data,
-        database db: DatabaseManager,
-        isPrivate isPriv: Bool,
+        session: WebSourceSession,
         connection: NWConnection
     ) async {
+        let db = session.database
+        let isPriv = db.isPrivate
+        guard apiState.isCurrent(session) else {
+            sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私会话已失效，请重新解锁"])
+            return
+        }
         guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let kindStr = json["kind"] as? String,
               let kind = SourceKind(rawValue: kindStr) else {
@@ -2313,7 +2344,6 @@ final class RemoteWebServer: ObservableObject {
         }
 
         let cleanUser = ((json["username"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let keychainAccount = existingSource?.keychainAccount ?? "\(kind.rawValue)-\(sourceId.uuidString)"
         let displayName: String = {
             if !customName.isEmpty { return customName }
             if !cleanSubpath.isEmpty { return cleanSubpath.split(separator: "/").last.map(String.init) ?? cleanHost }
@@ -2331,7 +2361,7 @@ final class RemoteWebServer: ObservableObject {
             smbShare: cleanShareOrExport.isEmpty ? nil : cleanShareOrExport,
             smbSubpath: cleanSubpath,
             smbUsername: cleanUser.isEmpty ? nil : cleanUser,
-            keychainAccount: (kind == .nfs || effectivePassword.isEmpty) ? nil : keychainAccount,
+            keychainAccount: kind == .nfs ? nil : existingSource?.keychainAccount,
             useTLS: useTLS,
             allowInsecureTLS: allowInsecureTLS,
             lastScannedAt: existingSource?.lastScannedAt
@@ -2362,67 +2392,28 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        let connectionChanged: Bool = {
-            guard let old = existingSource else { return true }
-            return old.kind != candidate.kind
-                || old.localPath != candidate.localPath
-                || old.smbHost != candidate.smbHost
-                || old.smbPort != candidate.smbPort
-                || old.smbShare != candidate.smbShare
-                || old.smbSubpath != candidate.smbSubpath
-                || old.smbUsername != candidate.smbUsername
-                || old.useTLS != candidate.useTLS
-                || old.allowInsecureTLS != candidate.allowInsecureTLS
-                || !suppliedPassword.isEmpty
-        }()
-
+        let needsScan = Self.needsSourceScan(previous: existingSource, candidate: candidate, password: suppliedPassword)
         do {
-            if connectionChanged {
-                _ = try await Task.detached(priority: .userInitiated) {
-                    try access.testConnection()
-                }.value
+            let scan = needsScan ? try await LibraryManager.scanItems(for: candidate, access: access) : nil
+            try Task.checkCancellation()
+            let savedSource = try apiState.withSourceSession(session) {
+                try db.persistRemoteSource(candidate, replacing: existingSource, password: suppliedPassword, scan: scan)
             }
-
-            if !suppliedPassword.isEmpty, let account = candidate.keychainAccount {
-                if isPriv {
-                    try PrivateSpaceManager.shared.savePrivatePassword(suppliedPassword, account: account)
-                } else {
-                    try KeychainService.savePassword(suppliedPassword, account: account)
-                }
-            } else if candidate.keychainAccount == nil, let oldAccount = existingSource?.keychainAccount {
-                if isPriv {
-                    PrivateSpaceManager.shared.deletePrivatePassword(account: oldAccount)
-                } else {
-                    KeychainService.deletePassword(account: oldAccount)
-                }
-            }
-
-            var savedSource = candidate
-            let itemCount: Int
-            if connectionChanged {
-                savedSource.lastScannedAt = Date()
-                db.saveSource(savedSource)
-                let scannedItems = try await LibraryManager.scanItems(for: savedSource, access: access)
-                db.upsertScannedItems(sourceId: savedSource.id, items: scannedItems)
-                itemCount = scannedItems.count
-            } else {
-                db.saveSource(savedSource)
-                itemCount = db.fetchAllItems().filter { $0.sourceId == savedSource.id }.count
-            }
+            let itemCount = scan?.items.count ?? db.fetchAllItems().filter { $0.sourceId == savedSource.id }.count
             invalidateSnapshotCache(isPrivate: isPriv)
 
             let handledByActiveLibrary = await MainActor.run { () -> Bool in
                 if let library, library.isPrivateMode == isPriv {
                     library.reloadFromDatabase()
-                    if connectionChanged {
+                    if needsScan {
                         library.startBackgroundProbing()
                     }
                     return true
                 }
                 return false
             }
-            if !handledByActiveLibrary && connectionChanged {
-                Task.detached(priority: .utility) { await self.probePendingHeadless(source: savedSource, database: db, isPrivate: isPriv) }
+            if !handledByActiveLibrary && needsScan {
+                Task.detached(priority: .utility) { await self.probePendingHeadless(source: savedSource, session: session) }
             }
 
             sendJSON(connection, status: "200 OK", payload: [
@@ -2430,55 +2421,86 @@ final class RemoteWebServer: ObservableObject {
                 "id": savedSource.id.uuidString,
                 "name": savedSource.name,
                 "itemCount": itemCount,
+                "skippedCount": scan?.skipped.count ?? 0,
                 "updated": existingSource != nil
             ])
         } catch {
-            sendJSON(connection, status: "502 Bad Gateway", payload: ["error": error.localizedDescription])
-        }
-    }
-
-    nonisolated private func scanAndProbeHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool, forceRefresh: Bool = false, retryFailed: Bool = false) async {
-        if forceRefresh {
-            db.resetProbeCache(sourceId: source.id)
-            WebThumbnailByteCache.shared.clear(isPrivate: isPriv)
-            if isPriv {
-                PrivateThumbnailCache.shared.clear()
+            if !apiState.isCurrent(session) || (isPriv && error is CancellationError) {
+                sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私会话已失效，请重新解锁"])
+            } else if error is CancellationError {
+                sendJSON(connection, status: "409 Conflict", payload: ["error": "保存已取消"])
+            } else if (error as NSError).domain == "LuminaSource" {
+                sendJSON(connection, status: "409 Conflict", payload: ["error": error.localizedDescription])
             } else {
-                ThumbnailMemoryCache.shared.clear()
-            }
-            invalidateSnapshotCache(isPrivate: isPriv)
-        } else if retryFailed {
-            db.resetFailedProbeStatus(sourceId: source.id)
-            invalidateSnapshotCache(isPrivate: isPriv)
-        }
-        guard let access = buildRemoteAccess(for: source, isPrivate: isPriv) else { return }
-        let scanTaskId = await MainActor.run {
-            BackgroundTaskCenter.shared.registerTask(
-                kind: forceRefresh ? .forceScrape : .scan,
-                title: "\(forceRefresh ? "重刮" : "扫描")「\(source.name)」",
-                isPrivate: isPriv,
-                status: .running,
-                detail: "正在扫描目录..."
-            )
-        }
-        if let scanned = try? await LibraryManager.scanItems(for: source, access: access) {
-            db.updateSourceLastScannedAt(id: source.id, date: Date())
-            db.upsertScannedItems(sourceId: source.id, items: scanned)
-            invalidateSnapshotCache(isPrivate: isPriv)
-            await MainActor.run {
-                BackgroundTaskCenter.shared.finishTask(id: scanTaskId, isPrivate: isPriv, status: .completed, detail: "共索引 \(scanned.count) 项")
-            }
-            await probePendingHeadless(source: source, database: db, isPrivate: isPriv)
-        } else {
-            await MainActor.run {
-                BackgroundTaskCenter.shared.finishTask(id: scanTaskId, isPrivate: isPriv, status: .failed, detail: "扫描失败")
+                sendJSON(connection, status: "502 Bad Gateway", payload: ["error": error.localizedDescription])
             }
         }
     }
 
-    nonisolated private func probePendingHeadless(source: MediaSource, database db: DatabaseManager, isPrivate isPriv: Bool) async {
-        let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
-        if isPriv && privateGen == nil { return }
+    nonisolated private func scanAndProbeHeadless(source: MediaSource, session: WebSourceSession,
+                                                  forceRefresh: Bool = false, retryFailed: Bool = false) async {
+        let db = session.database
+        let isPriv = db.isPrivate
+        guard apiState.isCurrent(session), !Task.isCancelled,
+              db.fetchSources().contains(where: { $0.hasSameScanConfiguration(as: source) }),
+              let access = buildRemoteAccess(for: source, isPrivate: isPriv) else { return }
+        let scanTaskId = UUID()
+        let worker = await MainActor.run { () -> Task<ScanSnapshot, Error>? in
+            guard self.apiState.isCurrent(session), !Task.isCancelled else { return nil }
+            // The worker inherits MainActor, so registration completes before its first instruction.
+            let task = Task { () throws -> ScanSnapshot in
+                guard self.apiState.isCurrent(session) else { throw CancellationError() }
+                return try await LibraryManager.scanItems(for: source, access: access)
+            }
+            BackgroundTaskCenter.shared.registerTask(
+                id: scanTaskId, kind: forceRefresh ? .forceScrape : .scan,
+                title: "\(forceRefresh ? "重刮" : "扫描")「\(source.name)」",
+                isPrivate: isPriv, status: .running, detail: "正在扫描目录...",
+                onCancel: { task.cancel() }
+            )
+            return task
+        }
+        guard let worker else { return }
+        do {
+            let scan = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            try Task.checkCancellation()
+            try apiState.withSourceSession(session) {
+                guard !worker.isCancelled else { throw CancellationError() }
+                guard db.upsertScannedItems(sourceId: source.id, items: scan.items, scannedAt: Date(),
+                                            expected: source, skipped: scan.skipped,
+                                            forceRefresh: forceRefresh, retryFailed: retryFailed)
+                else { throw CocoaError(.fileWriteUnknown) }
+            }
+            if forceRefresh {
+                WebThumbnailByteCache.shared.clear(isPrivate: isPriv)
+                if isPriv { PrivateThumbnailCache.shared.clear() }
+                else { ThumbnailMemoryCache.shared.clear() }
+            }
+            invalidateSnapshotCache(isPrivate: isPriv)
+            await MainActor.run {
+                BackgroundTaskCenter.shared.finishTask(id: scanTaskId, isPrivate: isPriv, status: .completed,
+                                                       detail: "共索引 \(scan.items.count) 项" + scan.summarySuffix)
+            }
+            await probePendingHeadless(source: source, session: session)
+        } catch {
+            let cancelled = error is CancellationError || worker.isCancelled || Task.isCancelled || !apiState.isCurrent(session)
+            await MainActor.run {
+                BackgroundTaskCenter.shared.finishTask(id: scanTaskId, isPrivate: isPriv,
+                                                       status: cancelled ? .cancelled : .failed,
+                                                       detail: cancelled ? "已取消" : "扫描失败")
+            }
+        }
+    }
+
+    nonisolated private func probePendingHeadless(source: MediaSource, session: WebSourceSession) async {
+        let db = session.database
+        let isPriv = db.isPrivate
+        guard apiState.isCurrent(session),
+              db.fetchSources().contains(where: { $0.hasSameScanConfiguration(as: source) }) else { return }
         guard apiState.beginHeadlessProbe(sourceId: source.id) else { return }
         defer { apiState.endHeadlessProbe(sourceId: source.id) }
 
@@ -2515,8 +2537,7 @@ final class RemoteWebServer: ObservableObject {
             var nextIdx = 0
 
             func isSpaceStillValid() -> Bool {
-                guard let gen = privateGen else { return true }
-                return PrivateSpaceManager.shared.isSessionValid(generation: gen) && apiState.isCurrentPrivateDatabase(db)
+                apiState.isCurrent(session)
             }
 
             func enqueueNext() {
@@ -2570,7 +2591,7 @@ final class RemoteWebServer: ObservableObject {
                 let batch = pendingBatch
                 pendingBatch.removeAll(keepingCapacity: true)
                 lastFlushAt = now
-                db.batchUpdateProbeResults(batch)
+                try? apiState.withSourceSession(session) { db.batchUpdateProbeResults(batch) }
                 invalidateSnapshotCache(isPrivate: isPriv)
             }
 
@@ -2625,7 +2646,7 @@ final class RemoteWebServer: ObservableObject {
         }
 
         let finalDone = done
-        let wasCancelled = cancelled.isSet
+        let wasCancelled = cancelled.isSet || !apiState.isCurrent(session)
         await MainActor.run {
             BackgroundTaskCenter.shared.finishTask(
                 id: taskId,
@@ -3552,9 +3573,16 @@ private final class RemoteProcessRegistry: @unchecked Sendable {
     }
 }
 
+/// Keep the original browser identity across network awaits without retaining a library snapshot.
+struct WebSourceSession: @unchecked Sendable {
+    let database: DatabaseManager
+    let token: String?
+    let generation: UInt64?
+}
+
 /// Lock-guarded off-MainActor state store for `RemoteWebServer` HTTP APIs, snapshot/JSON caches,
 /// and Private Space session tokens — keeps all LAN API traffic completely off `@MainActor`.
-private final class RemoteAPIStateStore: @unchecked Sendable {
+final class RemoteAPIStateStore: @unchecked Sendable {
     private let lock = NSLock()
     private var _allowWebPrivateAccess = true
     private var _activePort: UInt16 = 8096
@@ -3710,10 +3738,23 @@ private final class RemoteAPIStateStore: @unchecked Sendable {
         return db
     }
 
-    func isCurrentPrivateDatabase(_ db: DatabaseManager) -> Bool {
+    /// Serialize the final mutation with browser lock/revocation, including when the Mac
+    /// still holds the vault open. Do not perform network I/O or re-enter the store here.
+    func withSourceSession<T>(_ session: WebSourceSession, _ body: () throws -> T) throws -> T {
+        guard session.database.isPrivate else { return try body() }
         lock.lock()
         defer { lock.unlock() }
-        return webPrivateDatabase === db
+        guard _allowWebPrivateAccess, webPrivateDatabase === session.database,
+              let token = session.token, let lastSeen = privateSessionTokens[token],
+              Date().timeIntervalSince(lastSeen) <= Self.privateTokenTTL,
+              let generation = session.generation,
+              PrivateSpaceManager.shared.isSessionValid(generation: generation)
+        else { throw CancellationError() }
+        return try body()
+    }
+
+    func isCurrent(_ session: WebSourceSession) -> Bool {
+        (try? withSourceSession(session) { true }) == true
     }
 
     func invalidateSnapshotCache(isPrivate: Bool) {

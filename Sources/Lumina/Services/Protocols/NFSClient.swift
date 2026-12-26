@@ -466,28 +466,26 @@ enum NFSClient {
         return entries
     }
 
-    static func listFilesRecursive(_ config: NFSConfig, maxDepth: Int = 6) throws -> [SMBFileEntry] {
+    static func listFilesRecursive(_ config: NFSConfig, maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [SMBFileEntry] {
         let nfs = try connect(config)
         defer {
             nfs_umount(nfs)
             nfs_destroy_context(nfs)
         }
 
-        var collected: [SMBFileEntry] = []
-
-        func walk(relDir: String, depth: Int) throws {
-            guard depth <= maxDepth else { return }
+        return try RemoteDirectoryWalk.collect(maxDepth: maxDepth, onSkipped: onSkipped) { relDir in
             let fullDir = normalizeNFSPath(subpath: config.subpath, relativePath: relDir)
             var dir: OpaquePointer?
-            guard nfs_opendir(nfs, fullDir, &dir) == 0, let dir else {
-                if depth == 0 {
-                    throw NFSError.openDirFailed(fullDir, lastError(nfs))
-                }
-                return
+            let rc = nfs_opendir(nfs, fullDir, &dir)
+            if !relDir.isEmpty && (rc == -EACCES || rc == -EPERM) { throw CocoaError(.fileReadNoPermission) }
+            guard rc == 0, let dir else {
+                throw NFSError.openDirFailed(fullDir, lastError(nfs))
             }
-
+            defer { nfs_closedir(nfs, dir) }
+            var collected: [SMBFileEntry] = []
             var subdirs: [String] = []
             while let entPtr = nfs_readdir(nfs, dir) {
+                try Task.checkCancellation()
                 let ent = entPtr.pointee
                 guard let namePtr = ent.name else { continue }
                 let name = String(cString: namePtr)
@@ -511,15 +509,8 @@ enum NFSClient {
                     ))
                 }
             }
-            nfs_closedir(nfs, dir)
-
-            for sub in subdirs {
-                try walk(relDir: sub, depth: depth + 1)
-            }
+            return (subdirs, collected)
         }
-
-        try walk(relDir: "", depth: 0)
-        return collected
     }
 
     static func readSmallFile(_ config: NFSConfig, relativePath: String, maxBytes: Int = 20 * 1024 * 1024) throws -> Data {

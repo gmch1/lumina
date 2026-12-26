@@ -722,7 +722,7 @@ enum WebDAVClient {
         return entries.count
     }
 
-    static func listFilesRecursive(_ config: WebDAVConfig, maxDepth: Int = 6) throws -> [SMBFileEntry] {
+    static func listFilesRecursive(_ config: WebDAVConfig, maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [SMBFileEntry] {
         let delegate = WebDAVSessionDelegate(
             allowInsecureTLS: config.allowInsecureTLS,
             username: config.username,
@@ -731,35 +731,15 @@ enum WebDAVClient {
         let session = makeSession(delegate: delegate, timeout: 20)
         defer { session.invalidateAndCancel() }
 
-        var collected: [SMBFileEntry] = []
-        var visitedDirs: Set<String> = []
-
-        func walk(relDir: String, depth: Int) throws {
-            guard depth <= maxDepth, !visitedDirs.contains(relDir) else { return }
-            visitedDirs.insert(relDir)
-
+        return try RemoteDirectoryWalk.collect(maxDepth: maxDepth, onSkipped: onSkipped) { relDir in
             let entries: [SMBFileEntry]
-            if depth == 0 {
+            do {
                 entries = try listDirectory(config, relativeDir: relDir, session: session)
-            } else {
-                entries = (try? listDirectory(config, relativeDir: relDir, session: session)) ?? []
+            } catch WebDAVError.httpError(403, _) where !relDir.isEmpty {
+                throw CocoaError(.fileReadNoPermission)
             }
-
-            var subdirs: [String] = []
-            for entry in entries {
-                if entry.isDirectory {
-                    subdirs.append(entry.relativePath)
-                } else {
-                    collected.append(entry)
-                }
-            }
-            for sub in subdirs {
-                try walk(relDir: sub, depth: depth + 1)
-            }
+            return (entries.filter(\.isDirectory).map(\.relativePath), entries.filter { !$0.isDirectory })
         }
-
-        try walk(relDir: "", depth: 0)
-        return collected
     }
 
     static func readSmallFile(_ config: WebDAVConfig, relativePath: String, maxBytes: Int = 20 * 1024 * 1024, isPrivate: Bool = false) throws -> Data {

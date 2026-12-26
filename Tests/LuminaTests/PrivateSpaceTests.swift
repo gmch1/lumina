@@ -1,4 +1,5 @@
 import XCTest
+import SQLite3
 @testable import Lumina
 
 final class PrivateSpaceTests: XCTestCase {
@@ -27,7 +28,7 @@ final class PrivateSpaceTests: XCTestCase {
         XCTAssertTrue(mgr.isUnlocked)
 
         let secret = "TopSecretTitle-2026"
-        let enc = mgr.encryptString(secret)
+        let enc = try mgr.encryptString(secret)
         XCTAssertTrue(enc.hasPrefix("prv:v1:"))
         XCTAssertFalse(enc.contains(secret))
         XCTAssertEqual(mgr.decryptString(enc), secret)
@@ -36,6 +37,7 @@ final class PrivateSpaceTests: XCTestCase {
         mgr.lock()
         XCTAssertFalse(mgr.isUnlocked)
         XCTAssertEqual(mgr.decryptString(enc), "")
+        XCTAssertThrowsError(try mgr.encryptString(secret))
 
         // Unlock with correct 4-digit PIN restores access
         try mgr.unlock(pin: "2580")
@@ -80,6 +82,113 @@ final class PrivateSpaceTests: XCTestCase {
         XCTAssertGreaterThan(mgr.remainingCooldownSeconds(), 0)
         // Even the correct PIN is blocked during cooldown
         XCTAssertThrowsError(try mgr.unlock(pin: "1357"))
+    }
+
+    func testPrivateBookmarkMigrationAndLockedWrites() throws {
+        let mgr = PrivateSpaceManager.shared
+        mgr.resetAndEraseSpace()
+        try mgr.setupNewSpace(pin: "4826")
+        let root = mgr.privateRootDirectory
+        let db = DatabaseManager(baseDirectory: root, dbFileName: "bookmark.sqlite", isPrivate: true)
+        let marker = Data("private-bookmark-secret".utf8)
+        let source = MediaSource(name: "Private", kind: .local, localPath: "/tmp/private", bookmarkData: marker)
+        XCTAssertTrue(db.saveSource(source))
+        XCTAssertEqual(db.fetchSources().first?.bookmarkData, marker)
+        db.close()
+
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(root.appendingPathComponent("bookmark.sqlite").path, &handle), SQLITE_OK)
+        defer { sqlite3_close(handle) }
+        func rawBookmark() throws -> Data {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            let sql = "SELECT bookmark_data FROM media_sources"
+            XCTAssertEqual(sqlite3_prepare_v2(handle, sql, -1, &stmt, nil), SQLITE_OK)
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+            let bytes = try XCTUnwrap(sqlite3_column_blob(stmt, 0))
+            return Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
+        }
+        XCTAssertNil(try rawBookmark().range(of: marker))
+        let legacy = "UPDATE media_sources SET bookmark_data = CAST('private-bookmark-secret' AS BLOB)"
+        XCTAssertEqual(sqlite3_exec(handle, legacy, nil, nil, nil), SQLITE_OK)
+        let reopened = DatabaseManager(baseDirectory: root, dbFileName: "bookmark.sqlite", isPrivate: true)
+        defer { reopened.close() }
+        XCTAssertNil(try rawBookmark().range(of: marker))
+        XCTAssertEqual(reopened.fetchSources().first?.bookmarkData, marker)
+        let oldGeneration = try XCTUnwrap(mgr.currentSessionGeneration())
+        mgr.lock()
+        var edited = source
+        edited.name = "Should not persist"
+        XCTAssertFalse(reopened.saveSource(edited))
+        XCTAssertFalse(reopened.upsertScannedItems(sourceId: source.id, items: []))
+        try mgr.unlock(pin: "4826")
+        XCTAssertThrowsError(try mgr.savePrivatePassword("stale", account: "test", generation: oldGeneration))
+        XCTAssertNil(mgr.loadPrivatePassword(account: "test"))
+        XCTAssertEqual(reopened.fetchSources().first?.name, source.name)
+    }
+
+    func testRevokedWebSessionCannotCommitWhileMacRemainsUnlocked() throws {
+        let mgr = PrivateSpaceManager.shared
+        mgr.resetAndEraseSpace()
+        try mgr.setupNewSpace(pin: "4826")
+        let generation = try XCTUnwrap(mgr.currentSessionGeneration())
+        let state = RemoteAPIStateStore()
+        state.insertPrivateToken("first")
+        state.insertPrivateToken("second")
+        let db = try XCTUnwrap(state.resolvePrivateDatabase(privateGen: generation))
+        defer { state.revokeAllPrivateSessions()?.close() }
+        let first = WebSourceSession(database: db, token: "first", generation: generation)
+        XCTAssertTrue(state.isCurrent(first))
+        _ = state.removePrivateToken("first")
+        XCTAssertThrowsError(try state.withSourceSession(first) { XCTFail("Revoked token ran a write") })
+        state.removePrivateToken("second").dbToClose?.close()
+        XCTAssertTrue(mgr.isSessionValid(generation: generation))
+        state.insertPrivateToken("first")
+        _ = try XCTUnwrap(state.resolvePrivateDatabase(privateGen: generation))
+        XCTAssertFalse(state.isCurrent(first))
+    }
+
+    func testLockedProbeAndFailedCredentialReplacement() async throws {
+        let mgr = PrivateSpaceManager.shared
+        mgr.resetAndEraseSpace()
+        try mgr.setupNewSpace(pin: "4826")
+        let root = mgr.privateRootDirectory
+        let db = DatabaseManager(baseDirectory: root, dbFileName: "probe.sqlite", isPrivate: true)
+        defer { db.close() }
+        let src = MediaSource(name: "Test", kind: .smb, smbHost: "test", smbShare: "share")
+        let saved = try db.persistRemoteSource(src, replacing: nil, password: "old")
+        let account = try XCTUnwrap(saved.keychainAccount)
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(root.appendingPathComponent("probe.sqlite").path, &handle), SQLITE_OK)
+        defer { sqlite3_close(handle) }
+        let sql = "CREATE TRIGGER fail_edit BEFORE UPDATE ON media_sources BEGIN SELECT RAISE(ABORT, 'fail'); END"
+        XCTAssertEqual(sqlite3_exec(handle, sql, nil, nil, nil), SQLITE_OK)
+        XCTAssertThrowsError(try db.persistRemoteSource(saved, replacing: saved, password: "new"))
+        XCTAssertEqual(mgr.loadPrivatePassword(account: account), "old")
+        XCTAssertEqual(db.fetchSources().first?.keychainAccount, account)
+        let blockDelete = "CREATE TRIGGER fail_delete BEFORE DELETE ON media_sources BEGIN SELECT RAISE(ABORT, 'fail'); END"
+        XCTAssertEqual(sqlite3_exec(handle, blockDelete, nil, nil, nil), SQLITE_OK)
+        XCTAssertNil(db.deleteSource(id: saved.id, expected: saved))
+        XCTAssertEqual(mgr.loadPrivatePassword(account: account), "old")
+        XCTAssertEqual(db.fetchSources().first?.keychainAccount, account)
+        try Data(count: 32768).write(to: root.appendingPathComponent("example.mkv"))
+        let scan = try await LibraryManager.scanItems(for: saved, access: .local(rootPath: root.path))
+        let item = try XCTUnwrap(scan.items.first)
+        XCTAssertTrue(db.upsertScannedItems(sourceId: saved.id, items: [item]))
+        mgr.lock()
+        db.updateProbeResult(itemId: item.id, duration: 120, width: 1, height: 1, videoCodec: nil,
+                             audioCodec: nil, frameRate: nil, hdrType: nil, thumbnailPath: nil, status: .done)
+        db.batchUpdateProbeResults([.init(itemId: item.id, duration: 240, width: 2, height: 2,
+            videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil, thumbnailPath: "/tmp/test",
+            status: .done, needsTimelineFix: false, timelineIssue: nil, capturedAt: nil, cameraModel: nil)])
+        db.updateTimelineFix(itemId: item.id, needsFix: true, issue: nil)
+        try mgr.unlock(pin: "4826")
+        db.updateTimelineFix(itemId: item.id, needsFix: true, issue: nil)
+        let unchanged = try XCTUnwrap(db.fetchAllItems().first)
+        XCTAssertEqual(unchanged.duration, 0)
+        XCTAssertEqual(unchanged.probeStatus, .pending)
+        XCTAssertNil(unchanged.thumbnailPath)
+        XCTAssertFalse(unchanged.needsTimelineFix)
     }
 
     func testPrivateDatabaseIsolationEncryptedThumbnailAndProgressCleanup() throws {

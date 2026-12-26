@@ -113,7 +113,7 @@ enum FTPListingParser {
         guard parts.count == 4 else { return nil }
         let sizeOrDir = String(parts[2])
         let name = String(parts[3]).trimmingCharacters(in: .whitespaces)
-        if name.isEmpty || name == "." || name == ".." || name.hasPrefix("._") { return nil }
+        if name.isEmpty || name == "." || name == ".." || name.hasPrefix("._") || name == ".DS_Store" || DownloadCompletenessDetector.isIgnoredDirectory(name) { return nil }
         let isDir = sizeOrDir.uppercased() == "<DIR>"
         let size = isDir ? 0 : (Int64(sizeOrDir) ?? 0)
         let relPath = relativeDir.isEmpty ? name : "\(relativeDir)/\(name)"
@@ -410,7 +410,7 @@ enum FTPClient {
         return entries.count
     }
 
-    static func listFilesRecursive(_ config: FTPConfig, maxDepth: Int = 6) throws -> [SMBFileEntry] {
+    static func listFilesRecursive(_ config: FTPConfig, maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [SMBFileEntry] {
         // Reuse a single FTP/FTPS control connection (CURL handle) across the entire directory tree walk
         let rootURL = buildURLString(config: config, relativePath: "", isDirectory: true)
         let curl = try makeEasyHandle(urlString: rootURL, config: config, timeoutSec: 20)
@@ -426,6 +426,7 @@ enum FTPClient {
             box.data.removeAll(keepingCapacity: true)
             lumina_curl_setopt_str(curl, CURLOPT_URL, dirURL)
             let rc = curl_easy_perform(curl)
+            if !relativeDir.isEmpty && rc == CURLE_REMOTE_ACCESS_DENIED { throw CocoaError(.fileReadNoPermission) }
             guard rc == CURLE_OK else {
                 throw FTPError.requestFailed(Int(rc.rawValue), errorMessage(rc))
             }
@@ -435,35 +436,10 @@ enum FTPClient {
             return FTPListingParser.parse(listing, relativeDir: relativeDir)
         }
 
-        var collected: [SMBFileEntry] = []
-        var visited: Set<String> = []
-
-        func walk(relDir: String, depth: Int) throws {
-            guard depth <= maxDepth, !visited.contains(relDir) else { return }
-            visited.insert(relDir)
-
-            let entries: [SMBFileEntry]
-            if depth == 0 {
-                entries = try listWithHandle(relativeDir: relDir)
-            } else {
-                entries = (try? listWithHandle(relativeDir: relDir)) ?? []
-            }
-
-            var subdirs: [String] = []
-            for entry in entries {
-                if entry.isDirectory {
-                    subdirs.append(entry.relativePath)
-                } else {
-                    collected.append(entry)
-                }
-            }
-            for sub in subdirs {
-                try walk(relDir: sub, depth: depth + 1)
-            }
+        return try RemoteDirectoryWalk.collect(maxDepth: maxDepth, onSkipped: onSkipped) { relDir in
+            let entries = try listWithHandle(relativeDir: relDir)
+            return (entries.filter(\.isDirectory).map(\.relativePath), entries.filter { !$0.isDirectory })
         }
-
-        try walk(relDir: "", depth: 0)
-        return collected
     }
 
     static func readSmallFile(_ config: FTPConfig, relativePath: String, maxBytes: Int = 20 * 1024 * 1024) throws -> Data {

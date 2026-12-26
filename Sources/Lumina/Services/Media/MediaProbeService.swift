@@ -29,7 +29,8 @@ enum DownloadCompletenessDetector {
     static let ignoredDirectoryNames: Set<String> = [
         ".unwanted", "@eadir", "#recycle", ".recycle.bin", "$recycle.bin",
         ".trash", ".trashes", ".@__thumb", ".spotlight-v100", ".fseventsd",
-        "system volume information"
+        "system volume information", "#snapshot", "@recycle", "@tmp", "@synoresource",
+        ".zfs", ".snapshot", "lost+found", "@recently-snapshot", ".@__qini"
     ]
 
     /// Temporary extensions appended directly to downloading media files (e.g. qBittorrent `movie.mkv.!qB`).

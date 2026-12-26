@@ -132,10 +132,12 @@ enum CredentialVault {
 
     // MARK: - Credential Vault CRUD (with transparent v1 -> v2 migration)
 
-    private static func loadAllUnsafe() -> [String: String] {
+    private static func loadAllUnsafe() throws -> [String: String] {
         if let cache = memoryCache { return cache }
-        guard let rawFile = try? Data(contentsOf: dataFileURL) else {
-            memoryCache = [:]
+        let rawFile: Data
+        do {
+            rawFile = try Data(contentsOf: dataFileURL)
+        } catch CocoaError.fileReadNoSuchFile {
             return [:]
         }
 
@@ -156,7 +158,7 @@ enum CredentialVault {
            let plain = try? AES.GCM.open(box, using: SymmetricKey(data: legacyKeyRaw)),
            let dict = try? JSONDecoder().decode([String: String].self, from: plain) {
             memoryCache = dict
-            try? persistUnsafe(dict)
+            do { try persistUnsafe(dict) } catch { return dict }
             // Securely wipe and remove legacy raw key file from disk
             let zeros = Data(repeating: 0, count: 32)
             try? zeros.write(to: legacyKeyFileURL, options: .atomic)
@@ -165,15 +167,13 @@ enum CredentialVault {
             return dict
         }
 
-        memoryCache = [:]
-        return [:]
+        throw CocoaError(.fileReadCorruptFile)
     }
 
     private static func persistUnsafe(_ dict: [String: String]) throws {
-        memoryCache = dict
         let plain = try JSONEncoder().encode(dict)
         let box = try AES.GCM.seal(plain, using: masterKeyUnsafe())
-        guard let combined = box.combined else { return }
+        guard let combined = box.combined else { throw CocoaError(.fileWriteUnknown) }
         let envelope = VaultEnvelope(
             version: AppVersions.vaultFormatVersion,
             kdf: "hkdf-sha256-hw-uuid",
@@ -182,6 +182,7 @@ enum CredentialVault {
         )
         let encoded = try JSONEncoder().encode(envelope)
         try encoded.write(to: dataFileURL, options: .atomic)
+        memoryCache = dict
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dataFileURL.path)
 
         // Ensure legacy raw key file is cleaned up if still present
@@ -193,7 +194,7 @@ enum CredentialVault {
     static func savePassword(_ password: String, account: String) throws {
         lock.lock()
         defer { lock.unlock() }
-        var dict = loadAllUnsafe()
+        var dict = try loadAllUnsafe()
         dict[account] = password
         try persistUnsafe(dict)
     }
@@ -201,13 +202,13 @@ enum CredentialVault {
     static func loadPassword(account: String) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        return loadAllUnsafe()[account]
+        return try? loadAllUnsafe()[account]
     }
 
     static func deletePassword(account: String) {
         lock.lock()
         defer { lock.unlock() }
-        var dict = loadAllUnsafe()
+        guard var dict = try? loadAllUnsafe() else { return }
         dict.removeValue(forKey: account)
         try? persistUnsafe(dict)
     }

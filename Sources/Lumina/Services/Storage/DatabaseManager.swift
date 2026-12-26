@@ -70,6 +70,7 @@ final class DatabaseManager {
     private let queue: DispatchQueue
     private var db: OpaquePointer?
 
+    private let privateGeneration: UInt64?
     let isPrivate: Bool
     let appSupportDirectory: URL
     let thumbnailsDirectory: URL
@@ -81,6 +82,7 @@ final class DatabaseManager {
 
     init(baseDirectory: URL, dbFileName: String, isPrivate: Bool) {
         self.isPrivate = isPrivate
+        self.privateGeneration = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
         self.queue = DispatchQueue(label: isPrivate ? "com.lumina.database.private" : "com.lumina.database", qos: .userInitiated)
         let fm = FileManager.default
         self.appSupportDirectory = baseDirectory
@@ -117,6 +119,7 @@ final class DatabaseManager {
         execute("PRAGMA temp_store = MEMORY;")
         execute("PRAGMA foreign_keys = ON;")
         runMigrations()
+        if isPrivate { migratePrivateBookmarksUnsafe() }
     }
 
     func close() {
@@ -132,18 +135,90 @@ final class DatabaseManager {
         if let db { sqlite3_close(db) }
     }
 
+    private static let bookmarkPrefix = Data("prv:bookmark:v1:".utf8)
+
+    private func storedBookmark(_ data: Data?) throws -> Data? {
+        guard isPrivate, let data else { return data }
+        guard let sealed = PrivateSpaceManager.shared.encryptData(data) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return Self.bookmarkPrefix + sealed
+    }
+
+    private func decodedBookmark(_ data: Data?) -> Data? {
+        guard isPrivate else { return data }
+        guard let data, PrivateSpaceManager.shared.currentSessionGeneration() != nil else { return nil }
+        guard data.starts(with: Self.bookmarkPrefix) else { return data } // Legacy row during schema upgrade.
+        return PrivateSpaceManager.shared.decryptData(Data(data.dropFirst(Self.bookmarkPrefix.count)))
+    }
+
+    // Retry legacy rows on the next unlocked open if migration is interrupted.
+    private func migratePrivateBookmarksUnsafe() {
+        guard PrivateSpaceManager.shared.currentSessionGeneration() != nil else { return }
+        transactionUnsafe {
+            var read: OpaquePointer?
+            var write: OpaquePointer?
+            defer { sqlite3_finalize(read); sqlite3_finalize(write) }
+            let query = "SELECT id, bookmark_data FROM media_sources WHERE bookmark_data IS NOT NULL"
+            let update = "UPDATE media_sources SET bookmark_data = ? WHERE id = ?"
+            guard sqlite3_prepare_v2(db, query, -1, &read, nil) == SQLITE_OK,
+                  sqlite3_prepare_v2(db, update, -1, &write, nil) == SQLITE_OK else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            var rows: [(String, Data)] = []
+            while true {
+                let rc = sqlite3_step(read)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW, let id = columnText(read, 0), let data = columnBlob(read, 1)
+                else { throw CocoaError(.fileReadCorruptFile) }
+                if !data.starts(with: Self.bookmarkPrefix) { rows.append((id, data)) }
+            }
+            for (id, data) in rows {
+                sqlite3_reset(write)
+                bindOptionalBlob(write, 1, try storedBookmark(data))
+                bindText(write, 2, id)
+                try stepWrite(write)
+            }
+        }
+    }
+
+    private func authorizedWrite<T>(_ body: () throws -> T) throws -> T {
+        guard db != nil else { throw CocoaError(.fileWriteUnknown) }
+        guard isPrivate else { return try body() }
+        guard let privateGeneration else { throw CancellationError() }
+        return try PrivateSpaceManager.shared.withSession(generation: privateGeneration, body)
+    }
+
+    private func stepWrite(_ stmt: OpaquePointer?) throws {
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    @discardableResult
+    private func transactionUnsafe(_ body: () throws -> Void) -> Bool {
+        guard let db, sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return false }
+        do {
+            try body()
+            let rc = try authorizedWrite { sqlite3_exec(db, "COMMIT", nil, nil, nil) }
+            if rc == SQLITE_OK { return true }
+        } catch {
+            // Roll back both SQL and encryption failures.
+        }
+        sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+        return false
+    }
+
     // MARK: - Space-Aware Field Encryption Helpers
 
-    private func encSensitive(_ plain: String) -> String {
-        isPrivate ? PrivateSpaceManager.shared.encryptString(plain) : KeychainService.encryptField(plain)
+    private func encSensitive(_ plain: String) throws -> String {
+        isPrivate ? try PrivateSpaceManager.shared.encryptString(plain) : KeychainService.encryptField(plain)
     }
 
     private func decSensitive(_ stored: String) -> String {
         isPrivate ? PrivateSpaceManager.shared.decryptString(stored) : KeychainService.decryptField(stored)
     }
 
-    private func encOptSensitive(_ plain: String?) -> String? {
-        isPrivate ? PrivateSpaceManager.shared.encryptOptionalString(plain) : KeychainService.encryptOptionalField(plain)
+    private func encOptSensitive(_ plain: String?) throws -> String? {
+        isPrivate ? try PrivateSpaceManager.shared.encryptOptionalString(plain) : KeychainService.encryptOptionalField(plain)
     }
 
     private func decOptSensitive(_ stored: String?) -> String? {
@@ -151,17 +226,17 @@ final class DatabaseManager {
     }
 
     /// Encrypts display/path metadata strictly in Private Space; leaves plaintext in Normal Space for fast indexing.
-    private func encPrivateOnly(_ plain: String) -> String {
-        isPrivate ? PrivateSpaceManager.shared.encryptString(plain) : plain
+    private func encPrivateOnly(_ plain: String) throws -> String {
+        isPrivate ? try PrivateSpaceManager.shared.encryptString(plain) : plain
     }
 
     private func decPrivateOnly(_ stored: String) -> String {
         isPrivate ? PrivateSpaceManager.shared.decryptString(stored) : stored
     }
 
-    private func encOptPrivateOnly(_ plain: String?) -> String? {
+    private func encOptPrivateOnly(_ plain: String?) throws -> String? {
         guard let plain else { return nil }
-        return isPrivate ? PrivateSpaceManager.shared.encryptString(plain) : plain
+        return isPrivate ? try PrivateSpaceManager.shared.encryptString(plain) : plain
     }
 
     private func decOptPrivateOnly(_ stored: String?) -> String? {
@@ -183,69 +258,55 @@ final class DatabaseManager {
 
         let current = readUserVersionUnsafe()
 
-        if current < 1 {
-            execute("BEGIN TRANSACTION;")
-            migrateToV1Unsafe()
-            recordMigrationUnsafe(version: 1, description: "Initial media_sources and media_items schema")
-            setUserVersionUnsafe(1)
-            execute("COMMIT;")
-        }
-
-        if current < 2 {
-            execute("BEGIN TRANSACTION;")
-            migrateToV2Unsafe()
-            recordMigrationUnsafe(version: 2, description: "Add scraper/thumbnail versions, fingerprints, and AES-256-GCM encrypted playback/source fields")
-            setUserVersionUnsafe(2)
-            execute("COMMIT;")
-        }
-
-        if current < 3 {
-            execute("BEGIN TRANSACTION;")
-            migrateToV3Unsafe()
-            recordMigrationUnsafe(version: 3, description: "Add MP4 B-frame missing-ctts timeline anomaly detection flags")
-            setUserVersionUnsafe(3)
-            execute("COMMIT;")
-        }
-
-        if current < 4 {
-            execute("BEGIN TRANSACTION;")
-            migrateToV4Unsafe()
-            recordMigrationUnsafe(version: 4, description: "Add library content_type, photo EXIF metadata, and saved_subtitles table")
-            setUserVersionUnsafe(4)
-            execute("COMMIT;")
-        }
-
-        if current < 5 {
-            execute("BEGIN TRANSACTION;")
-            migrateToV5Unsafe()
-            recordMigrationUnsafe(version: 5, description: "Add WebDAV, FTPS, FTP, and NFS protocol TLS flags on media_sources")
-            setUserVersionUnsafe(5)
-            execute("COMMIT;")
-        }
-
-        if current < 6 {
-            execute("BEGIN TRANSACTION;")
-            migrateToV6Unsafe()
-            recordMigrationUnsafe(version: 6, description: "Drop redundant idx_items_source and unused idx_items_played indexes to cut SSD write amplification")
-            setUserVersionUnsafe(6)
-            execute("COMMIT;")
-            // Activate `auto_vacuum = INCREMENTAL` once on upgraded existing DBs (required by SQLite when switching from NONE -> INCREMENTAL)
-            if current > 0 && scalarInt64Unsafe("PRAGMA auto_vacuum;") != 2 {
-                execute("PRAGMA auto_vacuum = INCREMENTAL;")
-                execute("VACUUM;")
+        guard current < AppVersions.databaseSchemaVersion else { return }
+        let migrated = transactionUnsafe {
+            if current < 1 {
+                try migrateToV1Unsafe()
+                try recordMigrationUnsafe(version: 1, description: "Initial media_sources and media_items schema")
             }
+            if current < 2 {
+                try migrateToV2Unsafe()
+                try recordMigrationUnsafe(version: 2, description: "Add scraper/thumbnail versions, fingerprints, and AES-256-GCM encrypted playback/source fields")
+            }
+            if current < 3 {
+                try migrateToV3Unsafe()
+                try recordMigrationUnsafe(version: 3, description: "Add MP4 B-frame missing-ctts timeline anomaly detection flags")
+            }
+            if current < 4 {
+                try migrateToV4Unsafe()
+                try recordMigrationUnsafe(version: 4, description: "Add library content_type, photo EXIF metadata, and saved_subtitles table")
+            }
+            if current < 5 {
+                try migrateToV5Unsafe()
+                try recordMigrationUnsafe(version: 5, description: "Add WebDAV, FTPS, FTP, and NFS protocol TLS flags on media_sources")
+            }
+            if current < 6 {
+                try migrateToV6Unsafe()
+                try recordMigrationUnsafe(version: 6, description: "Drop redundant idx_items_source and unused idx_items_played indexes to cut SSD write amplification")
+            }
+            // Backfill only after all columns used by the current row decoders exist.
+            if current < 2 { try backfillLegacyRowsUnsafe() }
+            try executeMigrationSQL("PRAGMA user_version = \(AppVersions.databaseSchemaVersion);")
+        }
+        if migrated && current > 0 && scalarInt64Unsafe("PRAGMA auto_vacuum;") != 2 {
+            execute("PRAGMA auto_vacuum = INCREMENTAL;")
+            execute("VACUUM;")
         }
     }
 
-    private func migrateToV6Unsafe() {
+    private func executeMigrationSQL(_ sql: String) throws {
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    private func migrateToV6Unsafe() throws {
         // `UNIQUE(source_id, relative_path)` already provides an automatic leading-column index on `source_id`,
         // and `last_played_at` is stored encrypted inside `encrypted_playback` (plaintext column is always NULL).
-        execute("DROP INDEX IF EXISTS idx_items_source;")
-        execute("DROP INDEX IF EXISTS idx_items_played;")
+        try executeMigrationSQL("DROP INDEX IF EXISTS idx_items_source;")
+        try executeMigrationSQL("DROP INDEX IF EXISTS idx_items_played;")
     }
 
-    private func migrateToV1Unsafe() {
-        execute("""
+    private func migrateToV1Unsafe() throws {
+        try executeMigrationSQL("""
         CREATE TABLE IF NOT EXISTS media_sources (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -263,7 +324,7 @@ final class DatabaseManager {
         );
         """)
 
-        execute("""
+        try executeMigrationSQL("""
         CREATE TABLE IF NOT EXISTS media_items (
             id TEXT PRIMARY KEY,
             source_id TEXT NOT NULL,
@@ -298,65 +359,67 @@ final class DatabaseManager {
         );
         """)
 
-        execute("CREATE INDEX IF NOT EXISTS idx_items_source ON media_items(source_id);")
-        execute("CREATE INDEX IF NOT EXISTS idx_items_series ON media_items(series_key);")
-        execute("CREATE INDEX IF NOT EXISTS idx_items_played ON media_items(last_played_at);")
+        try executeMigrationSQL("CREATE INDEX IF NOT EXISTS idx_items_source ON media_items(source_id);")
+        try executeMigrationSQL("CREATE INDEX IF NOT EXISTS idx_items_series ON media_items(series_key);")
+        try executeMigrationSQL("CREATE INDEX IF NOT EXISTS idx_items_played ON media_items(last_played_at);")
     }
 
-    private func migrateToV2Unsafe() {
+    private func migrateToV2Unsafe() throws {
         let existingCols = tableColumnsUnsafe("media_items")
         if !existingCols.contains("scraper_version") {
-            execute("ALTER TABLE media_items ADD COLUMN scraper_version INTEGER NOT NULL DEFAULT 1;")
+            try executeMigrationSQL("ALTER TABLE media_items ADD COLUMN scraper_version INTEGER NOT NULL DEFAULT 1;")
         }
         if !existingCols.contains("thumbnail_version") {
-            execute("ALTER TABLE media_items ADD COLUMN thumbnail_version INTEGER NOT NULL DEFAULT 1;")
+            try executeMigrationSQL("ALTER TABLE media_items ADD COLUMN thumbnail_version INTEGER NOT NULL DEFAULT 1;")
         }
         if !existingCols.contains("file_fingerprint") {
-            execute("ALTER TABLE media_items ADD COLUMN file_fingerprint TEXT NOT NULL DEFAULT '';")
+            try executeMigrationSQL("ALTER TABLE media_items ADD COLUMN file_fingerprint TEXT NOT NULL DEFAULT '';")
         }
         if !existingCols.contains("encrypted_playback") {
-            execute("ALTER TABLE media_items ADD COLUMN encrypted_playback TEXT;")
+            try executeMigrationSQL("ALTER TABLE media_items ADD COLUMN encrypted_playback TEXT;")
         }
+    }
 
+    private func backfillLegacyRowsUnsafe() throws {
         // Backfill fingerprints & encrypt existing plaintext playback history in place
         let itemsToMigrate = fetchAllItemsUnsafe()
         for var item in itemsToMigrate {
             if item.fileFingerprint.isEmpty {
                 item.fileFingerprint = MediaItem.makeFingerprint(size: item.fileSize, modifiedAt: item.modifiedAt)
             }
-            saveItemUnsafe(item)
+            try saveItemUnsafe(item)
         }
 
         // Encrypt existing plaintext sensitive fields on media_sources (host, username, local_path)
         let sourcesToMigrate = fetchSourcesUnsafe()
         for src in sourcesToMigrate {
-            saveSourceUnsafe(src)
+            try saveSourceUnsafe(src)
         }
     }
 
-    private func migrateToV3Unsafe() {
+    private func migrateToV3Unsafe() throws {
         let existingCols = tableColumnsUnsafe("media_items")
         if !existingCols.contains("needs_timeline_fix") {
-            execute("ALTER TABLE media_items ADD COLUMN needs_timeline_fix INTEGER NOT NULL DEFAULT 0;")
+            try executeMigrationSQL("ALTER TABLE media_items ADD COLUMN needs_timeline_fix INTEGER NOT NULL DEFAULT 0;")
         }
         if !existingCols.contains("timeline_issue") {
-            execute("ALTER TABLE media_items ADD COLUMN timeline_issue TEXT;")
+            try executeMigrationSQL("ALTER TABLE media_items ADD COLUMN timeline_issue TEXT;")
         }
     }
 
-    private func migrateToV4Unsafe() {
+    private func migrateToV4Unsafe() throws {
         let srcCols = tableColumnsUnsafe("media_sources")
         if !srcCols.contains("content_type") {
-            execute("ALTER TABLE media_sources ADD COLUMN content_type TEXT NOT NULL DEFAULT 'mixed';")
+            try executeMigrationSQL("ALTER TABLE media_sources ADD COLUMN content_type TEXT NOT NULL DEFAULT 'mixed';")
         }
         let itemCols = tableColumnsUnsafe("media_items")
         if !itemCols.contains("captured_at") {
-            execute("ALTER TABLE media_items ADD COLUMN captured_at REAL;")
+            try executeMigrationSQL("ALTER TABLE media_items ADD COLUMN captured_at REAL;")
         }
         if !itemCols.contains("camera_model") {
-            execute("ALTER TABLE media_items ADD COLUMN camera_model TEXT;")
+            try executeMigrationSQL("ALTER TABLE media_items ADD COLUMN camera_model TEXT;")
         }
-        execute("""
+        try executeMigrationSQL("""
         CREATE TABLE IF NOT EXISTS saved_subtitles (
             id TEXT PRIMARY KEY,
             item_id TEXT NOT NULL,
@@ -368,16 +431,16 @@ final class DatabaseManager {
             FOREIGN KEY(item_id) REFERENCES media_items(id) ON DELETE CASCADE
         );
         """)
-        execute("CREATE INDEX IF NOT EXISTS idx_subs_item ON saved_subtitles(item_id);")
+        try executeMigrationSQL("CREATE INDEX IF NOT EXISTS idx_subs_item ON saved_subtitles(item_id);")
     }
 
-    private func migrateToV5Unsafe() {
+    private func migrateToV5Unsafe() throws {
         let srcCols = tableColumnsUnsafe("media_sources")
         if !srcCols.contains("use_tls") {
-            execute("ALTER TABLE media_sources ADD COLUMN use_tls INTEGER NOT NULL DEFAULT 1;")
+            try executeMigrationSQL("ALTER TABLE media_sources ADD COLUMN use_tls INTEGER NOT NULL DEFAULT 1;")
         }
         if !srcCols.contains("allow_insecure_tls") {
-            execute("ALTER TABLE media_sources ADD COLUMN allow_insecure_tls INTEGER NOT NULL DEFAULT 1;")
+            try executeMigrationSQL("ALTER TABLE media_sources ADD COLUMN allow_insecure_tls INTEGER NOT NULL DEFAULT 1;")
         }
     }
 
@@ -401,20 +464,16 @@ final class DatabaseManager {
         return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : 0
     }
 
-    private func setUserVersionUnsafe(_ version: Int32) {
-        execute("PRAGMA user_version = \(version);")
-    }
-
-    private func recordMigrationUnsafe(version: Int32, description: String) {
+    private func recordMigrationUnsafe(version: Int32, description: String) throws {
         let sql = "INSERT OR REPLACE INTO schema_migrations (version, description, app_version, applied_at) VALUES (?, ?, ?, ?);"
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int(stmt, 1, version)
         bindText(stmt, 2, description)
         bindText(stmt, 3, AppVersions.appVersion)
         sqlite3_bind_double(stmt, 4, Date().timeIntervalSince1970)
-        sqlite3_step(stmt)
+        try stepWrite(stmt)
     }
 
     private func execute(_ sql: String) {
@@ -464,7 +523,7 @@ final class DatabaseManager {
                 kind: kind,
                 contentType: contentType,
                 localPath: decOptSensitive(columnText(stmt, 3)),
-                bookmarkData: columnBlob(stmt, 4),
+                bookmarkData: decodedBookmark(columnBlob(stmt, 4)),
                 smbHost: decOptSensitive(columnText(stmt, 5)),
                 smbPort: Int(sqlite3_column_int(stmt, 6)),
                 smbShare: decOptSensitive(columnText(stmt, 7)),
@@ -483,24 +542,76 @@ final class DatabaseManager {
         return results
     }
 
-    func saveSource(_ source: MediaSource) {
-        queue.sync { saveSourceUnsafe(source) }
-    }
-
-    /// Lightweight timestamp-only update on scan completion (avoids re-encrypting credentials & rewriting bookmark BLOB).
-    func updateSourceLastScannedAt(id: UUID, date: Date = Date()) {
+    @discardableResult
+    func saveSource(_ source: MediaSource, expected: MediaSource? = nil) -> Bool {
         queue.sync {
-            let sql = "UPDATE media_sources SET last_scanned_at = ? WHERE id = ?;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_double(stmt, 1, date.timeIntervalSince1970)
-            bindText(stmt, 2, id.uuidString)
-            sqlite3_step(stmt)
+            transactionUnsafe {
+                try validateSourceUnsafe(expected, id: source.id, editing: true)
+                try saveSourceUnsafe(source)
+            }
         }
     }
 
-    private func saveSourceUnsafe(_ source: MediaSource) {
+    // Run inside BEGIN IMMEDIATE so another Mac/Web connection cannot delete or replace
+    // the source between the comparison and the write.
+    private func validateSourceUnsafe(_ expected: MediaSource?, id: UUID, editing: Bool) throws {
+        guard let expected else { return }
+        guard expected.id == id, let current = fetchSourcesUnsafe().first(where: { $0.id == id }),
+              current.hasSameScanConfiguration(as: expected), !editing || current.name == expected.name
+        else { throw CancellationError() }
+    }
+
+    /// Stage a changed password under a fresh account. Only the SQLite commit switches
+    /// the active account. An aborted edit never overwrites the old credential.
+    func persistRemoteSource(_ candidate: MediaSource, replacing previous: MediaSource?,
+                             password: String, scan: ScanSnapshot? = nil) throws -> MediaSource {
+        try Task.checkCancellation()
+        var source = candidate
+        let oldAccount = previous?.keychainAccount
+        var staged: String?
+        func discard(_ account: String) {
+            if isPrivate {
+                PrivateSpaceManager.shared.deletePrivatePassword(account: account, generation: privateGeneration)
+            } else {
+                KeychainService.deletePassword(account: account)
+            }
+        }
+        if isPrivate {
+            guard let privateGeneration, PrivateSpaceManager.shared.isSessionValid(generation: privateGeneration)
+            else { throw CancellationError() }
+        }
+        if source.kind == .nfs {
+            source.keychainAccount = nil
+        } else if password.isEmpty {
+            source.keychainAccount = oldAccount
+        } else {
+            let account = "\(source.kind.rawValue)-\(UUID().uuidString)"
+            if isPrivate {
+                try PrivateSpaceManager.shared.savePrivatePassword(password, account: account, generation: privateGeneration)
+            } else {
+                try KeychainService.savePassword(password, account: account)
+            }
+            staged = account
+            source.keychainAccount = account
+        }
+        let committed: Bool
+        if let scan {
+            committed = upsertScannedItems(sourceId: source.id, items: scan.items, scannedAt: Date(),
+                                            saving: source, expected: previous, skipped: scan.skipped)
+        } else {
+            committed = saveSource(source, expected: previous)
+        }
+        guard committed else {
+            if let staged { discard(staged) }
+            throw NSError(domain: "LuminaSource", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "媒体库已变更或保存失败，请刷新后重试"
+            ])
+        }
+        if let oldAccount, oldAccount != source.keychainAccount { discard(oldAccount) }
+        return source
+    }
+
+    private func saveSourceUnsafe(_ source: MediaSource) throws {
         let sql = """
         INSERT INTO media_sources (
             id, name, kind, local_path, bookmark_data, smb_host, smb_port,
@@ -524,19 +635,19 @@ final class DatabaseManager {
             allow_insecure_tls = excluded.allow_insecure_tls;
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
         defer { sqlite3_finalize(stmt) }
 
         bindText(stmt, 1, source.id.uuidString)
-        bindText(stmt, 2, encPrivateOnly(source.name))
+        bindText(stmt, 2, try encPrivateOnly(source.name))
         bindText(stmt, 3, source.kind.rawValue)
-        bindOptionalText(stmt, 4, encOptSensitive(source.localPath))
-        bindOptionalBlob(stmt, 5, source.bookmarkData)
-        bindOptionalText(stmt, 6, encOptSensitive(source.smbHost))
+        bindOptionalText(stmt, 4, try encOptSensitive(source.localPath))
+        bindOptionalBlob(stmt, 5, try storedBookmark(source.bookmarkData))
+        bindOptionalText(stmt, 6, try encOptSensitive(source.smbHost))
         sqlite3_bind_int(stmt, 7, Int32(source.smbPort))
-        bindOptionalText(stmt, 8, encOptSensitive(source.smbShare))
-        bindText(stmt, 9, encSensitive(source.smbSubpath))
-        bindOptionalText(stmt, 10, encOptSensitive(source.smbUsername))
+        bindOptionalText(stmt, 8, try encOptSensitive(source.smbShare))
+        bindText(stmt, 9, try encSensitive(source.smbSubpath))
+        bindOptionalText(stmt, 10, try encOptSensitive(source.smbUsername))
         bindOptionalText(stmt, 11, source.keychainAccount)
         sqlite3_bind_double(stmt, 12, source.createdAt.timeIntervalSince1970)
         if let lastScanned = source.lastScannedAt {
@@ -547,7 +658,7 @@ final class DatabaseManager {
         bindText(stmt, 14, source.contentType.rawValue)
         sqlite3_bind_int(stmt, 15, source.useTLS ? 1 : 0)
         sqlite3_bind_int(stmt, 16, source.allowInsecureTLS ? 1 : 0)
-        sqlite3_step(stmt)
+        try stepWrite(stmt)
     }
 
     /// Removes a media source AND synchronously cleans up all associated thumbnails,
@@ -555,11 +666,40 @@ final class DatabaseManager {
     /// Returns the deleted item UUIDs so callers can purge in-memory stream/preview caches.
     @discardableResult
     func deleteSource(id: UUID) -> [UUID] {
-        queue.sync {
-            let itemIds = fetchItemIdsUnsafe(sourceId: id)
-            let thumbPaths = fetchThumbnailPathsUnsafe(sourceId: id)
-            let subPaths = fetchSubtitlePathsUnsafe(sourceId: id)
+        deleteSource(id: id, expected: nil) ?? []
+    }
 
+    func deleteSource(id: UUID, expected: MediaSource?) -> [UUID]? {
+        queue.sync {
+            var itemIds: [UUID] = []
+            var thumbPaths: [String] = []
+            var subPaths: [String] = []
+            var account: String?
+            let committed = transactionUnsafe {
+                guard let current = fetchSourcesUnsafe().first(where: { $0.id == id }),
+                      expected?.hasSameScanConfiguration(as: current) != false else { throw CancellationError() }
+                account = current.keychainAccount
+                itemIds = fetchItemIdsUnsafe(sourceId: id)
+                thumbPaths = fetchThumbnailPathsUnsafe(sourceId: id)
+                subPaths = fetchSubtitlePathsUnsafe(sourceId: id)
+                var stmt: OpaquePointer?
+                defer { sqlite3_finalize(stmt) }
+                let sql = "DELETE FROM media_sources WHERE id = ?;"
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                bindText(stmt, 1, id.uuidString)
+                try stepWrite(stmt)
+                guard sqlite3_changes(db) == 1 else { throw CocoaError(.fileWriteUnknown) }
+            }
+            guard committed else { return nil }
+            if let account {
+                if isPrivate {
+                    PrivateSpaceManager.shared.deletePrivatePassword(account: account, generation: privateGeneration)
+                } else {
+                    KeychainService.deletePassword(account: account)
+                }
+            }
             let fm = FileManager.default
             for p in thumbPaths {
                 try? fm.removeItem(atPath: p)
@@ -577,14 +717,6 @@ final class DatabaseManager {
                 }
             }
 
-            let sql = "DELETE FROM media_sources WHERE id = ?;"
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                bindText(stmt, 1, id.uuidString)
-                sqlite3_step(stmt)
-                sqlite3_finalize(stmt)
-            }
-
             vacuumDatabaseIfNeededUnsafe(force: false)
             return itemIds
         }
@@ -600,64 +732,56 @@ final class DatabaseManager {
             var removedThumbs: [String] = []
             var removedSubPaths: [String] = []
 
-            let selectThumbSQL = "SELECT thumbnail_path FROM media_items WHERE id = ?;"
-            let selectSubSQL = "SELECT local_path FROM saved_subtitles WHERE item_id = ?;"
-            let deleteItemSQL = "DELETE FROM media_items WHERE id = ?;"
+            let committed = transactionUnsafe {
+                let selectThumbSQL = "SELECT thumbnail_path FROM media_items WHERE id = ?;"
+                let selectSubSQL = "SELECT local_path FROM saved_subtitles WHERE item_id = ?;"
+                let deleteItemSQL = "DELETE FROM media_items WHERE id = ?;"
 
-            var thumbStmt: OpaquePointer?
-            var subStmt: OpaquePointer?
-            var delStmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, selectThumbSQL, -1, &thumbStmt, nil) == SQLITE_OK,
-                  sqlite3_prepare_v2(db, selectSubSQL, -1, &subStmt, nil) == SQLITE_OK,
-                  sqlite3_prepare_v2(db, deleteItemSQL, -1, &delStmt, nil) == SQLITE_OK else {
-                if thumbStmt != nil { sqlite3_finalize(thumbStmt) }
-                if subStmt != nil { sqlite3_finalize(subStmt) }
-                if delStmt != nil { sqlite3_finalize(delStmt) }
-                return []
-            }
-            defer {
-                sqlite3_finalize(thumbStmt)
-                sqlite3_finalize(subStmt)
-                sqlite3_finalize(delStmt)
-            }
-
-            guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
-                return []
-            }
-            var dbOk = true
-            for id in ids {
-                let idStr = id.uuidString
-
-                sqlite3_reset(thumbStmt)
-                sqlite3_clear_bindings(thumbStmt)
-                bindText(thumbStmt, 1, idStr)
-                if sqlite3_step(thumbStmt) == SQLITE_ROW, let p = columnText(thumbStmt, 0) {
-                    let resolved = decPrivateOnly(p)
-                    if !resolved.isEmpty { removedThumbs.append(resolved) }
+                var thumbStmt: OpaquePointer?
+                var subStmt: OpaquePointer?
+                var delStmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, selectThumbSQL, -1, &thumbStmt, nil) == SQLITE_OK,
+                      sqlite3_prepare_v2(db, selectSubSQL, -1, &subStmt, nil) == SQLITE_OK,
+                      sqlite3_prepare_v2(db, deleteItemSQL, -1, &delStmt, nil) == SQLITE_OK else {
+                    if thumbStmt != nil { sqlite3_finalize(thumbStmt) }
+                    if subStmt != nil { sqlite3_finalize(subStmt) }
+                    if delStmt != nil { sqlite3_finalize(delStmt) }
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                defer {
+                    sqlite3_finalize(thumbStmt)
+                    sqlite3_finalize(subStmt)
+                    sqlite3_finalize(delStmt)
                 }
 
-                sqlite3_reset(subStmt)
-                sqlite3_clear_bindings(subStmt)
-                bindText(subStmt, 1, idStr)
-                while sqlite3_step(subStmt) == SQLITE_ROW {
-                    if let p = columnText(subStmt, 0) {
+                for id in ids {
+                    let idStr = id.uuidString
+
+                    sqlite3_reset(thumbStmt)
+                    sqlite3_clear_bindings(thumbStmt)
+                    bindText(thumbStmt, 1, idStr)
+                    if sqlite3_step(thumbStmt) == SQLITE_ROW, let p = columnText(thumbStmt, 0) {
                         let resolved = decPrivateOnly(p)
-                        if !resolved.isEmpty { removedSubPaths.append(resolved) }
+                        if !resolved.isEmpty { removedThumbs.append(resolved) }
                     }
-                }
 
-                sqlite3_reset(delStmt)
-                sqlite3_clear_bindings(delStmt)
-                bindText(delStmt, 1, idStr)
-                if sqlite3_step(delStmt) != SQLITE_DONE {
-                    dbOk = false
-                    break
+                    sqlite3_reset(subStmt)
+                    sqlite3_clear_bindings(subStmt)
+                    bindText(subStmt, 1, idStr)
+                    while sqlite3_step(subStmt) == SQLITE_ROW {
+                        if let p = columnText(subStmt, 0) {
+                            let resolved = decPrivateOnly(p)
+                            if !resolved.isEmpty { removedSubPaths.append(resolved) }
+                        }
+                    }
+
+                    sqlite3_reset(delStmt)
+                    sqlite3_clear_bindings(delStmt)
+                    bindText(delStmt, 1, idStr)
+                    try stepWrite(delStmt)
                 }
             }
-            if !dbOk || sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
-                sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
-                return []
-            }
+            guard committed else { return [] }
 
             for p in removedThumbs {
                 try? fm.removeItem(atPath: p)
@@ -792,14 +916,18 @@ final class DatabaseManager {
     }
 
     func clearAllThumbnailReferences() {
-        queue.sync {
-            execute("UPDATE media_items SET thumbnail_path = NULL, probe_status = 'pending', thumbnail_version = 0;")
+        try? queue.sync {
+            try authorizedWrite {
+                execute("UPDATE media_items SET thumbnail_path = NULL, probe_status = 'pending', thumbnail_version = 0;")
+            }
         }
     }
 
     func clearAllPlaybackHistory() {
-        queue.sync {
-            execute("UPDATE media_items SET playback_position = 0, is_watched = 0, last_played_at = NULL, encrypted_playback = NULL;")
+        try? queue.sync {
+            try authorizedWrite {
+                execute("UPDATE media_items SET playback_position = 0, is_watched = 0, last_played_at = NULL, encrypted_playback = NULL;")
+            }
         }
     }
 
@@ -851,172 +979,187 @@ final class DatabaseManager {
 
             let sourceTypes = Dictionary(uniqueKeysWithValues: fetchSourcesUnsafe().map { ($0.id, $0.contentType) })
 
-            execute("BEGIN TRANSACTION;")
-            defer { execute("COMMIT;") }
+            let committed = transactionUnsafe {
+                guard let saveStmt = prepareSaveItemStatementUnsafe() else { throw CocoaError(.fileWriteUnknown) }
+                defer { sqlite3_finalize(saveStmt) }
 
-            let saveStmt = prepareSaveItemStatementUnsafe()
-            defer { if let saveStmt { sqlite3_finalize(saveStmt) } }
-
-            for var item in items {
-                let ct = sourceTypes[item.sourceId] ?? .mixed
-                let parsed = FilenameParser.parse(relativePath: item.relativePath, contentType: ct)
-                item.title = parsed.title
-                item.secondaryTitle = parsed.secondaryTitle
-                item.year = parsed.year
-                item.mediaKind = parsed.mediaKind
-                item.seriesName = parsed.seriesName
-                item.seriesKey = parsed.seriesKey
-                item.seasonNumber = parsed.seasonNumber
-                item.episodeNumber = parsed.episodeNumber
-                item.qualityTags = parsed.qualityTags
-                item.scraperVersion = AppVersions.scraperVersion
-                if let saveStmt {
-                    executeSaveItemUnsafe(item, stmt: saveStmt)
-                } else {
-                    saveItemUnsafe(item)
-                }
-            }
-            if let saveStmt { sqlite3_reset(saveStmt) }
-            return items.count
-        }
-    }
-
-    /// Marks all items under a source as pending re-probe (used only on explicit user "Force Rescrape").
-    func resetProbeCache(sourceId: UUID) {
-        queue.sync {
-            let paths = fetchThumbnailPathsUnsafe(sourceId: sourceId)
-            for p in paths {
-                try? FileManager.default.removeItem(atPath: p)
-            }
-            let sql = "UPDATE media_items SET probe_status = 'pending', thumbnail_path = NULL, thumbnail_version = 0 WHERE source_id = ?;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, sourceId.uuidString)
-            sqlite3_step(stmt)
-        }
-    }
-
-    func upsertScannedItems(sourceId: UUID, items: [MediaItem]) {
-        queue.sync {
-            execute("BEGIN TRANSACTION;")
-            defer { execute("COMMIT;") }
-
-            var existingMap: [String: MediaItem] = [:]
-            let fetchSQL = "SELECT \(Self.itemSelectColumns) FROM media_items WHERE source_id = ?;"
-            var fetchStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, fetchSQL, -1, &fetchStmt, nil) == SQLITE_OK {
-                bindText(fetchStmt, 1, sourceId.uuidString)
-                while sqlite3_step(fetchStmt) == SQLITE_ROW {
-                    if let item = decodeItem(fetchStmt) {
-                        existingMap[item.relativePath] = item
-                    }
-                }
-                sqlite3_finalize(fetchStmt)
-            }
-
-            let incomingPaths = Set(items.map(\.relativePath))
-
-            // Remove items that were deleted from disk/NAS
-            for (path, old) in existingMap where !incomingPaths.contains(path) {
-                if let thumb = old.thumbnailPath {
-                    try? FileManager.default.removeItem(atPath: thumb)
-                }
-                let delSQL = "DELETE FROM media_items WHERE id = ?;"
-                var delStmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, delSQL, -1, &delStmt, nil) == SQLITE_OK {
-                    bindText(delStmt, 1, old.id.uuidString)
-                    sqlite3_step(delStmt)
-                    sqlite3_finalize(delStmt)
-                }
-            }
-
-            let saveStmt = prepareSaveItemStatementUnsafe()
-            defer { if let saveStmt { sqlite3_finalize(saveStmt) } }
-
-            for var item in items {
-                let fp = MediaItem.makeFingerprint(size: item.fileSize, modifiedAt: item.modifiedAt)
-                if let old = existingMap[item.relativePath] {
-                    let oldFp = old.fileFingerprint.isEmpty
-                        ? MediaItem.makeFingerprint(size: old.fileSize, modifiedAt: old.modifiedAt)
-                        : old.fileFingerprint
-                    let unchanged = (oldFp == fp)
-                    let thumbStillExists = old.thumbnailPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
-                    let isMarkedDownloading = (item.probeStatus == .downloading)
-                    let keepProbe = !isMarkedDownloading && unchanged && old.probeStatus == .done && thumbStillExists && old.thumbnailVersion >= AppVersions.thumbnailVersion
-                    // Keep `.failed` terminal for unchanged files so broken/unsupported media does NOT get re-probed & rewritten on every scan!
-                    let keepFailed = !isMarkedDownloading && unchanged && old.probeStatus == .failed
-                    let nextStatus: ProbeStatus = isMarkedDownloading ? .downloading : (keepProbe ? .done : (keepFailed ? .failed : .pending))
-
-                    // Zero-write fast path: skip SQLite UPDATE entirely when file fingerprint, probe cache,
-                    // and parsed metadata are all identical (eliminates scan SSD write amplification!).
-                    let metadataIdentical = unchanged
-                        && old.fileFingerprint == fp
-                        && old.scraperVersion == AppVersions.scraperVersion
-                        && old.probeStatus == nextStatus
-                        && (keepProbe || keepFailed || (isMarkedDownloading && old.probeStatus == .downloading))
-                        && old.fileName == item.fileName
-                        && old.title == item.title
-                        && old.secondaryTitle == item.secondaryTitle
-                        && old.year == item.year
-                        && old.mediaKind == item.mediaKind
-                        && old.seriesName == item.seriesName
-                        && old.seriesKey == item.seriesKey
-                        && old.seasonNumber == item.seasonNumber
-                        && old.episodeNumber == item.episodeNumber
-                        && old.qualityTags == item.qualityTags
-                    if metadataIdentical {
-                        continue
-                    }
-
-                    item = MediaItem(
-                        id: old.id,
-                        sourceId: item.sourceId,
-                        relativePath: item.relativePath,
-                        fileName: item.fileName,
-                        fileSize: item.fileSize,
-                        modifiedAt: item.modifiedAt,
-                        title: item.title,
-                        secondaryTitle: item.secondaryTitle,
-                        year: item.year,
-                        mediaKind: item.mediaKind,
-                        seriesName: item.seriesName,
-                        seriesKey: item.seriesKey,
-                        seasonNumber: item.seasonNumber,
-                        episodeNumber: item.episodeNumber,
-                        qualityTags: item.qualityTags,
-                        duration: keepProbe ? old.duration : (unchanged && !isMarkedDownloading ? old.duration : 0),
-                        width: keepProbe ? old.width : (unchanged && !isMarkedDownloading ? old.width : 0),
-                        height: keepProbe ? old.height : (unchanged && !isMarkedDownloading ? old.height : 0),
-                        videoCodec: keepProbe ? old.videoCodec : (unchanged && !isMarkedDownloading ? old.videoCodec : nil),
-                        audioCodec: keepProbe ? old.audioCodec : (unchanged && !isMarkedDownloading ? old.audioCodec : nil),
-                        frameRate: keepProbe ? old.frameRate : (unchanged && !isMarkedDownloading ? old.frameRate : nil),
-                        hdrType: keepProbe ? old.hdrType : (unchanged && !isMarkedDownloading ? old.hdrType : nil),
-                        thumbnailPath: keepProbe ? old.thumbnailPath : nil,
-                        probeStatus: nextStatus,
-                        needsTimelineFix: keepProbe ? old.needsTimelineFix : false,
-                        timelineIssue: keepProbe ? old.timelineIssue : nil,
-                        capturedAt: keepProbe ? old.capturedAt : item.capturedAt,
-                        cameraModel: keepProbe ? old.cameraModel : item.cameraModel,
-                        scraperVersion: AppVersions.scraperVersion,
-                        thumbnailVersion: keepProbe ? old.thumbnailVersion : 0,
-                        fileFingerprint: fp,
-                        playbackPosition: old.playbackPosition,
-                        isWatched: old.isWatched,
-                        lastPlayedAt: old.lastPlayedAt,
-                        addedAt: old.addedAt
-                    )
-                } else {
-                    item.fileFingerprint = fp
+                for var item in items {
+                    let ct = sourceTypes[item.sourceId] ?? .mixed
+                    let parsed = FilenameParser.parse(relativePath: item.relativePath, contentType: ct)
+                    item.title = parsed.title
+                    item.secondaryTitle = parsed.secondaryTitle
+                    item.year = parsed.year
+                    item.mediaKind = parsed.mediaKind
+                    item.seriesName = parsed.seriesName
+                    item.seriesKey = parsed.seriesKey
+                    item.seasonNumber = parsed.seasonNumber
+                    item.episodeNumber = parsed.episodeNumber
+                    item.qualityTags = parsed.qualityTags
                     item.scraperVersion = AppVersions.scraperVersion
-                    item.thumbnailVersion = 0
-                }
-                if let saveStmt {
-                    executeSaveItemUnsafe(item, stmt: saveStmt)
-                } else {
-                    saveItemUnsafe(item)
+                    try executeSaveItemUnsafe(item, stmt: saveStmt)
                 }
             }
+            return committed ? items.count : 0
+        }
+    }
+
+    @discardableResult
+    func upsertScannedItems(sourceId: UUID, items: [MediaItem], scannedAt: Date? = nil,
+                            saving source: MediaSource? = nil, expected: MediaSource? = nil,
+                            skipped: Set<String> = [], forceRefresh: Bool = false,
+                            retryFailed: Bool = false) -> Bool {
+        queue.sync {
+            var obsoleteThumbnails: [String] = []
+            let committed = transactionUnsafe {
+                try validateSourceUnsafe(expected, id: sourceId, editing: source != nil)
+                if let source {
+                    guard source.id == sourceId else { throw CocoaError(.fileWriteUnknown) }
+                    try saveSourceUnsafe(source)
+                }
+                try reconcileUnsafe(sourceId: sourceId, items: items, skipped: skipped, obsoleteThumbnails: &obsoleteThumbnails,
+                                    forceRefresh: forceRefresh, retryFailed: retryFailed)
+                if let scannedAt {
+                    var stmt: OpaquePointer?
+                    defer { sqlite3_finalize(stmt) }
+                    let sql = "UPDATE media_sources SET last_scanned_at = ? WHERE id = ?"
+                    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                        throw CocoaError(.fileWriteUnknown)
+                    }
+                    sqlite3_bind_double(stmt, 1, scannedAt.timeIntervalSince1970)
+                    bindText(stmt, 2, sourceId.uuidString)
+                    try stepWrite(stmt)
+                    guard sqlite3_changes(db) == 1 else { throw CocoaError(.fileWriteUnknown) }
+                }
+            }
+            if committed {
+                for path in obsoleteThumbnails { try? FileManager.default.removeItem(atPath: path) }
+            }
+            return committed
+        }
+    }
+
+    private func reconcileUnsafe(sourceId: UUID, items: [MediaItem], skipped: Set<String>, obsoleteThumbnails: inout [String],
+                                 forceRefresh: Bool, retryFailed: Bool) throws {
+        try Task.checkCancellation()
+        let generation = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+        guard !isPrivate || generation != nil else { throw CocoaError(.fileWriteUnknown) }
+        var existingMap: [String: MediaItem] = [:]
+        let fetchSQL = "SELECT \(Self.itemSelectColumns) FROM media_items WHERE source_id = ?;"
+        var fetchStmt: OpaquePointer?
+        defer { sqlite3_finalize(fetchStmt) }
+        guard sqlite3_prepare_v2(db, fetchSQL, -1, &fetchStmt, nil) == SQLITE_OK else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        bindText(fetchStmt, 1, sourceId.uuidString)
+        while true {
+            let rc = sqlite3_step(fetchStmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW, let item = decodeItem(fetchStmt), !item.relativePath.isEmpty else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            existingMap[item.relativePath] = item
+        }
+
+        let incomingPaths = Set(items.map(\.relativePath))
+        guard items.allSatisfy({ $0.sourceId == sourceId }) else { throw CocoaError(.fileWriteUnknown) }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "DELETE FROM media_items WHERE id = ?", -1, &stmt, nil) == SQLITE_OK else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        for (path, old) in existingMap where !incomingPaths.contains(path) {
+            try Task.checkCancellation()
+            if ScanSnapshot.protects(path, skipped: skipped) { continue }
+            sqlite3_reset(stmt)
+            bindText(stmt, 1, old.id.uuidString)
+            try stepWrite(stmt)
+            if let thumb = old.thumbnailPath { obsoleteThumbnails.append(thumb) }
+        }
+
+        guard let saveStmt = prepareSaveItemStatementUnsafe() else { throw CocoaError(.fileWriteUnknown) }
+        defer { sqlite3_finalize(saveStmt) }
+        for var item in items {
+            try Task.checkCancellation()
+            let fp = MediaItem.makeFingerprint(size: item.fileSize, modifiedAt: item.modifiedAt)
+            if let old = existingMap[item.relativePath] {
+                let oldFp = old.fileFingerprint.isEmpty
+                    ? MediaItem.makeFingerprint(size: old.fileSize, modifiedAt: old.modifiedAt)
+                    : old.fileFingerprint
+                let unchanged = (oldFp == fp)
+                let thumbStillExists = old.thumbnailPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+                let isMarkedDownloading = (item.probeStatus == .downloading)
+                if forceRefresh, let thumb = old.thumbnailPath { obsoleteThumbnails.append(thumb) }
+                let keepProbe = !forceRefresh && !isMarkedDownloading && unchanged && old.probeStatus == .done && thumbStillExists && old.thumbnailVersion >= AppVersions.thumbnailVersion
+                // Keep `.failed` terminal for unchanged files so broken/unsupported media does NOT get re-probed & rewritten on every scan!
+                let keepFailed = !forceRefresh && !retryFailed && !isMarkedDownloading && unchanged && old.probeStatus == .failed
+                let nextStatus: ProbeStatus = isMarkedDownloading ? .downloading : (keepProbe ? .done : (keepFailed ? .failed : .pending))
+                // Zero-write fast path: skip SQLite UPDATE entirely when file fingerprint, probe cache,
+                // and parsed metadata are all identical (eliminates scan SSD write amplification!).
+                let metadataIdentical = !forceRefresh && unchanged
+                    && old.fileFingerprint == fp
+                    && old.scraperVersion == AppVersions.scraperVersion
+                    && old.probeStatus == nextStatus
+                    && (keepProbe || keepFailed || (isMarkedDownloading && old.probeStatus == .downloading))
+                    && old.fileName == item.fileName
+                    && old.title == item.title
+                    && old.secondaryTitle == item.secondaryTitle
+                    && old.year == item.year
+                    && old.mediaKind == item.mediaKind
+                    && old.seriesName == item.seriesName
+                    && old.seriesKey == item.seriesKey
+                    && old.seasonNumber == item.seasonNumber
+                    && old.episodeNumber == item.episodeNumber
+                    && old.qualityTags == item.qualityTags
+                if metadataIdentical {
+                    continue
+                }
+                item = MediaItem(
+                    id: old.id,
+                    sourceId: item.sourceId,
+                    relativePath: item.relativePath,
+                    fileName: item.fileName,
+                    fileSize: item.fileSize,
+                    modifiedAt: item.modifiedAt,
+                    title: item.title,
+                    secondaryTitle: item.secondaryTitle,
+                    year: item.year,
+                    mediaKind: item.mediaKind,
+                    seriesName: item.seriesName,
+                    seriesKey: item.seriesKey,
+                    seasonNumber: item.seasonNumber,
+                    episodeNumber: item.episodeNumber,
+                    qualityTags: item.qualityTags,
+                    duration: keepProbe ? old.duration : (unchanged && !isMarkedDownloading ? old.duration : 0),
+                    width: keepProbe ? old.width : (unchanged && !isMarkedDownloading ? old.width : 0),
+                    height: keepProbe ? old.height : (unchanged && !isMarkedDownloading ? old.height : 0),
+                    videoCodec: keepProbe ? old.videoCodec : (unchanged && !isMarkedDownloading ? old.videoCodec : nil),
+                    audioCodec: keepProbe ? old.audioCodec : (unchanged && !isMarkedDownloading ? old.audioCodec : nil),
+                    frameRate: keepProbe ? old.frameRate : (unchanged && !isMarkedDownloading ? old.frameRate : nil),
+                    hdrType: keepProbe ? old.hdrType : (unchanged && !isMarkedDownloading ? old.hdrType : nil),
+                    thumbnailPath: keepProbe ? old.thumbnailPath : nil,
+                    probeStatus: nextStatus,
+                    needsTimelineFix: keepProbe ? old.needsTimelineFix : false,
+                    timelineIssue: keepProbe ? old.timelineIssue : nil,
+                    capturedAt: keepProbe ? old.capturedAt : item.capturedAt,
+                    cameraModel: keepProbe ? old.cameraModel : item.cameraModel,
+                    scraperVersion: AppVersions.scraperVersion,
+                    thumbnailVersion: keepProbe ? old.thumbnailVersion : 0,
+                    fileFingerprint: fp,
+                    playbackPosition: old.playbackPosition,
+                    isWatched: old.isWatched,
+                    lastPlayedAt: old.lastPlayedAt,
+                    addedAt: old.addedAt
+                )
+            } else {
+                item.fileFingerprint = fp
+                item.scraperVersion = AppVersions.scraperVersion
+                item.thumbnailVersion = 0
+            }
+            try executeSaveItemUnsafe(item, stmt: saveStmt)
+        }
+        try Task.checkCancellation()
+        if isPrivate && generation != PrivateSpaceManager.shared.currentSessionGeneration() {
+            throw CancellationError()
         }
     }
 
@@ -1036,7 +1179,7 @@ final class DatabaseManager {
         capturedAt: Date? = nil,
         cameraModel: String? = nil
     ) {
-        queue.sync {
+        try? queue.sync {
             let sql = """
             UPDATE media_items
             SET duration = ?, width = ?, height = ?, video_codec = ?, audio_codec = ?,
@@ -1063,15 +1206,15 @@ final class DatabaseManager {
             bindText(stmt, 9, status.rawValue)
             sqlite3_bind_int(stmt, 10, Int32(status == .done ? AppVersions.thumbnailVersion : 0))
             sqlite3_bind_int(stmt, 11, needsTimelineFix ? 1 : 0)
-            bindOptionalText(stmt, 12, encOptPrivateOnly(timelineIssue))
+            bindOptionalText(stmt, 12, try encOptPrivateOnly(timelineIssue))
             if let capturedAt {
                 sqlite3_bind_double(stmt, 13, capturedAt.timeIntervalSince1970)
             } else {
                 sqlite3_bind_null(stmt, 13)
             }
-            bindOptionalText(stmt, 14, encOptPrivateOnly(cameraModel))
+            bindOptionalText(stmt, 14, try encOptPrivateOnly(cameraModel))
             bindText(stmt, 15, itemId.uuidString)
-            sqlite3_step(stmt)
+            try authorizedWrite { try stepWrite(stmt) }
         }
     }
 
@@ -1080,87 +1223,81 @@ final class DatabaseManager {
     func batchUpdateProbeResults(_ updates: [ProbeUpdateBatchItem]) {
         guard !updates.isEmpty else { return }
         queue.sync {
-            guard db != nil else { return }
-            let began = sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK
-            defer {
-                if began {
-                    execute("COMMIT;")
+            _ = transactionUnsafe {
+                let sql = """
+                UPDATE media_items
+                SET duration = ?, width = ?, height = ?, video_codec = ?, audio_codec = ?,
+                    frame_rate = ?, hdr_type = ?, thumbnail_path = ?, probe_status = ?, thumbnail_version = ?,
+                    needs_timeline_fix = ?, timeline_issue = ?, captured_at = ?, camera_model = ?
+                WHERE id = ?;
+                """
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+                defer { sqlite3_finalize(stmt) }
+
+                for u in updates {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqlite3_bind_double(stmt, 1, u.duration)
+                    sqlite3_bind_int(stmt, 2, Int32(u.width))
+                    sqlite3_bind_int(stmt, 3, Int32(u.height))
+                    bindOptionalText(stmt, 4, u.videoCodec)
+                    bindOptionalText(stmt, 5, u.audioCodec)
+                    if let fps = u.frameRate {
+                        sqlite3_bind_double(stmt, 6, fps)
+                    } else {
+                        sqlite3_bind_null(stmt, 6)
+                    }
+                    bindOptionalText(stmt, 7, u.hdrType)
+                    bindOptionalText(stmt, 8, u.thumbnailPath)
+                    bindText(stmt, 9, u.status.rawValue)
+                    sqlite3_bind_int(stmt, 10, Int32(u.status == .done ? AppVersions.thumbnailVersion : 0))
+                    sqlite3_bind_int(stmt, 11, u.needsTimelineFix ? 1 : 0)
+                    bindOptionalText(stmt, 12, try encOptPrivateOnly(u.timelineIssue))
+                    if let capturedAt = u.capturedAt {
+                        sqlite3_bind_double(stmt, 13, capturedAt.timeIntervalSince1970)
+                    } else {
+                        sqlite3_bind_null(stmt, 13)
+                    }
+                    bindOptionalText(stmt, 14, try encOptPrivateOnly(u.cameraModel))
+                    bindText(stmt, 15, u.itemId.uuidString)
+                    try stepWrite(stmt)
                 }
-            }
-
-            let sql = """
-            UPDATE media_items
-            SET duration = ?, width = ?, height = ?, video_codec = ?, audio_codec = ?,
-                frame_rate = ?, hdr_type = ?, thumbnail_path = ?, probe_status = ?, thumbnail_version = ?,
-                needs_timeline_fix = ?, timeline_issue = ?, captured_at = ?, camera_model = ?
-            WHERE id = ?;
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-            defer { sqlite3_finalize(stmt) }
-
-            for u in updates {
                 sqlite3_reset(stmt)
-                sqlite3_clear_bindings(stmt)
-                sqlite3_bind_double(stmt, 1, u.duration)
-                sqlite3_bind_int(stmt, 2, Int32(u.width))
-                sqlite3_bind_int(stmt, 3, Int32(u.height))
-                bindOptionalText(stmt, 4, u.videoCodec)
-                bindOptionalText(stmt, 5, u.audioCodec)
-                if let fps = u.frameRate {
-                    sqlite3_bind_double(stmt, 6, fps)
-                } else {
-                    sqlite3_bind_null(stmt, 6)
-                }
-                bindOptionalText(stmt, 7, u.hdrType)
-                bindOptionalText(stmt, 8, u.thumbnailPath)
-                bindText(stmt, 9, u.status.rawValue)
-                sqlite3_bind_int(stmt, 10, Int32(u.status == .done ? AppVersions.thumbnailVersion : 0))
-                sqlite3_bind_int(stmt, 11, u.needsTimelineFix ? 1 : 0)
-                bindOptionalText(stmt, 12, encOptPrivateOnly(u.timelineIssue))
-                if let capturedAt = u.capturedAt {
-                    sqlite3_bind_double(stmt, 13, capturedAt.timeIntervalSince1970)
-                } else {
-                    sqlite3_bind_null(stmt, 13)
-                }
-                bindOptionalText(stmt, 14, encOptPrivateOnly(u.cameraModel))
-                bindText(stmt, 15, u.itemId.uuidString)
-                sqlite3_step(stmt)
             }
-            sqlite3_reset(stmt)
         }
     }
 
     /// Resets only `.failed` probe rows back to `.pending` for a source so manual "一键刮削" retries
     /// transient failures without wiping healthy `.done` thumbnails.
     func resetFailedProbeStatus(sourceId: UUID) {
-        queue.sync {
+        try? queue.sync {
             let sql = "UPDATE media_items SET probe_status = 'pending' WHERE source_id = ? AND probe_status = 'failed';"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, 1, sourceId.uuidString)
-            sqlite3_step(stmt)
+            try authorizedWrite { try stepWrite(stmt) }
         }
     }
 
     func updateTimelineFix(itemId: UUID, needsFix: Bool, issue: String?) {
-        queue.sync {
+        try? queue.sync {
             let sql = "UPDATE media_items SET needs_timeline_fix = ?, timeline_issue = ? WHERE id = ?;"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_int(stmt, 1, needsFix ? 1 : 0)
-            bindOptionalText(stmt, 2, encOptPrivateOnly(issue))
+            bindOptionalText(stmt, 2, try encOptPrivateOnly(issue))
             bindText(stmt, 3, itemId.uuidString)
-            sqlite3_step(stmt)
+            try authorizedWrite { try stepWrite(stmt) }
         }
     }
 
     // MARK: - Saved Subtitles
 
     func saveSubtitle(_ sub: SavedSubtitle) {
-        queue.sync {
+        try? queue.sync {
             let sql = """
             INSERT OR REPLACE INTO saved_subtitles (id, item_id, file_name, local_path, language, provider, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?);
@@ -1176,7 +1313,7 @@ final class DatabaseManager {
             bindText(stmt, 5, sub.language)
             bindText(stmt, 6, sub.provider)
             sqlite3_bind_double(stmt, 7, sub.createdAt.timeIntervalSince1970)
-            sqlite3_step(stmt)
+            try authorizedWrite { try stepWrite(stmt) }
         }
     }
 
@@ -1210,8 +1347,8 @@ final class DatabaseManager {
     }
 
     func updatePlaybackProgress(itemId: UUID, position: Double, duration: Double?, isWatched: Bool, playedAt: Date) {
-        queue.sync {
-            let encrypted = encodeEncryptedPlayback(position: position, isWatched: isWatched, lastPlayedAt: playedAt)
+        try? queue.sync {
+            let encrypted = try encodeEncryptedPlayback(position: position, isWatched: isWatched, lastPlayedAt: playedAt)
             // Keep plaintext playback_position/is_watched/last_played_at zeroed on disk so third-party
             // scanners reading lumina.sqlite cannot inspect watch history!
             let sql: String
@@ -1241,21 +1378,18 @@ final class DatabaseManager {
             } else {
                 bindText(stmt, 2, itemId.uuidString)
             }
-            sqlite3_step(stmt)
+            try authorizedWrite { try stepWrite(stmt) }
         }
     }
 
-    private func encodeEncryptedPlayback(position: Double, isWatched: Bool, lastPlayedAt: Date?) -> String {
+    private func encodeEncryptedPlayback(position: Double, isWatched: Bool, lastPlayedAt: Date?) throws -> String {
         let payload = EncryptedPlaybackPayload(
             position: position,
             isWatched: isWatched,
             lastPlayedAt: lastPlayedAt?.timeIntervalSince1970
         )
-        guard let jsonData = try? jsonEncoder.encode(payload),
-              let jsonStr = String(data: jsonData, encoding: .utf8) else {
-            return ""
-        }
-        return encSensitive(jsonStr)
+        let jsonStr = String(decoding: try jsonEncoder.encode(payload), as: UTF8.self)
+        return try encSensitive(jsonStr)
     }
 
     private func decodeEncryptedPlayback(_ raw: String?) -> EncryptedPlaybackPayload? {
@@ -1321,28 +1455,28 @@ final class DatabaseManager {
         return stmt
     }
 
-    private func saveItemUnsafe(_ item: MediaItem) {
-        guard let stmt = prepareSaveItemStatementUnsafe() else { return }
+    private func saveItemUnsafe(_ item: MediaItem) throws {
+        guard let stmt = prepareSaveItemStatementUnsafe() else { throw CocoaError(.fileWriteUnknown) }
         defer { sqlite3_finalize(stmt) }
-        executeSaveItemUnsafe(item, stmt: stmt)
+        try executeSaveItemUnsafe(item, stmt: stmt)
     }
 
-    private func executeSaveItemUnsafe(_ item: MediaItem, stmt: OpaquePointer?) {
+    private func executeSaveItemUnsafe(_ item: MediaItem, stmt: OpaquePointer?) throws {
         sqlite3_reset(stmt)
         sqlite3_clear_bindings(stmt)
 
         bindText(stmt, 1, item.id.uuidString)
         bindText(stmt, 2, item.sourceId.uuidString)
-        bindText(stmt, 3, encPrivateOnly(item.relativePath))
-        bindText(stmt, 4, encPrivateOnly(item.fileName))
+        bindText(stmt, 3, try encPrivateOnly(item.relativePath))
+        bindText(stmt, 4, try encPrivateOnly(item.fileName))
         sqlite3_bind_int64(stmt, 5, item.fileSize)
         sqlite3_bind_double(stmt, 6, item.modifiedAt.timeIntervalSince1970)
-        bindText(stmt, 7, encPrivateOnly(item.title))
-        bindOptionalText(stmt, 8, encOptPrivateOnly(item.secondaryTitle))
+        bindText(stmt, 7, try encPrivateOnly(item.title))
+        bindOptionalText(stmt, 8, try encOptPrivateOnly(item.secondaryTitle))
         bindOptionalInt(stmt, 9, item.year)
         bindText(stmt, 10, item.mediaKind.rawValue)
-        bindOptionalText(stmt, 11, encOptPrivateOnly(item.seriesName))
-        bindOptionalText(stmt, 12, encOptPrivateOnly(item.seriesKey))
+        bindOptionalText(stmt, 11, try encOptPrivateOnly(item.seriesName))
+        bindOptionalText(stmt, 12, try encOptPrivateOnly(item.seriesKey))
         bindOptionalInt(stmt, 13, item.seasonNumber)
         bindOptionalInt(stmt, 14, item.episodeNumber)
         let tagsJSON = item.qualityTags.isEmpty ? "[]" : ((try? String(data: jsonEncoder.encode(item.qualityTags), encoding: .utf8)) ?? "[]")
@@ -1372,7 +1506,7 @@ final class DatabaseManager {
 
         let hasPlayback = item.playbackPosition > 0 || item.isWatched || item.lastPlayedAt != nil
         if hasPlayback {
-            let enc = encodeEncryptedPlayback(
+            let enc = try encodeEncryptedPlayback(
                 position: item.playbackPosition,
                 isWatched: item.isWatched,
                 lastPlayedAt: item.lastPlayedAt
@@ -1382,15 +1516,15 @@ final class DatabaseManager {
             sqlite3_bind_null(stmt, 32)
         }
         sqlite3_bind_int(stmt, 33, item.needsTimelineFix ? 1 : 0)
-        bindOptionalText(stmt, 34, encOptPrivateOnly(item.timelineIssue))
+        bindOptionalText(stmt, 34, try encOptPrivateOnly(item.timelineIssue))
         if let cap = item.capturedAt {
             sqlite3_bind_double(stmt, 35, cap.timeIntervalSince1970)
         } else {
             sqlite3_bind_null(stmt, 35)
         }
-        bindOptionalText(stmt, 36, encOptPrivateOnly(item.cameraModel))
+        bindOptionalText(stmt, 36, try encOptPrivateOnly(item.cameraModel))
 
-        sqlite3_step(stmt)
+        try stepWrite(stmt)
     }
 
     private func decodeItem(_ stmt: OpaquePointer?) -> MediaItem? {

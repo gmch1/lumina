@@ -1707,9 +1707,10 @@
         addSrcState.busy = false;
         addSrcState.editingSourceId = null;
         $('addSourceModal').classList.remove('open');
-        showToast(isEdit
+        const summary = isEdit
           ? `已保存「${d.name || '媒体库'}」`
-          : `已添加「${d.name || '媒体库'}」，共索引 ${d.itemCount ?? 0} 个文件`);
+          : `已添加「${d.name || '媒体库'}」，共索引 ${d.itemCount ?? 0} 个文件`;
+        showToast(d.skippedCount ? `${summary}，跳过 ${d.skippedCount} 个不可访问的路径，已保留原记录` : summary);
         refreshConsole(true, true);
         await loadAll(false);
         // Follow-up refresh to display newly generated background thumbnails

@@ -30,6 +30,7 @@ struct AddSourceSheet: View {
     @State private var useTLS = true
     @State private var allowInsecureTLS = true
 
+    @State private var connectionTask: Task<Void, Never>?
     @State private var isTesting = false
     @State private var isApplyingQuickURL = false
     @State private var errorMessage: String?
@@ -61,6 +62,7 @@ struct AddSourceSheet: View {
                 }
                 Spacer()
                 Button {
+                    connectionTask?.cancel()
                     dismiss()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -108,7 +110,14 @@ struct AddSourceSheet: View {
                 bonjour.start()
             }
         }
-        .onDisappear { bonjour.stop() }
+        .onChange(of: library.isPrivateMode) { _, _ in
+            connectionTask?.cancel()
+            dismiss()
+        }
+        .onDisappear {
+            connectionTask?.cancel()
+            bonjour.stop()
+        }
     }
 
     private var protocolSelectorBar: some View {
@@ -554,7 +563,7 @@ struct AddSourceSheet: View {
 
                 HStack {
                     Spacer()
-                    Button("取消") { dismiss() }
+                    Button("取消") { connectionTask?.cancel(); dismiss() }
                         .keyboardShortcut(.cancelAction)
 
                     Button {
@@ -679,8 +688,9 @@ struct AddSourceSheet: View {
         let norm = normalizedShareAndSubpath
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        Task {
+        connectionTask = Task {
             do {
+                try Task.checkCancellation()
                 if let existing = editingSource {
                     try await library.updateRemoteSource(
                         existing: existing,
@@ -711,6 +721,8 @@ struct AddSourceSheet: View {
                     )
                 }
                 dismiss()
+            } catch is CancellationError {
+                dismiss()
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -719,12 +731,17 @@ struct AddSourceSheet: View {
     }
 
     private func chooseLocalFolder() {
+        let wasPrivate = library.isPrivateMode
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = library.isPrivateMode ? "添加到隐私空间" : "添加到媒体库"
+        panel.prompt = wasPrivate ? "添加到隐私空间" : "添加到媒体库"
         if panel.runModal() == .OK, let url = panel.url {
+            guard library.isPrivateMode == wasPrivate else {
+                dismiss()
+                return
+            }
             library.addLocalSource(url: url, name: displayName, contentType: contentType)
             dismiss()
         }
