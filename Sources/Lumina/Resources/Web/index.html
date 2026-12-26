@@ -147,6 +147,9 @@
         <option value="1.5">1.5x</option>
         <option value="2">2.0x</option>
       </select>
+      <button class="hud-icon-btn" id="playerCastBtn" title="投屏" aria-label="投屏" style="display:none">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 18H3V4h18v14h-3"/><path d="m12 14 6 7H6Z"/></svg>
+      </button>
       <button class="hud-icon-btn" id="playerStatsBtn" type="button" title="播放统计与排查 (I / 右键)">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
       </button>
@@ -280,6 +283,7 @@
   <button class="card-menu-item" id="cmPlayStartBtn" type="button">从头播放</button>
   <button class="card-menu-item" id="cmResetProgressBtn" type="button" style="display:none;">移出继续观看</button>
   <button class="card-menu-item" id="cmToggleWatchedBtn" type="button">标为已看</button>
+  <button class="card-menu-item" id="cmCastBtn" type="button" style="display:none">投屏到设备…</button>
   <button class="card-menu-item" id="cmDetailsBtn" type="button">媒体详情</button>
   <button class="card-menu-item danger" id="cmDeleteBtn" type="button">删除文件...</button>
 </div>
@@ -404,6 +408,35 @@
     </div>
   </div>
 </div>
+
+<dialog id="castDialog" class="info-card" aria-labelledby="castHeading">
+  <div class="info-head">
+    <div class="info-title" id="castHeading">投放到设备</div>
+    <button class="pin-close" id="castClose" aria-label="关闭" style="position:static">✕</button>
+  </div>
+  <div id="castTitle" class="info-sub"></div>
+  <div class="btn-row">
+    <select id="castMode" class="hud-select" aria-label="播放方式">
+      <option value="auto">自动选择</option><option value="direct">原画直通</option><option value="compat">兼容转码</option>
+    </select>
+    <button class="btn-secondary" id="castRefresh">重新搜索</button>
+  </div>
+  <div class="info-sub">无声或黑屏时选兼容转码（H.264 + AAC，最高 1080p，从头播放）。</div>
+  <div id="castDevices"></div>
+  <div id="castMessage" role="status" aria-live="polite"></div>
+  <div id="castControls" hidden>
+    <div id="castPlaying"></div>
+    <div class="btn-row">
+      <button class="btn-secondary" data-transport="play">播放</button>
+      <button class="btn-secondary" data-transport="pause">暂停</button>
+      <button class="btn-danger-ghost" data-transport="stop">停止</button>
+    </div>
+    <div id="castSeekRow" hidden>
+      <input type="range" min="0" value="0" id="castSeek" aria-label="播放位置"/>
+      <button class="btn-secondary" data-transport="seek" id="castSeekBtn">跳至 0:00</button>
+    </div>
+  </div>
+</dialog>
 
 <!-- Media Details Modal -->
 <div class="info-modal" id="infoModal">

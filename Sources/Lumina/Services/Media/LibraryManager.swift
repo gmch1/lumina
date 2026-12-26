@@ -472,8 +472,10 @@ final class LibraryManager: ObservableObject {
             }
             throw error
         }
-        if !retiredIDs.isEmpty {
+        if previous?.hasSameLocation(as: source) == false {
             RemoteWebServer.shared.retireSource(source.id, itemIDs: retiredIDs, isPrivate: database.isPrivate)
+        } else {
+            RemoteWebServer.shared.retireMedia(retiredIDs, isPrivate: database.isPrivate)
         }
         guard revision == spaceRevision, database === activeDatabase else { return }
         if let scan {
@@ -906,10 +908,13 @@ final class LibraryManager: ObservableObject {
     nonisolated private static func commitScan(_ scan: ScanSnapshot, source: MediaSource,
                                                db: DatabaseManager, kind: LuminaTaskRecord.Kind) async throws {
         try Task.checkCancellation()
+        var removed: [UUID] = []
         guard db.upsertScannedItems(sourceId: source.id, items: scan.items, scannedAt: Date(),
                                     expected: source, skipped: scan.skipped,
-                                    forceRefresh: kind == .forceScrape, retryFailed: kind == .scrape)
+                                    forceRefresh: kind == .forceScrape, retryFailed: kind == .scrape,
+                                    onReplaced: { removed = $0 })
         else { throw CocoaError(.fileWriteUnknown) }
+        if !removed.isEmpty { await RemoteWebServer.shared.retireMedia(removed, isPrivate: db.isPrivate) }
     }
 
     /// Space-agnostic scanner shared by Mac UI (`LibraryManager`) and Web API (`RemoteWebServer`).

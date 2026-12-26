@@ -41,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Flush playback progress synchronously & tear down active player BEFORE locking Private Space
         ActivePlayerRegistry.shared.shutdownAllForTermination()
         SeekThumbnailService.shared.suspendAllActivity()
+        DLNAHost.shared.stop()
         RemoteWebServer.shared.stop()
         SMBStreamingServer.shared.suspendForSystemSleep()
         SMBStreamingServer.shared.purgePrivateTargets()

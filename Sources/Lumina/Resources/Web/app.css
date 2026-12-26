@@ -2101,3 +2101,16 @@
     .hud-icon-btn { width: 28px; height: 28px; }
     .web-stats-panel { top: 64px; left: 12px; width: calc(100vw - 24px); font-size: 11px; }
   }
+
+  #castDialog { margin: auto; color: #fff; max-height: 85dvh; width: min(440px, 92vw); }
+  #castDialog::backdrop { background: rgba(6,8,14,.8); backdrop-filter: blur(12px); }
+  #castDialog .btn-row { margin: 16px 0 8px; flex-wrap: wrap; }
+  #castDialog .hud-select { max-width: none; }
+  #castDialog button:disabled { opacity: .55; cursor: wait; }
+  #castDevices { display: grid; gap: 8px; margin-top: 16px; }
+  #castDevices button { display: flex; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; text-align: left; }
+  #castDevices small { color: var(--muted); }
+  #castMessage { margin-top: 12px; color: #fbbf69; font-size: 13px; }
+  #castControls { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 14px; }
+  #castSeekRow:not([hidden]) { display: flex; gap: 12px; margin-top: 14px; align-items: center; }
+  #castSeek { min-width: 0; flex: 1; accent-color: var(--accent); }

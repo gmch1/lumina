@@ -138,6 +138,7 @@ struct MediaCardView: View {
     @State private var isHovered = false
     @State private var confirmPlayIncomplete = false
     @State private var pendingPlayFromStart = false
+    @State private var showCast = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -298,6 +299,9 @@ struct MediaCardView: View {
         .onTapGesture {
             triggerPlay(fromStart: false)
         }
+        .sheet(isPresented: $showCast) {
+            DLNACastView(item: item, position: item.isInProgress ? item.playbackPosition : 0)
+        }
         .confirmationDialog(
             item.isTempDownloadFile ? "该文件正在下载中，暂无法播放" : "该视频可能尚未下载完成",
             isPresented: $confirmPlayIncomplete
@@ -327,6 +331,9 @@ struct MediaCardView: View {
                         triggerPlay(fromStart: true)
                     }
                 }
+            }
+            if !library.isPrivateMode && item.mediaKind != .photo && !item.isIncompleteDownload {
+                Button("投屏…", systemImage: "airplayvideo") { showCast = true }
             }
             Button("查看详情", systemImage: "info.circle", action: onInspect)
             if item.isInProgress || onToggleWatched != nil {

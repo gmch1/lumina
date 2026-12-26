@@ -29,6 +29,7 @@ struct PlayerOverlayView: View {
         return selectedQuality == q
     }
 
+    @State private var showCast = false
     @State private var showHUD = true
     @State private var showStats = false
     @State private var showRemainingTime = false
@@ -343,6 +344,11 @@ struct PlayerOverlayView: View {
                 .transition(.opacity.animation(.easeInOut(duration: 0.2)))
             }
         }
+        .sheet(isPresented: $showCast) {
+            DLNACastView(item: item, position: player.currentTime) {
+                if player.isPlaying { player.pause() }
+            }
+        }
         .sheet(isPresented: $showSubtitleSearchSheet) {
             SubtitleSearchSheet(item: item) { installedURL in
                 cachedExternalSubtitles.append(installedURL)
@@ -365,8 +371,10 @@ struct PlayerOverlayView: View {
             }
             player.updateHUDVisibility(hudVisible: visible, statsVisible: showStats)
         }
-        .onChange(of: showSubtitleSearchSheet) { _, isOpen in
+        .onChange(of: showSubtitleSearchSheet || showCast) { _, isOpen in
             if isOpen {
+                hideHUDWorkItem?.cancel()
+                NSCursor.setHiddenUntilMouseMoves(false)
                 isHoveringTopHUD = false
                 isHoveringBottomHUD = false
             } else {
@@ -503,6 +511,15 @@ struct PlayerOverlayView: View {
             }
 
             Spacer()
+
+            if !library.isPrivateMode && !item.isIncompleteDownload {
+                Button { showCast = true } label: {
+                    hudIconPill("airplayvideo")
+                }
+                .buttonStyle(.plain)
+                .pointingHandCursor()
+                .help("投屏到电视或投影仪")
+            }
 
             // Quality / Bitrate & Hardware/Software Decode Menu
             Menu {
@@ -1326,7 +1343,7 @@ struct PlayerOverlayView: View {
                 && !isHoveringTopHUD
                 && !isHoveringBottomHUD
                 && hoverScrubRatio == nil
-                && !showSubtitleSearchSheet {
+                && !showSubtitleSearchSheet && !showCast {
                 withAnimation(.easeIn(duration: 0.3)) {
                     showHUD = false
                 }
@@ -1341,7 +1358,7 @@ struct PlayerOverlayView: View {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             // Never hijack keystrokes while typing in a text field, when system modifiers (⌘/⌃/⌥) are held,
             // or while a modal sheet (e.g. Subtitle Search) is open.
-            if showSubtitleSearchSheet { return event }
+            if showSubtitleSearchSheet || showCast { return event }
             if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
                 return event
             }
@@ -1412,6 +1429,7 @@ struct PlayerOverlayView: View {
         }
 
         mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { event in
+            if showSubtitleSearchSheet || showCast { return event }
             let now = CFAbsoluteTimeGetCurrent()
             if !showHUD || (now - lastMouseRevealAt) >= 0.25 {
                 lastMouseRevealAt = now

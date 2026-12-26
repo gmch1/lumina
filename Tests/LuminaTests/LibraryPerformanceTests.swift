@@ -142,6 +142,24 @@ final class LibraryPerformanceTests: XCTestCase {
         XCTAssertEqual(db.fetchAllItems().map(\.relativePath), ["new.mp4"])
     }
 
+    func testSameRootEditRetiresOnlyMissingAccessibleFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = DatabaseManager(baseDirectory: root, dbFileName: "retired.sqlite", isPrivate: false)
+        defer { db.close() }
+        let source = MediaSource(name: "Test", kind: .smb, smbHost: "nas", smbShare: "media")
+        let kept = make(1, source: source), removed = make(2, source: source)
+        var restricted = make(3, source: source)
+        restricted.relativePath = "restricted/hidden.mp4"
+        XCTAssertTrue(db.upsertScannedItems(sourceId: source.id, items: [kept, removed, restricted], saving: source))
+        var edit = source
+        edit.contentType = .movies
+        let saved = try db.persistRemoteSource(edit, replacing: source, password: "",
+            scan: ScanSnapshot(items: [kept], skipped: ["restricted"]))
+        XCTAssertEqual(saved.retiredIDs, [removed.id])
+        XCTAssertEqual(Set(db.fetchAllItems().map(\.id)), [kept.id, restricted.id])
+    }
+
     func testSamePathAcrossRootsDoesNotReuseMediaIdentity() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

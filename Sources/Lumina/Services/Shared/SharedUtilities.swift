@@ -84,9 +84,14 @@ enum HTTPMediaHelper {
         case "mkv": return "video/x-matroska"
         case "mov": return "video/quicktime"
         case "webm": return "video/webm"
-        case "ts", "m2ts": return "video/mp2t"
+        case "ts", "m2ts", "mts": return "video/mp2t"
         case "avi": return "video/x-msvideo"
-        default: return "application/octet-stream"
+        case "mpeg", "mpg", "vob": return "video/mpeg"
+        case "flv": return "video/x-flv"
+        case "wmv": return "video/x-ms-wmv"
+        case "rmvb", "rm": return "application/vnd.rn-realmedia"
+        case "3gp": return "video/3gpp"
+        default: return photoMimeType(for: fileName)
         }
     }
 
@@ -96,6 +101,7 @@ enum HTTPMediaHelper {
         case "png": return "image/png"
         case "webp": return "image/webp"
         case "gif": return "image/gif"
+        case "tif", "tiff": return "image/tiff"
         case "heic", "heif": return "image/heic"
         default: return "application/octet-stream"
         }

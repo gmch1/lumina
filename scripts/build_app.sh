@@ -67,7 +67,7 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Lumina 需要访问局域网以连接您的 SMB / WebDAV / FTP(S) / NFS 媒体库。</string>
+    <string>Lumina 需要访问局域网以连接您的 SMB / WebDAV / FTP(S) / NFS 媒体库，以及发现 DLNA 设备并投屏。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_smb._tcp</string>

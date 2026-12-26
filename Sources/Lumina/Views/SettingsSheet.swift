@@ -46,6 +46,7 @@ struct SettingsSheet: View {
 
     enum SettingsTab: String, CaseIterable, Identifiable {
         case remote = "网页服务"
+        case cast = "投屏"
         case storage = "存储与缓存"
         case subtitles = "字幕服务"
         case security = "安全与关于"
@@ -73,7 +74,7 @@ struct SettingsSheet: View {
     private var visibleTabs: [SettingsTab] {
         library.isPrivateMode
             ? [.storage, .subtitles, .security]
-            : [.remote, .storage, .subtitles, .security]
+            : [.remote, .cast, .storage, .subtitles, .security]
     }
 
     private var videoCount: Int {
@@ -125,6 +126,8 @@ struct SettingsSheet: View {
                     switch selectedTab {
                     case .remote:
                         remoteAccessTabView
+                    case .cast:
+                        DLNASettingsView()
                     case .storage:
                         storageTabView
                     case .subtitles:
@@ -153,7 +156,7 @@ struct SettingsSheet: View {
         .frame(width: 560, height: 500)
         .background(Color(red: 0.085, green: 0.09, blue: 0.11))
         .onAppear {
-            if library.isPrivateMode && selectedTab == .remote {
+            if library.isPrivateMode && (selectedTab == .remote || selectedTab == .cast) {
                 selectedTab = .storage
             }
             refreshStats()

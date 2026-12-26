@@ -1131,8 +1131,7 @@ final class DatabaseManager: @unchecked Sendable {
         // A different root is a new namespace. Remove its predecessor's index
         // inside the transaction and keep the freshly scanned IDs, even for identical paths.
         if replacingRoot {
-            retiredIDs = existingMap.values.map(\.id)
-            guard skipped.isEmpty, Set(retiredIDs).isDisjoint(with: items.map(\.id))
+            guard skipped.isEmpty, Set(existingMap.values.map(\.id)).isDisjoint(with: items.map(\.id))
             else { throw CocoaError(.fileWriteUnknown) }
         }
         let incomingPaths = Set(items.map(\.relativePath))
@@ -1148,6 +1147,7 @@ final class DatabaseManager: @unchecked Sendable {
             sqlite3_reset(stmt)
             bindText(stmt, 1, old.id.uuidString)
             try stepWrite(stmt)
+            retiredIDs.append(old.id)
             if let thumb = old.thumbnailPath { obsoleteThumbnails.append(thumb) }
         }
 

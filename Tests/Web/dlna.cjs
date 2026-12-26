@@ -1,0 +1,96 @@
+// Same playwright-core / CHROMIUM_PATH setup as library.cjs. No actual LAN traffic.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { chromium } = require('playwright-core');
+const web = path.resolve(__dirname, '../../Sources/Lumina/Resources/Web');
+
+async function check(browser, width, privateSpace) {
+  const page = await browser.newPage({ viewport: { width, height: 820 } });
+  const errors = [], actions = [];
+  let active = '', compatible = false, heldRefresh = null, heldList = null, delayRefresh = false;
+  page.on('pageerror', error => errors.push(error.message));
+  page.setDefaultTimeout(4000);
+  if (privateSpace) await page.addInitScript(() => sessionStorage.setItem('lumina.web.private.token', 'private'));
+  const movie = { id: 'movie', sourceId: 'library', fingerprint: '1-2', title: '旅行', mediaKind: 'movie', duration: 600 };
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url()).pathname;
+    if (url === '/api/info') return route.fulfill({ json: { castEnabled: true } });
+    if (url.endsWith('/library')) {
+      return route.fulfill({ json: { sources: [], allItems: [movie], movieIds: ['movie'] } });
+    }
+    if (url === '/api/cast') {
+      if (route.request().method() === 'GET') { heldList = route; return; }
+      const request = route.request().postDataJSON();
+      if (delayRefresh && request.action === 'refresh') { heldRefresh = route; return; }
+      actions.push(request);
+      if (request.action === 'cast') { active = request.device; compatible = request.mode === 'compat'; }
+      if (request.action === 'stop') active = '';
+      return route.fulfill({ json: {
+        devices: [{ id: 'device', name: '小米投影仪 <客厅>', address: '192.168.1.45' }],
+        active, compatible, title: active ? '旅行' : '', duration: 600, sources: ['library']
+      } });
+    }
+    if (url.startsWith('/api/')) return route.fulfill({ json: {} });
+    const file = url === '/' || url === '/private' ? 'index.html' : path.basename(url);
+    return ['index.html','app.js','app.css'].includes(file) ? route.fulfill({ path: path.join(web, file) }) : route.abort();
+  });
+  await page.goto('http://localhost/' + (privateSpace ? 'private' : ''));
+  await page.locator('[data-more-id="movie"]').evaluate(el => el.click());
+  if (privateSpace) {
+    assert(!await page.locator('#cmCastBtn').isVisible());
+    assert.equal(actions.length, 0);
+  } else {
+    await page.locator('#cmCastBtn').click();
+    const device = page.locator('#castDevices button');
+    await device.waitFor();
+    assert((await device.textContent()).includes('<客厅>'));
+    await device.click();
+    await page.locator('#castControls').waitFor();
+    await page.locator('[data-transport=pause]').click();
+    await page.locator('[data-transport=play]').click();
+    await page.locator('#castSeek').fill('72');
+    await page.locator('#castSeekBtn').click();
+    await page.locator('[data-transport=stop]').click();
+    await page.locator('#castControls').waitFor({state:'hidden'});
+    assert.deepEqual(actions.map(a => a.action), ['refresh','cast','pause','play','seek','stop']);
+    assert.equal(actions[1].item, movie.id);
+    assert.equal(actions[1].fingerprint, movie.fingerprint);
+    assert.equal(actions[4].seconds, 72);
+    await page.locator('#castMode').selectOption('compat');
+    await device.click();
+    await page.locator('#castControls').waitFor();
+    assert(!await page.locator('#castSeekRow').isVisible());
+    assert(await page.locator('#castDialog').evaluate(el => el.scrollWidth <= el.clientWidth));
+    delayRefresh = true;
+    await page.locator('#castRefresh').click();
+    await page.keyboard.press('Escape');
+    await page.locator('#castDialog').waitFor({state:'hidden'});
+    assert(!await page.locator('#castRefresh').isDisabled());
+    assert(!await page.locator('[data-transport=play]').isDisabled());
+    delayRefresh = false;
+    assert(heldRefresh);
+    await heldRefresh.fulfill({json: {}});
+    if (width === 1360) {
+      await page.locator('[data-more-id="movie"]').evaluate(el => el.click());
+      const silent = page.waitForRequest(r => r.url().endsWith('/api/cast') && r.method() === 'GET');
+      await page.locator('#cmCastBtn').click();
+      await silent;
+      assert(!await page.locator('#castRefresh').isDisabled());
+      assert.equal(await page.locator('#castMessage').textContent(), '');
+      await heldList.fulfill({json: {devices: [], sources: ['library']}});
+      await page.locator('#castClose').click();
+    }
+  }
+  assert.deepEqual(errors, []);
+  await page.close();
+  console.log('Cast controls passed', width, privateSpace ? 'private' : 'normal');
+}
+
+(async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  try {
+    await check(browser, 390, false);
+    await check(browser, 1360, false);
+    await check(browser, 390, true);
+  } finally { await browser.close(); }
+})().catch(error => { console.error(error); process.exitCode = 1; });

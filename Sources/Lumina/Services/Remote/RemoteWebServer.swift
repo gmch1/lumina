@@ -128,6 +128,7 @@ final class RemoteWebServer: ObservableObject {
     private let listenerQueue = DispatchQueue(label: "com.lumina.remote.web.listener", qos: .userInitiated)
     private var listener: NWListener?
     nonisolated private let transcoderRegistry = RemoteProcessRegistry()
+    nonisolated private let dlnaTranscoders = RemoteProcessRegistry()
     nonisolated private let privateTranscoderRegistry = RemoteProcessRegistry()
     private var sleepAssertionID: IOPMAssertionID = 0
     private var wasRunningBeforeSleep = false
@@ -184,6 +185,7 @@ final class RemoteWebServer: ObservableObject {
 
     func attach(library: LibraryManager) {
         self.library = library
+        DLNAHost.shared.restart()
         refreshAddresses()
         // Auto-start if user previously enabled Remote Access (or via env flag for verification)
         let envEnable = ProcessInfo.processInfo.environment["LUMINA_ENABLE_REMOTE"] == "1"
@@ -305,6 +307,7 @@ final class RemoteWebServer: ObservableObject {
     /// Releases sleep assertion, stops all active transcoders, and pauses the HTTP listener cleanly so
     /// the laptop sleeps cool with zero dark-wake battery drain.
     func handleSystemWillSleep() {
+        DLNAHost.shared.stop()
         wakeResumeTask?.cancel()
         wakeResumeTask = nil
         wasRunningBeforeSleep = isRunning || isEnabledPreference
@@ -323,6 +326,7 @@ final class RemoteWebServer: ObservableObject {
     /// Invoked on `NSWorkspace.didWakeNotification` (MacBook lid reopened / system awake).
     /// Waits briefly for Wi-Fi to re-associate, refreshes LAN IPv4 addresses, and resumes if enabled.
     func handleSystemDidWake() {
+        DLNAHost.shared.restart()
         let shouldResume = wasRunningBeforeSleep && isEnabledPreference
         wasRunningBeforeSleep = false
         wakeResumeTask?.cancel()
@@ -342,7 +346,7 @@ final class RemoteWebServer: ObservableObject {
     func activeTranscodeCount(includePrivate: Bool) -> Int {
         let normal = transcoderRegistry.activeCount()
         let priv = includePrivate ? privateTranscoderRegistry.activeCount() : 0
-        return normal + priv
+        return normal + priv + dlnaTranscoders.activeCount()
     }
 
     /// Immediately revokes all browser Private Space sessions, kills private web transcoders, and closes web private DB handle.
@@ -369,10 +373,10 @@ final class RemoteWebServer: ObservableObject {
 
     /// Holds `PreventUserIdleSystemSleep` ONLY when running, opted in, on AC power, not in Low Power Mode, and not sleeping.
     /// Automatically releases on MacBook battery power or lid-close sleep so the Mac never overheats or drains battery.
-    private func syncSleepAssertion() {
+    func syncSleepAssertion() {
         let power = PowerStateMonitor.shared
         let shouldHold = PowerStateMonitor.shouldAllowPreventSleep(
-            isServerRunning: isRunning,
+            isServerRunning: isRunning || DLNAHost.shared.endpoint != nil,
             userOptIn: preventSystemSleep,
             isOnACPower: power.isOnACPower,
             isLowPowerMode: power.isLowPowerMode,
@@ -381,7 +385,7 @@ final class RemoteWebServer: ObservableObject {
         if shouldHold {
             guard sleepAssertionID == 0 else { return }
             var id: IOPMAssertionID = 0
-            let reason = "Lumina 局域网网页服务运行中（插电模式）" as CFString
+            let reason = "Lumina 局域网共享运行中（插电模式）" as CFString
             let rc = IOPMAssertionCreateWithName(
                 kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -399,9 +403,15 @@ final class RemoteWebServer: ObservableObject {
 
     // MARK: - HTTP Connection Handling (HTTP/1.1 Keep-Alive for Fixed-Length Responses)
 
-    nonisolated private func handleIncomingConnection(_ connection: NWConnection) {
+    nonisolated func acceptDLNA(_ connection: NWConnection, endpoint: DLNAEndpoint) {
+        handleIncomingConnection(connection, dlna: endpoint)
+    }
+
+    nonisolated func stopDLNATranscodes() { dlnaTranscoders.terminateAll() }
+
+    nonisolated private func handleIncomingConnection(_ connection: NWConnection, dlna: DLNAEndpoint? = nil) {
         let connQueue = DispatchQueue(label: "com.lumina.remote.http.\(UUID().uuidString.prefix(6))", qos: .userInitiated)
-        let session = HTTPConnectionSession(connection: connection, queue: connQueue)
+        let session = HTTPConnectionSession(connection: connection, queue: connQueue, dlna: dlna)
         httpSessionRegistry.register(session, for: connection)
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             if case .cancelled = state {
@@ -474,7 +484,17 @@ final class RemoteWebServer: ObservableObject {
             return
         }
         // Strict HTTP/1.1 framing checks prevent Keep-Alive desync / request smuggling
-        if parseHeader(headerText, name: "transfer-encoding") != nil {
+        if let encoding = parseHeader(headerText, name: "transfer-encoding") {
+            if httpSessionRegistry.lookup(for: connection)?.dlna != nil,
+               headerText.hasPrefix("POST "), encoding.lowercased() == "chunked",
+               case .absent = parseStrictContentLength(headerText),
+               headerText.components(separatedBy: "\r\n").filter({
+                   $0.prefix(while: { $0 != ":" }).trimmingCharacters(in: .whitespaces).lowercased() == "transfer-encoding"
+               }).count == 1 {
+                receiveDLNAChunks(DLNAChunkedBody(), data: Data(acc[headerEnd.upperBound...]),
+                                  connection: connection, header: headerText, complete: isComplete, queue: queue)
+                return
+            }
             httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
             sendPlain(connection, status: "501 Not Implemented", body: "Transfer-Encoding not supported")
             return
@@ -522,6 +542,25 @@ final class RemoteWebServer: ObservableObject {
         dispatchHTTPRequest(headerText: headerText, body: currentBody, connection: connection, queue: queue)
     }
 
+    nonisolated private func receiveDLNAChunks(_ decoder: DLNAChunkedBody, data: Data, connection: NWConnection,
+                                                 header: String, complete: Bool, queue: DispatchQueue) {
+        do {
+            if let body = try decoder.append(data) {
+                configureSessionForRequest(connection: connection, headerText: header, trailing: Data())
+                dispatchHTTPRequest(headerText: header, body: body, connection: connection, queue: queue)
+                return
+            }
+            guard !complete else { throw DLNAError.invalid }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 32768) { [weak self] bytes, _, done, error in
+                guard let self, error == nil else { connection.cancel(); return }
+                self.receiveDLNAChunks(decoder, data: bytes ?? Data(), connection: connection,
+                                       header: header, complete: done, queue: queue)
+            }
+        } catch {
+            sendPlain(connection, status: "400 Bad Request", body: "Invalid DLNA request body")
+        }
+    }
+
     nonisolated private func configureSessionForRequest(connection: NWConnection, headerText: String, trailing: Data) {
         guard let session = httpSessionRegistry.lookup(for: connection) else { return }
         session.cancelIdleTimer()
@@ -532,7 +571,7 @@ final class RemoteWebServer: ObservableObject {
         let connHeader = parseHeader(headerText, name: "connection")?.lowercased() ?? ""
         let wantsClose = connHeader.contains("close")
         let acceptsGzip = parseHeader(headerText, name: "accept-encoding")?.lowercased().contains("gzip") ?? false
-        session.beginRequest(keepAlive: isHTTP11 && !wantsClose, acceptsGzip: acceptsGzip, isHead: isHead, trailingBuffer: trailing)
+        session.beginRequest(keepAlive: session.dlna == nil && isHTTP11 && !wantsClose, acceptsGzip: session.dlna == nil && acceptsGzip, isHead: isHead, trailingBuffer: trailing)
     }
 
     nonisolated private func receiveRemainingBody(
@@ -755,6 +794,23 @@ final class RemoteWebServer: ObservableObject {
         let originHeader = parseHeader(headerText, name: "origin")
         let refererHeader = parseHeader(headerText, name: "referer")
         let secFetchSiteHeader = parseHeader(headerText, name: "sec-fetch-site")
+        guard let session = httpSessionRegistry.lookup(for: connection) else { connection.cancel(); return }
+        // The independent DLNA listener can never fall through to Web management routes.
+        if let endpoint = session.dlna {
+            guard let peer = DLNAEndpoint.peerIP(connection),
+                  let base = endpoint.baseURL(host: hostHeader, peer: peer),
+                  !endpoint.stopped.isSet, originHeader == nil, secFetchSiteHeader == nil else {
+                sendPlain(connection, status: "403 Forbidden", body: "Forbidden")
+                return
+            }
+            guard let dlnaPath = UPnP.requestPath(rawTarget, base: base) else {
+                sendPlain(connection, status: "400 Bad Request", body: "Invalid DLNA request target")
+                return
+            }
+            serveDLNA(endpoint, base: base, peer: peer, method: method, path: dlnaPath,
+                      body: body, range: parseHeader(headerText, name: "range"), connection: connection, queue: queue)
+            return
+        }
         let cfgSnap = apiState.infoConfigSnapshot()
         guard Self.isAllowedHostHeader(hostHeader, activePort: cfgSnap.activePort, lanAddresses: cfgSnap.lanAddresses) else {
             sendPlain(connection, status: "403 Forbidden", body: "Forbidden Host")
@@ -982,7 +1038,15 @@ final class RemoteWebServer: ObservableObject {
 
     /// Called after the source transaction commits, including Web-only libraries.
     func retireSource(_ id: UUID, itemIDs: [UUID], isPrivate: Bool) {
+        if !isPrivate && DLNAHost.shared.selected.contains(id) {
+            DLNAHost.shared.select(id, false)
+        }
         apiState.cancelHeadlessProbe(sourceId: id)
+        retireMedia(itemIDs, isPrivate: isPrivate)
+    }
+
+    func retireMedia(_ itemIDs: [UUID], isPrivate: Bool) {
+        guard !itemIDs.isEmpty else { return }
         terminateTranscoders(itemIds: itemIDs, isPrivate: isPrivate)
         SMBStreamingServer.shared.prepareForFileDeletion(itemIds: itemIDs, isPrivate: isPrivate)
         SeekThumbnailService.shared.purgeItems(itemIDs, isPrivate: isPrivate)
@@ -993,9 +1057,14 @@ final class RemoteWebServer: ObservableObject {
         invalidateSnapshotCache(isPrivate: isPrivate)
     }
 
-    nonisolated func terminateTranscoders(itemIds: [UUID], isPrivate: Bool) {
+    func terminateTranscoders(itemIds: [UUID], isPrivate: Bool) {
         let registry = isPrivate ? privateTranscoderRegistry : transcoderRegistry
-        registry.terminate(itemIds: Set(itemIds))
+        let ids = Set(itemIds)
+        registry.terminate(itemIds: ids)
+        if !isPrivate {
+            dlnaTranscoders.terminate(itemIds: ids)
+            DLNAHost.shared.retireItems(ids)
+        }
     }
 
     nonisolated func invalidateSnapshotCache(isPrivate isPriv: Bool) {
@@ -1131,6 +1200,10 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
+        if segments == ["cast"] {
+            await handleCast(method: method, body: body, connection: connection)
+            return
+        }
         let snap = normalSnapshot()
 
         // GET /api/info
@@ -1142,6 +1215,7 @@ final class RemoteWebServer: ObservableObject {
                 "version": AppVersions.appVersion,
                 "port": cfg.activePort,
                 "webPrivateEnabled": cfg.allowWebPrivateAccess,
+                "castEnabled": await MainActor.run { DLNAHost.shared.canControlFromWeb },
                 "ipv4Addresses": cfg.lanAddresses.map { ["interface": $0.interfaceName, "label": $0.displayLabel, "ip": $0.ip, "url": $0.urlString(port: cfg.activePort)] },
                 "counts": [
                     "sources": snap.sources.count,
@@ -1799,7 +1873,7 @@ final class RemoteWebServer: ObservableObject {
             }
 
             let targetIds = targetItems.map(\.id)
-            terminateTranscoders(itemIds: targetIds, isPrivate: isPriv)
+            await terminateTranscoders(itemIds: targetIds, isPrivate: isPriv)
             SMBStreamingServer.shared.prepareForFileDeletion(itemIds: targetIds, isPrivate: isPriv)
             SeekThumbnailService.shared.purgeItems(targetIds, isPrivate: isPriv)
 
@@ -1873,93 +1947,11 @@ final class RemoteWebServer: ObservableObject {
                 sendPlain(connection, status: "404 Not Found", body: "Not found")
                 return
             }
-            let knownSize = item.fileSize
-            let relPath = item.relativePath
-            let fileName = item.fileName
             if method == "GET", let previewInput = bridgeInputString(for: item, source: src, isPrivate: isPriv) {
                 SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: previewInput, duration: item.duration, isPrivate: isPriv)
             }
-            // Streaming responses always use dedicated Connection: close sockets (never Keep-Alive reuse)
-            httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
-            queue.async { [weak self] in
-                if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
-                    self?.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
-                    return
-                }
-                let directDiagHeaders = "X-Lumina-Play-Mode: direct\r\nX-Lumina-Transcode-Reason: direct_play\r\n"
-                switch access {
-                case .smb(let cfg):
-                    // Reuse SMBStreamingServer's idle SMB2 handle pool, Head/Tail RAM edge cache, and double-buffered read-ahead!
-                    SMBStreamingServer.shared.serveSMBDirectRange(
-                        method: method,
-                        config: cfg,
-                        relativePath: relPath,
-                        fileName: fileName,
-                        isPrivate: isPriv,
-                        rangeHeader: rangeHeader,
-                        extraHeaders: directDiagHeaders,
-                        connection: connection,
-                        queue: queue
-                    )
-                    return
-                case .webdav(let cfg):
-                    SMBStreamingServer.shared.serveWebDAVDirectRange(
-                        method: method,
-                        config: cfg,
-                        relativePath: relPath,
-                        knownFileSize: knownSize,
-                        fileName: fileName,
-                        isPrivate: isPriv,
-                        rangeHeader: rangeHeader,
-                        extraHeaders: directDiagHeaders,
-                        connection: connection,
-                        queue: queue
-                    )
-                    return
-                case .nfs(let cfg):
-                    SMBStreamingServer.shared.serveNFSDirectRange(
-                        method: method,
-                        config: cfg,
-                        relativePath: relPath,
-                        fileName: fileName,
-                        isPrivate: isPriv,
-                        rangeHeader: rangeHeader,
-                        extraHeaders: directDiagHeaders,
-                        connection: connection,
-                        queue: queue
-                    )
-                    return
-                case .ftp(let cfg):
-                    // Continuous range streaming over single FTP/FTPS session (no reconnect every 4 MB!)
-                    SMBStreamingServer.shared.serveFTPDirectRange(
-                        method: method,
-                        config: cfg,
-                        relativePath: relPath,
-                        knownFileSize: knownSize,
-                        fileName: fileName,
-                        isPrivate: isPriv,
-                        rangeHeader: rangeHeader,
-                        extraHeaders: directDiagHeaders,
-                        connection: connection,
-                        queue: queue
-                    )
-                    return
-                default:
-                    break
-                }
-                self?.serveDirectRange(
-                    method: method,
-                    access: access,
-                    relativePath: relPath,
-                    knownSize: knownSize,
-                    fileName: fileName,
-                    isPrivate: isPriv,
-                    rangeHeader: rangeHeader,
-                    extraHeaders: directDiagHeaders,
-                    connection: connection,
-                    queue: queue
-                )
-            }
+            serveOriginal(method: method, access: access, item: item, isPriv: isPriv, privateGen: privateGen,
+                          rangeHeader: rangeHeader, connection: connection, queue: queue)
             return
         }
 
@@ -2019,7 +2011,7 @@ final class RemoteWebServer: ObservableObject {
                     self?.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
                     return
                 }
-                self?.serveBrowserTranscodeFMP4(
+                self?.serveLiveTranscode(
                     method: method,
                     itemId: itemId,
                     clientSessionId: clientSessionId,
@@ -2335,9 +2327,11 @@ final class RemoteWebServer: ObservableObject {
             invalidateSnapshotCache(isPrivate: isPriv)
 
             let handledByActiveLibrary = await MainActor.run { () -> Bool in
-                if !retiredIDs.isEmpty {
+                if existingSource?.hasSameLocation(as: candidate) == false {
                     if let library, library.isPrivateMode == isPriv { library.stopProbing() }
                     self.retireSource(savedSource.id, itemIDs: retiredIDs, isPrivate: isPriv)
+                } else {
+                    self.retireMedia(retiredIDs, isPrivate: isPriv)
                 }
                 if let library, library.isPrivateMode == isPriv {
                     if needsScan { library.reloadFromDatabase(probe: cancellation) }
@@ -2402,13 +2396,15 @@ final class RemoteWebServer: ObservableObject {
                 worker.cancel()
             }
             try Task.checkCancellation()
+            var removed: [UUID] = []
             try apiState.withSourceSession(session) {
                 guard !cancellation.isSet, !worker.isCancelled else { throw CancellationError() }
                 guard db.upsertScannedItems(sourceId: source.id, items: scan.items, scannedAt: Date(),
                                             expected: source, skipped: scan.skipped,
-                                            forceRefresh: forceRefresh, retryFailed: retryFailed)
+                                            forceRefresh: forceRefresh, retryFailed: retryFailed, onReplaced: { removed = $0 })
                 else { throw CocoaError(.fileWriteUnknown) }
             }
+            if !removed.isEmpty { await retireMedia(removed, isPrivate: isPriv) }
             if forceRefresh {
                 WebThumbnailByteCache.shared.clear(isPrivate: isPriv)
                 if isPriv { PrivateThumbnailCache.shared.clear() }
@@ -2743,6 +2739,96 @@ final class RemoteWebServer: ObservableObject {
 
     // MARK: - Direct Range Streaming (Local / SMB / WebDAV / FTP / NFS)
 
+    nonisolated private func serveOriginal(
+        method: String, access: RemoteSourceAccess, item: MediaItem, isPriv: Bool, privateGen: UInt64?,
+        rangeHeader: String?, connection: NWConnection, queue: DispatchQueue,
+        directDiagHeaders: String = "X-Lumina-Play-Mode: direct\r\nX-Lumina-Transcode-Reason: direct_play\r\n"
+    ) {
+        let knownSize = item.fileSize
+        let relPath = item.relativePath
+        let fileName = item.fileName
+        // Streaming responses always use dedicated Connection: close sockets (never Keep-Alive reuse)
+        httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
+        queue.async { [weak self] in
+            if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                self?.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                return
+            }
+            switch access {
+            case .smb(let cfg):
+                // Reuse SMBStreamingServer's idle SMB2 handle pool, Head/Tail RAM edge cache, and double-buffered read-ahead!
+                SMBStreamingServer.shared.serveSMBDirectRange(
+                    method: method,
+                    config: cfg,
+                    relativePath: relPath,
+                    fileName: fileName,
+                    isPrivate: isPriv,
+                    rangeHeader: rangeHeader,
+                    extraHeaders: directDiagHeaders,
+                    connection: connection,
+                    queue: queue
+                )
+                return
+            case .webdav(let cfg):
+                SMBStreamingServer.shared.serveWebDAVDirectRange(
+                    method: method,
+                    config: cfg,
+                    relativePath: relPath,
+                    knownFileSize: knownSize,
+                    fileName: fileName,
+                    isPrivate: isPriv,
+                    rangeHeader: rangeHeader,
+                    extraHeaders: directDiagHeaders,
+                    connection: connection,
+                    queue: queue
+                )
+                return
+            case .nfs(let cfg):
+                SMBStreamingServer.shared.serveNFSDirectRange(
+                    method: method,
+                    config: cfg,
+                    relativePath: relPath,
+                    fileName: fileName,
+                    isPrivate: isPriv,
+                    rangeHeader: rangeHeader,
+                    extraHeaders: directDiagHeaders,
+                    connection: connection,
+                    queue: queue
+                )
+                return
+            case .ftp(let cfg):
+                // Continuous range streaming over single FTP/FTPS session (no reconnect every 4 MB!)
+                SMBStreamingServer.shared.serveFTPDirectRange(
+                    method: method,
+                    config: cfg,
+                    relativePath: relPath,
+                    knownFileSize: knownSize,
+                    fileName: fileName,
+                    isPrivate: isPriv,
+                    rangeHeader: rangeHeader,
+                    extraHeaders: directDiagHeaders,
+                    connection: connection,
+                    queue: queue
+                )
+                return
+            default:
+                break
+            }
+            self?.serveDirectRange(
+                method: method,
+                access: access,
+                relativePath: relPath,
+                knownSize: knownSize,
+                fileName: fileName,
+                isPrivate: isPriv,
+                rangeHeader: rangeHeader,
+                extraHeaders: directDiagHeaders,
+                connection: connection,
+                queue: queue
+            )
+        }
+    }
+
     nonisolated private func serveDirectRange(
         method: String,
         access: RemoteSourceAccess,
@@ -2839,9 +2925,9 @@ final class RemoteWebServer: ObservableObject {
         })
     }
 
-    // MARK: - Live Apple Silicon Hardware Transcoding to Browser Fragmented MP4
+    // MARK: - Live Apple Silicon Hardware Transcoding for Browser fMP4 and DLNA MPEG-TS
 
-    nonisolated private func serveBrowserTranscodeFMP4(
+    nonisolated private func serveLiveTranscode(
         method: String,
         itemId: UUID,
         clientSessionId: String? = nil,
@@ -2859,16 +2945,19 @@ final class RemoteWebServer: ObservableObject {
         transcodeReasonHeader: String = "codec_unsupported",
         isPrivate: Bool = false,
         privateGen: UInt64? = nil,
+        conversionRevoked: AtomicFlag? = nil,
         connection: NWConnection,
         queue: DispatchQueue
     ) {
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-store\r\nX-Lumina-Play-Mode: \(playModeHeader)\r\nX-Lumina-Transcode-Reason: \(transcodeReasonHeader)\r\nConnection: close\r\n\r\n"
+        let dlna = conversionRevoked != nil
+        guard conversionRevoked?.isSet != true else { connection.cancel(); return }
+        let header = dlna ? UPnP.transportStreamHeader : "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-store\r\nX-Lumina-Play-Mode: \(playModeHeader)\r\nX-Lumina-Transcode-Reason: \(transcodeReasonHeader)\r\nConnection: close\r\n\r\n"
         if method == "HEAD" {
             connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
             return
         }
 
-        let registry = isPrivate ? privateTranscoderRegistry : transcoderRegistry
+        let registry = dlna ? dlnaTranscoders : (isPrivate ? privateTranscoderRegistry : transcoderRegistry)
         // Kill any previous transcode for this SAME browser tab session (or same item if legacy caller omits `sid`)
         // so rapid seeking never stacks competing VideoToolbox encoders while multi-device playback of the same movie stays unaffected!
         if let sid = clientSessionId {
@@ -2952,18 +3041,14 @@ final class RemoteWebServer: ObservableObject {
             ]
         }
 
-        args += [
-            "-c:a", "aac",
-            "-ac", "2",
-            "-b:a", "192k",
-            "-flush_packets", "1",
-            "-frag_duration", "500000",
-            "-muxdelay", "0",
-            "-muxpreload", "0",
-            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-            "-f", "mp4",
-            "pipe:1"
-        ]
+        args += ["-c:a", "aac", "-ac", "2", "-b:a", "192k", "-flush_packets", "1"]
+        if dlna {
+            args += ["-muxdelay", "0", "-muxpreload", "0", "-mpegts_flags", "+resend_headers", "-f", "mpegts"]
+        } else {
+            args += ["-frag_duration", "500000", "-muxdelay", "0", "-muxpreload", "0",
+                     "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4"]
+        }
+        args.append("pipe:1")
         process.arguments = args
 
         let pipe = Pipe()
@@ -2986,7 +3071,9 @@ final class RemoteWebServer: ObservableObject {
         registry.register(id: procId, itemId: itemId, sessionId: clientSessionId, process: process, maxConcurrent: 4)
 
         // Guard against Private Space lock racing with process launch before registry registration
-        if isPrivate, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+        if conversionRevoked?.isSet == true || (isPrivate && privateGen.map {
+            !PrivateSpaceManager.shared.isSessionValid(generation: $0)
+        } == true) {
             if process.isRunning { process.terminate() }
             try? pipe.fileHandleForReading.close()
             registry.unregister(id: procId)
@@ -3314,7 +3401,10 @@ private final class HTTPConnectionSession: @unchecked Sendable {
     private var _idleWorkItem: DispatchWorkItem?
     private static let maxRequestsPerConnection = 100
 
-    init(connection: NWConnection, queue: DispatchQueue) {
+    let dlna: DLNAEndpoint?
+
+    init(connection: NWConnection, queue: DispatchQueue, dlna: DLNAEndpoint?) {
+        self.dlna = dlna
         self.connection = connection
         self.queue = queue
     }
@@ -3413,8 +3503,8 @@ private final class HTTPConnectionSessionRegistry: @unchecked Sendable {
 
     func cancelAll() {
         lock.lock()
-        let active = Array(sessions.values)
-        sessions.removeAll()
+        let active = sessions.values.filter { $0.dlna == nil }
+        sessions = sessions.filter { $0.value.dlna != nil }
         lock.unlock()
         for session in active {
             session.cancelIdleTimer()
@@ -3813,6 +3903,91 @@ final class RemoteAPIStateStore: @unchecked Sendable {
     func endHeadlessProbe(sourceId: UUID, flag: AtomicFlag) {
         lock.withLock {
             if headlessProbes[sourceId] === flag { headlessProbes[sourceId] = nil }
+        }
+    }
+}
+
+// MARK: - Read-only DLNA listener and same-origin Web remote
+extension RemoteWebServer {
+    nonisolated private func serveDLNA(_ endpoint: DLNAEndpoint, base: String, peer: String, method: String,
+                                      path: String, body: Data, range: String?, connection: NWConnection, queue: DispatchQueue) {
+        let headers = "Server: \(SSDP.agent)\r\nCache-Control: no-store\r\nEXT:\r\n"
+        func xml(_ document: String, status: String = "200 OK") {
+            sendData(connection, status: status, contentType: "text/xml; charset=\"utf-8\"",
+                     data: Data(document.utf8), extraHeaders: headers)
+        }
+        func reject() { sendPlain(connection, status: "404 Not Found", body: "Not shared") }
+        if method == "GET" || method == "HEAD" {
+            switch path {
+            case "/dlna/device.xml": xml(UPnP.device(id: endpoint.id, name: endpoint.name, base: base)); return
+            case "/dlna/content.xml", "/dlna/connection.xml": xml(UPnP.scpd(content: path == "/dlna/content.xml")); return
+            default: break
+            }
+            let parts = path.split(separator: "/")
+            guard parts.count == 3, parts[0] == "dlna", ["media", "compat", "art"].contains(String(parts[1])),
+                  let raw = parts[2].split(separator: ".").first, let id = UUID(uuidString: String(raw)),
+                  let library = endpoint.library(), let item = library.catalog.items[id],
+                  let src = library.sources[item.sourceId], !endpoint.stopped.isSet else { reject(); return }
+            if parts[1] == "art" {
+                guard let file = item.thumbnailPath, file.hasSuffix(".jpg"),
+                      let data = try? Data(contentsOf: URL(fileURLWithPath: file)) else { reject(); return }
+                sendData(connection, status: "200 OK", contentType: "image/jpeg", data: data, extraHeaders: headers)
+                return
+            }
+            guard let access = buildRemoteAccess(for: src, isPrivate: false) else { reject(); return }
+            if parts[1] == "compat" {
+                guard let revoked = endpoint.conversionPermit(peer: peer, item: id), item.mediaKind != .photo,
+                      let input = bridgeInputString(for: item, source: src, isPrivate: false) else { reject(); return }
+                httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
+                serveLiveTranscode(method: method, itemId: id, clientSessionId: "dlna-" + peer,
+                    inputArg: input, isHTTPInput: src.kind != .local, remuxVideoCopy: false,
+                    sourceWidth: item.width, sourceHeight: item.height, sourceFPS: item.frameRate ?? 0,
+                    maxHeight: 1080, bitrateKbps: 8000, startSeconds: 0, conversionRevoked: revoked,
+                    connection: connection, queue: queue)
+                return
+            }
+            let transfer = item.mediaKind == .photo ? "Interactive" : "Streaming"
+            serveOriginal(method: method, access: access, item: item, isPriv: false, privateGen: nil,
+                rangeHeader: range, connection: connection, queue: queue,
+                directDiagHeaders: headers + "transferMode.dlna.org: \(transfer)\r\ncontentFeatures.dlna.org: \(UPnP.features(photo: item.mediaKind == .photo))\r\n")
+            return
+        }
+        guard method == "POST", path == "/dlna/content" || path == "/dlna/connection",
+              let library = endpoint.library() else { reject(); return }
+        let reply = library.catalog.respond(content: path == "/dlna/content", body: body, base: base)
+        xml(reply.xml, status: reply.status)
+    }
+
+    nonisolated private func handleCast(method: String, body: Data, connection: NWConnection) async {
+        guard await DLNAHost.shared.canControlFromWeb else {
+            sendJSON(connection, status: "403 Forbidden", payload: ["error": "请在 Mac 的投屏设置中允许网页控制"])
+            return
+        }
+        do {
+            if method == "POST" {
+                guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                      let action = json["action"] as? String else { throw DLNAError.invalid }
+                if action == "refresh" {
+                    await DLNAHost.shared.refresh()
+                } else {
+                    guard let device = json["device"] as? String else { throw DLNAError.invalid }
+                    try await DLNAHost.shared.control(deviceID: device, action: action,
+                        itemID: (json["item"] as? String).flatMap(UUID.init(uuidString:)),
+                        fingerprint: json["fingerprint"] as? String, mode: json["mode"] as? String ?? "auto",
+                        seconds: json["seconds"] as? Double ?? 0, fromWeb: true)
+                }
+            } else if method != "GET" { throw DLNAError.invalid }
+            let payload = await MainActor.run { () -> [String: Any] in
+                let host = DLNAHost.shared
+                guard host.canControlFromWeb else { return [:] }
+                return ["devices": host.devices.map { ["id": $0.id, "name": $0.name, "address": $0.address] },
+                        "sources": host.selected.map(\.uuidString), "active": host.activeID ?? "",
+                        "title": host.playingTitle, "duration": host.duration, "compatible": host.compatible,
+                        "paused": host.paused, "position": host.position]
+            }
+            sendJSON(connection, status: "200 OK", payload: payload)
+        } catch {
+            sendJSON(connection, status: "409 Conflict", payload: ["error": error.localizedDescription])
         }
     }
 }
