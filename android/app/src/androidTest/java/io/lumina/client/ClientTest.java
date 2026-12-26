@@ -1,0 +1,145 @@
+package io.lumina.client;
+
+import android.os.SystemClock;
+import android.widget.EditText;
+import android.widget.GridView;
+import androidx.test.core.app.ActivityScenario;
+import androidx.test.platform.app.InstrumentationRegistry;
+import okhttp3.mockwebserver.*;
+import okio.Buffer;
+import org.json.JSONObject;
+import org.junit.Test;
+import java.net.*;
+import java.util.Collections;
+import java.util.concurrent.*;
+import static androidx.test.espresso.Espresso.onView;
+import static androidx.test.espresso.action.ViewActions.*;
+import static androidx.test.espresso.matcher.ViewMatchers.*;
+import static androidx.test.espresso.assertion.ViewAssertions.matches;
+import static org.junit.Assert.*;
+
+public class ClientTest {
+    @Test public void restrictServerAddress() {
+        assertEquals("http://192.168.1.2:8096",new Server("192.168.1.2").base);
+        assertEquals("http://172.31.0.8:9000",new Server("http://172.31.0.8:9000/").base);
+        for (String s : new String[]{"https://10.1.1.2","127.0.0.1","172.32.0.1","10.1.1.2@evil",
+                "10.9.0.2:65536","192.168.2.256","10.0.0.1/path","8.8.8.8"}) {
+            try { new Server(s); fail(s); } catch (IllegalArgumentException expected) {}
+        }
+    }
+
+    static InetAddress lan() throws Exception {
+        for (var iface : Collections.list(NetworkInterface.getNetworkInterfaces()))
+            for (var addr : Collections.list(iface.getInetAddresses()))
+                if (addr instanceof Inet4Address && addr.isSiteLocalAddress()) return addr;
+        throw new AssertionError("Connect test device to Wi-Fi");
+    }
+
+    @Test public void browsePlayAndSync() throws Exception {
+        var inst = InstrumentationRegistry.getInstrumentation();
+        var prefs = inst.getTargetContext().getSharedPreferences("connection",0);
+        String previous = prefs.getString("server",null);
+        prefs.edit().remove("server").commit();
+        String id = "AABBCCDD-0102-0304-0506-010203040506";
+        BlockingQueue<RecordedRequest> saves = new LinkedBlockingQueue<>();
+        CountDownLatch subtitles = new CountDownLatch(1);
+        CountDownLatch streamed = new CountDownLatch(1);
+        BlockingQueue<RecordedRequest> transcodes = new LinkedBlockingQueue<>();
+        try (var server = new MockWebServer(); var input = inst.getContext().getAssets().open("test.mp4")) {
+            Buffer video = new Buffer();
+            video.readFrom(input);
+            server.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest r) {
+                    String path = r.getPath();
+                    var res = new MockResponse();
+                    if (path.equals("/api/info")) return res.setBody("{\"name\":\"Lumina\",\"hostName\":\"Studio\",\"castEnabled\":true}");
+                    if (path.equals("/api/library")) return res.setBody("{\"allItems\":[{\"id\":\"" + id +
+                        "\",\"fingerprint\":\"v1\",\"title\":\"旅程\",\"duration\":12,\"mediaKind\":\"movie\"}]}");
+                    if (path.equals("/api/direct/" + id + ".mp4")) {
+                        streamed.countDown();
+                        return res.setHeader("Content-Type","video/mp4").setBody(video.clone());
+                    }
+                    if (path.startsWith("/api/transcode/" + id + ".mp4?")) {
+                        transcodes.add(r);
+                        return res.setHeader("Content-Type","video/mp4").setBody(video.clone());
+                    }
+                    if (path.equals("/api/items/" + id + "/progress")) {
+                        saves.add(r);
+                        return res.setBody("{\"ok\":true}");
+                    }
+                    if (path.equals("/api/subtitles/" + id))
+                        return res.setBody("{\"subtitles\":[{\"label\":\"简体中文\",\"index\":2,\"url\":\"https://example.invalid\"}]}");
+                    if (path.equals("/api/subtitles/" + id + "/2.vtt")) {
+                        subtitles.countDown();
+                        return res.setBody("WEBVTT\n\n00:00:01.000 --> 00:00:10.000\n测试字幕\n");
+                    }
+                    if (path.equals("/api/cast")) return res.setBody("{\"devices\":[{\"name\":\"客厅投影\",\"id\":\"tv\"}]}");
+                    return res.setResponseCode(404);
+                }
+            });
+            var addr = lan();
+            server.start(addr,0);
+            String endpoint = "http://" + addr.getHostAddress() + ":" + server.getPort();
+            try (var scene = ActivityScenario.launch(MainActivity.class)) {
+                onView(isAssignableFrom(EditText.class)).perform(replaceText(endpoint),closeSoftKeyboard());
+                onView(withText("连接媒体库")).perform(click());
+                for (int i=0; i<80; i++) {
+                    boolean[] loaded = {false};
+                    scene.onActivity(a -> loaded[0] = a.server != null);
+                    if (loaded[0]) break;
+                    SystemClock.sleep(100);
+                }
+                onView(withText("电影")).perform(click());
+                onView(isAssignableFrom(EditText.class)).perform(replaceText("missing"),closeSoftKeyboard());
+                onView(withText("Studio   /   暂无匹配的视频")).check(matches(isDisplayed()));
+                onView(isAssignableFrom(EditText.class)).perform(replaceText("旅"),closeSoftKeyboard());
+                onView(isAssignableFrom(GridView.class)).perform(clickOnFirst());
+                boolean[] wide = {false};
+                scene.onActivity(a -> wide[0] = a.root.getWidth() >= a.ui.dp(960));
+                if (wide[0]) {
+                    onView(withText("播放")).check(matches(isDisplayed()));
+                    onView(withText("播放")).perform(click());
+                }
+                assertTrue(streamed.await(6,TimeUnit.SECONDS));
+                SystemClock.sleep(5000);
+                onView(isAssignableFrom(android.view.TextureView.class)).perform(click());
+                onView(withText("暂停")).perform(click());
+                var progress = saves.poll(6,TimeUnit.SECONDS);
+                assertNotNull(progress);
+                assertEquals(endpoint,progress.getHeader("Origin"));
+                var body = new JSONObject(progress.getBody().readUtf8());
+                assertEquals("v1",body.getString("fingerprint"));
+                assertTrue(body.getDouble("position") >= 2);
+                onView(withText("字幕")).perform(click());
+                SystemClock.sleep(400);
+                onView(withText("简体中文")).perform(click());
+                assertTrue(subtitles.await(5,TimeUnit.SECONDS));
+                onView(withText("原画")).perform(click());
+                var stream = transcodes.poll(6,TimeUnit.SECONDS);
+                assertNotNull(stream);
+                assertTrue(Double.parseDouble(stream.getRequestUrl().queryParameter("ss")) >= 2);
+                assertNotNull(stream.getRequestUrl().queryParameter("sid"));
+                onView(withText("投屏")).perform(click());
+                SystemClock.sleep(500);
+                onView(withText("客厅投影")).check(matches(isDisplayed()));
+                onView(withText("关闭")).perform(click());
+                onView(withText("返回")).perform(click());
+                onView(withText("继续观看")).perform(click());
+                onView(withText("Studio   /   1 部视频")).check(matches(isDisplayed()));
+            }
+        } finally { prefs.edit().putString("server",previous).commit(); }
+    }
+
+    static androidx.test.espresso.ViewAction clickOnFirst() {
+        return new androidx.test.espresso.ViewAction() {
+            public org.hamcrest.Matcher<android.view.View> getConstraints() { return isDisplayed(); }
+            public String getDescription() { return "select first video"; }
+            public void perform(androidx.test.espresso.UiController controller, android.view.View view) {
+                GridView grid = (GridView)view;
+                assertTrue(grid.getNumColumns() >= 2);
+                assertEquals(1,grid.getCount());
+                grid.performItemClick(grid.getChildAt(0),0,0);
+            }
+        };
+    }
+}

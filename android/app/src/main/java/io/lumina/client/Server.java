@@ -1,0 +1,253 @@
+package io.lumina.client;
+
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.util.LruCache;
+import android.widget.ImageView;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.net.Proxy;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.regex.Pattern;
+import okhttp3.*;
+
+final class Server {
+    // One endpoint per session. No redirects, proxy, cookies or server-provided URLs.
+    final String base;
+    final String api;
+    final boolean privateSpace;
+    final OkHttpClient http;
+    private volatile boolean closed;
+    volatile Runnable expired;
+    private static OkHttpClient.Builder client() {
+        return new OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
+            .followRedirects(false).retryOnConnectionFailure(false)
+            .connectTimeout(5, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS);
+    }
+    private static final Pattern ADDRESS = Pattern.compile(
+            "(?:http://)?(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})(?::(\\d{1,5}))?/?");
+    private static final Pattern ID = Pattern.compile("[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}");
+    private static final ExecutorService writes = Executors.newSingleThreadExecutor();
+    private final ThreadPoolExecutor images = new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(64), new ThreadPoolExecutor.DiscardOldestPolicy());
+    private final LruCache<String, Bitmap> cache = new LruCache<>(16 * 1024 * 1024) {
+        protected int sizeOf(String key, Bitmap image) { return image.getByteCount(); }
+    };
+
+    Server(String address) { this(address, null); }
+
+    private Server(String address, String token) {
+        var match = ADDRESS.matcher(address.trim());
+        if (!match.matches()) throw new IllegalArgumentException();
+        int a = Integer.parseInt(match.group(1)), b = Integer.parseInt(match.group(2));
+        int c = Integer.parseInt(match.group(3)), d = Integer.parseInt(match.group(4));
+        int port = match.group(5) == null ? 8096 : Integer.parseInt(match.group(5));
+        if (!(a == 10 || a == 192 && b == 168 || a == 172 && b >= 16 && b <= 31)
+                || b > 255 || c > 255 || d > 255 || port < 1024 || port > 65535)
+            throw new IllegalArgumentException();
+        base = "http://" + a + "." + b + "." + c + "." + d + ":" + port;
+        privateSpace = token != null;
+        api = base + (privateSpace ? "/api/private/" : "/api/");
+        http = client().addInterceptor(chain -> {
+            var req = chain.request();
+            if (!req.url().toString().startsWith(api)) throw new IOException("地址不匹配");
+            if (privateSpace) {
+                if (closed && !req.url().toString().equals(api + "lock")) throw new IOException("已锁定");
+                req = req.newBuilder().header("X-Lumina-Private-Token", token).build();
+            }
+            var response = chain.proceed(req);
+            Runnable invalid = expired;
+            if (privateSpace && invalid != null && (response.code() == 401 || response.code() == 403))
+                invalid.run();
+            return response;
+        }).build();
+    }
+
+    Server unlock(String pin, boolean setup) throws IOException, JSONException {
+        if (privateSpace) throw new IOException("已解锁");
+        String token = request(setup ? "private/setup" : "private/unlock",
+                new JSONObject().put("pin", pin)).getString("token");
+        if (token.isEmpty()) throw new IOException("会话无效");
+        Server session = new Server(base, token);
+        session.name = "隐私空间";
+        return session;
+    }
+
+    static final class Failure extends IOException {
+        Failure(String message) { super(message); }
+    }
+
+    JSONObject request(String path, JSONObject payload) throws IOException, JSONException {
+        var request = new Request.Builder().url(api + path);
+        if (payload != null) request.header("Origin", base).post(RequestBody.create(
+                payload.toString(), MediaType.get("application/json; charset=utf-8")));
+        var client = path.startsWith("sources") ? http.newBuilder().readTimeout(5, TimeUnit.MINUTES).build() : http;
+        try (Response res = client.newCall(request.build()).execute()) {
+            var body = res.body();
+            long limit = path.equals("library") ? 32L << 20 : 512L << 10;
+            if (body == null || body.contentLength() > limit || body.source().request(limit + 1))
+                throw new IOException("服务器响应过大");
+            JSONObject json = new JSONObject(body.string());
+            if (!res.isSuccessful()) throw new Failure(json.optString("error", "请求失败 " + res.code()));
+            return json;
+        }
+    }
+
+    static final class Film {
+        final String id, title, kind, fingerprint, source, details, thumb, keywords;
+        final boolean downloading, needsFix, photo;
+        final long size;
+        long duration, position;
+        java.io.File local;
+        boolean watched;
+        Film(JSONObject obj) throws JSONException {
+            id = obj.getString("id");
+            if (!ID.matcher(id).matches()) throw new JSONException("无效的媒体编号");
+            kind = obj.getString("mediaKind");
+            photo = "photo".equals(kind);
+            size = obj.optLong("fileSize");
+            fingerprint = obj.getString("fingerprint");
+            source = obj.optString("sourceName");
+            String episode = obj.optString("episodeCode");
+            String label = obj.optString("title");
+            title = episode.isEmpty() || label.contains(episode) ? label : label + " · " + episode;
+            keywords = (title + " " + obj.optString("seriesName") + " " + source).toLowerCase(Locale.ROOT);
+            details = photo ? obj.optString("formattedFileSize") : String.join("  ", obj.optString("resolutionBadge"), obj.optString("videoCodec"),
+                    obj.optString("formattedDuration")).trim();
+            duration = (long)(obj.optDouble("duration", 0) * 1000);
+            position = obj.optBoolean("isInProgress") ? (long)(obj.optDouble("playbackPosition", 0) * 1000) : 0;
+            watched = obj.optBoolean("isWatched");
+            downloading = obj.optBoolean("isDownloading");
+            needsFix = obj.optBoolean("needsTimelineFix");
+            thumb = obj.optBoolean("hasThumbnail") ? "thumb/" + id : "";
+        }
+    }
+
+    String name;
+    boolean canCast, canUnlock;
+    JSONArray sources = new JSONArray();
+    final List<Film> films = new ArrayList<>();
+    final List<Film> resume = new ArrayList<>();
+
+    Runnable load() throws IOException, JSONException {
+        var info = privateSpace ? null : request("info", null);
+        if (info != null && !"Lumina".equals(info.getString("name"))) throw new IOException("这不是 Lumina 服务");
+        List<Film> films = new ArrayList<>(), resume = new ArrayList<>();
+        var library = request("library", null);
+        JSONArray all = library.getJSONArray("allItems");
+        Map<String,Film> byId = new LinkedHashMap<>();
+        for (int i = 0; i < all.length(); i++) {
+            var obj = all.getJSONObject(i);
+            Film item = new Film(obj);
+            byId.put(item.id, item);
+        }
+        JSONArray recent = library.optJSONArray("recentlyAddedIds");
+        if (recent != null) for (int i = 0; i < recent.length(); i++) {
+            Film item = byId.remove(recent.optString(i));
+            if (item != null) films.add(item);
+        }
+        films.addAll(byId.values());
+        JSONArray progress = library.optJSONArray("continueWatchingIds");
+        for (Film item : films) if (!item.photo && item.position > 0) resume.add(item);
+        if (progress != null) {
+            Map<String,Integer> rank = new HashMap<>();
+            for (int i = 0; i < progress.length(); i++) rank.put(progress.optString(i), i);
+            resume.sort(Comparator.comparingInt(f -> rank.getOrDefault(f.id, Integer.MAX_VALUE)));
+        }
+        JSONArray sourceList = library.optJSONArray("sources");
+        return () -> {
+            if (info != null) {
+                name = info.optString("hostName","Mac");
+                canCast = info.optBoolean("castEnabled");
+                canUnlock = info.optBoolean("webPrivateEnabled");
+            }
+            sources = sourceList == null ? new JSONArray() : sourceList;
+            this.films.clear();
+            this.films.addAll(films);
+            this.resume.clear();
+            this.resume.addAll(resume);
+            cache.evictAll();
+        };
+    }
+
+    byte[] bytes(String path, int limit) throws IOException {
+        try (var res = http.newCall(new Request.Builder().url(api + path).build()).execute()) {
+            var body = res.body();
+            if (!res.isSuccessful() || body == null || body.contentLength() > limit ||
+                    body.source().request(limit + 1L)) throw new IOException("无法读取文件或文件过大");
+            return body.bytes();
+        }
+    }
+
+    void updateHistory(Film film,String action, java.util.function.Consumer<Boolean> done) {
+        writes.execute(() -> {
+            try {
+                request("items/" + film.id + "/" + action, new JSONObject().put("fingerprint",film.fingerprint));
+                done.accept(true);
+            } catch (IOException | JSONException e) { done.accept(false); }
+        });
+    }
+
+    void save(Film film, long ms, Runnable failure) {
+        long duration = film.duration;
+        film.watched = duration > 10000 && ms >= duration * .94;
+        film.position = film.watched ? 0 : ms;
+        resume.remove(film);
+        if (!film.watched) resume.add(0, film);
+        writes.execute(() -> {
+            try {
+                request("items/" + film.id + "/progress", new JSONObject()
+                        .put("position", ms / 1000.0).put("duration", duration / 1000.0)
+                        .put("fingerprint", film.fingerprint));
+            } catch (Exception e) { failure.run(); }
+        });
+    }
+
+    void cover(Film item, ImageView view) {
+        view.setTag(item);
+        Bitmap cached = cache.get(item.id);
+        if (cached != null) {
+            view.setImageBitmap(cached);
+            return;
+        }
+        view.setImageResource(R.drawable.placeholder);
+        if (item.thumb.isEmpty() || closed) return;
+        images.execute(() -> {
+            try {
+                byte[] data = bytes(item.thumb, 4 << 20);
+                var options = new BitmapFactory.Options();
+                options.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(data, 0, data.length, options);
+                options.inJustDecodeBounds = false;
+                options.inSampleSize = 1;
+                while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize > 800)
+                    options.inSampleSize *= 2;
+                Bitmap image = BitmapFactory.decodeByteArray(data, 0, data.length, options);
+                if (image == null || images.isShutdown()) return;
+                cache.put(item.id, image);
+                view.post(() -> { if (!closed && view.getTag() == item) view.setImageBitmap(image); });
+            } catch (IOException ignored) { /* Keep the placeholder. */ }
+        });
+    }
+
+    void close() {
+        if (closed) return;
+        closed = true;
+        expired = null;
+        if (privateSpace) {
+            http.dispatcher().cancelAll();
+            var revoke = new Request.Builder().url(api + "lock").header("Origin", base)
+                    .post(RequestBody.create("{}", MediaType.get("application/json"))).build();
+            http.newCall(revoke).enqueue(new Callback() {
+                public void onResponse(Call call, Response res) { res.close(); }
+                public void onFailure(Call call, IOException e) { /* Local session is already gone. */ }
+            });
+        }
+        images.shutdownNow();
+        cache.evictAll();
+    }
+}
