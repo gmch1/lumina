@@ -1791,6 +1791,8 @@
     activeHoverBucket = -1;
     displayedPreviewBucket = -1;
     $('seekbarPreview').classList.remove('loading');
+    $('seekbarWrap')?.classList.remove('seek-committed');
+    seekCommittedClientX = null;
     $('seekbarPreviewImg').classList.remove('loaded');
     $('seekbarPreviewImg').removeAttribute('src');
     $('autoplayGate').classList.remove('show');
@@ -1946,6 +1948,8 @@
     $('seekBlurBackdrop').classList.remove('show');
     $('seekBlurBackdrop').removeAttribute('src');
     $('seekbarPreview').classList.remove('loading');
+    $('seekbarWrap')?.classList.remove('seek-committed');
+    seekCommittedClientX = null;
     $('seekbarPreviewImg').classList.remove('loaded');
     $('seekbarPreviewImg').removeAttribute('src');
     videoEl.pause();
@@ -1984,6 +1988,7 @@
   let pendingSeekTarget = null;
   let previewDebounceTimer = null;
   let lastPreviewFetchAt = 0;
+  let seekCommittedClientX = null;
   let activeHoverBucket = -1;
   let displayedPreviewBucket = -1;
   const previewCache = new Map();
@@ -2291,11 +2296,18 @@
   }
 
   $('seekbarWrap').addEventListener('mousemove', (e) => {
+    if (seekCommittedClientX !== null) {
+      if (Math.abs(e.clientX - seekCommittedClientX) < 4) return;
+      seekCommittedClientX = null;
+      $('seekbarWrap').classList.remove('seek-committed');
+    }
     updateSeekPreviewAtClientX(e.clientX);
   });
 
   $('seekbarWrap').addEventListener('mouseleave', () => {
     clearTimeout(previewDebounceTimer);
+    seekCommittedClientX = null;
+    $('seekbarWrap').classList.remove('seek-committed');
     $('seekbarPreview').classList.remove('loading');
   });
 
@@ -2304,6 +2316,8 @@
   let suppressNextSeekClickUntil = 0;
   $('seekbarWrap').addEventListener('touchstart', (e) => {
     if (!e.touches.length) return;
+    seekCommittedClientX = null;
+    $('seekbarWrap').classList.remove('seek-committed');
     $('seekbarWrap').classList.add('scrubbing');
     touchScrubSec = updateSeekPreviewAtClientX(e.touches[0].clientX);
     revealHUD();
@@ -2338,6 +2352,11 @@
     if (!item) return;
     const dur = item.duration > 1 ? item.duration : (videoEl.duration || 0);
     if (!dur) return;
+    // Immediately dismiss hover preview & its spinner on click-to-seek so only the single center loader shows
+    clearTimeout(previewDebounceTimer);
+    $('seekbarPreview').classList.remove('loading');
+    $('seekbarWrap').classList.add('seek-committed');
+    seekCommittedClientX = e.clientX;
     const rect = $('seekbarWrap').getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     seekSmart(ratio * dur, null, true);

@@ -37,6 +37,7 @@ struct PlayerOverlayView: View {
     @State private var hoverRequestedBucket: Int = -1
     @State private var lastHoverDispatchAt: Date = .distantPast
     @State private var hoverPreviewWorkItem: DispatchWorkItem?
+    @State private var seekCommittedPointerX: CGFloat? = nil
     @State private var seekBlurPreviewImage: NSImage? = nil
     @State private var hideHUDWorkItem: DispatchWorkItem?
     @State private var osdText: String?
@@ -353,6 +354,8 @@ struct PlayerOverlayView: View {
             pendingDebouncedSeekTarget = nil
             hoverPreviewWorkItem?.cancel()
             hoverPreviewWorkItem = nil
+            hoverScrubRatio = nil
+            seekCommittedPointerX = nil
             hoverPreviewImage = nil
             hoverPreviewBucket = -1
             hoverRequestedBucket = -1
@@ -698,6 +701,7 @@ struct PlayerOverlayView: View {
                             .offset(x: max(0, min(geo.size.width - 12, geo.size.width * playRatio - 6)))
 
                         // Hover / Drag thumbnail preview card + timestamp bubble (YouTube / Apple TV style)
+                        let isCenterBufferingVisible = (player.isBuffering && player.errorMessage == nil && seekBlurPreviewImage == nil)
                         if let activeRatio = isDraggingScrubber ? dragProgress : hoverScrubRatio, player.duration > 0 {
                             let previewTime = activeRatio * player.duration
                             let cardW: CGFloat = 176
@@ -719,12 +723,16 @@ struct PlayerOverlayView: View {
                                         Color(red: 0.1, green: 0.11, blue: 0.15)
                                             .frame(width: cardW, height: cardH)
                                             .overlay {
-                                                ProgressView().controlSize(.small).tint(.white.opacity(0.6))
+                                                // Never show a second spinner if the central buffering spinner is already visible
+                                                if !isCenterBufferingVisible {
+                                                    ProgressView().controlSize(.small).tint(.white.opacity(0.6))
+                                                }
                                             }
                                     }
 
                                     HStack(spacing: 4) {
-                                        if isFetchingNewBucket {
+                                        // Only show pill spinner when an existing preview image is dimming for a new bucket (never stack 2 spinners!)
+                                        if hoverPreviewImage != nil && isFetchingNewBucket && !isCenterBufferingVisible {
                                             ProgressView().controlSize(.mini).tint(.white)
                                                 .scaleEffect(0.75)
                                         }
@@ -755,6 +763,11 @@ struct PlayerOverlayView: View {
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let loc):
+                            // Keep preview bubble cleanly dismissed right after click-to-seek until user moves mouse intentionally
+                            if let committedX = seekCommittedPointerX {
+                                guard abs(loc.x - committedX) >= 4 else { return }
+                                seekCommittedPointerX = nil
+                            }
                             let r = min(max(loc.x / max(1, geo.size.width), 0), 1)
                             hoverScrubRatio = r
                             if player.duration > 0 {
@@ -762,23 +775,31 @@ struct PlayerOverlayView: View {
                             }
                         case .ended:
                             hoverScrubRatio = nil
+                            seekCommittedPointerX = nil
                             hoverPreviewWorkItem?.cancel()
                         }
                     }
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { val in
-                                isDraggingScrubber = true
-                                let r = min(max(val.location.x / max(1, geo.size.width), 0), 1)
-                                dragProgress = r
-                                if player.duration > 0 {
-                                    requestHoverPreview(at: r * player.duration)
+                                // Only show preview card on actual drag (>= 3pt), not a quick click-to-seek tap
+                                if abs(val.translation.width) >= 3 || isDraggingScrubber {
+                                    isDraggingScrubber = true
+                                    seekCommittedPointerX = nil
+                                    let r = min(max(val.location.x / max(1, geo.size.width), 0), 1)
+                                    dragProgress = r
+                                    if player.duration > 0 {
+                                        requestHoverPreview(at: r * player.duration)
+                                    }
                                 }
                                 revealHUD()
                             }
                             .onEnded { val in
                                 let finalRatio = min(max(val.location.x / max(1, geo.size.width), 0), 1)
                                 isDraggingScrubber = false
+                                hoverScrubRatio = nil
+                                hoverPreviewWorkItem?.cancel()
+                                seekCommittedPointerX = val.location.x
                                 if player.duration > 0 {
                                     seekPlayback(to: finalRatio * player.duration, immediate: true)
                                 }

@@ -368,6 +368,7 @@ final class MPVPlayerController: ObservableObject {
         setOption("video-sync", "audio")
         setOption("keep-open", "yes")
         setOption("idle", "yes")
+        setOption("osd-level", "0")
 
         // Smooth LAN/SMB HTTP Range streaming buffer; disable keep-alive & proxy for 127.0.0.1 bridge
         setOption("cache", "yes")
