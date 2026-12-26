@@ -4,31 +4,20 @@ struct HomeView: View {
     @EnvironmentObject private var library: LibraryManager
 
     let onAddSource: () -> Void
-    let onOpenHomeMedia: () -> Void
     let onOpenSource: (MediaSource) -> Void
     let onPlay: (MediaItem, Bool) -> Void
     let onInspect: (MediaItem) -> Void
     let onOpenSeries: (SeriesGroup) -> Void
-
-    @State private var confirmHeroIncomplete = false
-    @State private var pendingHeroPlay: (item: MediaItem, fromStart: Bool)?
+    let onOpenPhoto: (MediaItem, [MediaItem]) -> Void
 
     var body: some View {
         if library.sources.isEmpty {
             onboardingView
-        } else if library.cinemaItems.isEmpty && !library.homeMediaItems.isEmpty {
-            homeMediaOnlyEmptyState
         } else {
             ScrollView {
-                VStack(alignment: .leading, spacing: 34) {
-                    if let hero = library.heroItem {
-                        heroBanner(for: hero)
-                            .padding(.horizontal, 28)
-                    }
-
-                    if !library.sources.isEmpty {
-                        myMediaShelf
-                    }
+                VStack(alignment: .leading, spacing: 32) {
+                    // Jellyfin-style top row: My Media (all configured libraries right at the top)
+                    myMediaShelf
 
                     if !library.continueWatchingItems.isEmpty {
                         horizontalMediaShelf(title: "继续观看", items: library.continueWatchingItems)
@@ -45,6 +34,10 @@ struct HomeView: View {
                     if !library.recentlyAddedItems.isEmpty {
                         horizontalMediaShelf(title: "最近添加", items: Array(library.recentlyAddedItems.prefix(16)))
                     }
+
+                    if !library.homeMediaItems.isEmpty {
+                        horizontalHomeMediaShelf(items: Array(library.homeMediaItems.prefix(16)))
+                    }
                 }
                 .padding(.top, 10)
                 .padding(.bottom, 48)
@@ -53,212 +46,7 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Apple TV Style Featured Hero Banner
-
-    private func heroBanner(for item: MediaItem) -> some View {
-        ZStack(alignment: .bottomLeading) {
-            LocalThumbnailImage(path: item.thumbnailPath)
-                .frame(height: 350)
-                .frame(maxWidth: .infinity)
-                .clipped()
-
-            // Rich Apple TV multi-stop cinematic gradient
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0.0),
-                    .init(color: .black.opacity(0.28), location: 0.45),
-                    .init(color: .black.opacity(0.88), location: 1.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-
-            LinearGradient(
-                colors: [.black.opacity(0.72), .clear],
-                startPoint: .leading,
-                endPoint: .center
-            )
-
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    if item.isInProgress {
-                        Text("继续观看")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3.5)
-                            .background(.white, in: Capsule())
-                    }
-                    ForEach(item.technicalBadges, id: \.self) { badge in
-                        TechPill(text: badge, accent: badge == "4K" || badge == "HDR10" || badge == "DV")
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(item.title)
-                        .font(LuminaUI.Font.heroTitle)
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .shadow(color: .black.opacity(0.5), radius: 10)
-
-                    HStack(spacing: 8) {
-                        if let secondary = item.secondaryTitle {
-                            Text(secondary)
-                        }
-                        if let year = item.year {
-                            Text("· \(String(year))")
-                        }
-                        if !item.formattedDuration.isEmpty {
-                            Text("· \(item.formattedDuration)")
-                        }
-                        Text("· \(item.formattedFileSize)")
-                    }
-                    .font(.callout)
-                    .foregroundStyle(.white.opacity(0.76))
-                }
-
-                if item.isInProgress {
-                    HStack(spacing: 10) {
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(.white.opacity(0.28))
-                                Capsule().fill(.white).frame(width: max(12, geo.size.width * item.progress))
-                            }
-                        }
-                        .frame(width: 220, height: 4)
-                        Text("已观看 \(Int(item.progress * 100))%")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                }
-
-                HStack(spacing: 12) {
-                    if item.isTempDownloadFile {
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.down.circle")
-                            Text("文件下载中")
-                                .fontWeight(.semibold)
-                        }
-                        .foregroundStyle(.white.opacity(0.65))
-                        .padding(.horizontal, LuminaUI.Control.pillPadH)
-                        .padding(.vertical, LuminaUI.Control.pillPadV)
-                        .background(.white.opacity(0.12), in: Capsule())
-                    } else {
-                        Button {
-                            triggerHeroPlay(item, fromStart: false)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "play.fill")
-                                Text(item.isInProgress ? "继续播放" : "立即播放")
-                                    .fontWeight(.semibold)
-                            }
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, LuminaUI.Control.pillPadH)
-                            .padding(.vertical, LuminaUI.Control.pillPadV)
-                            .background(.white, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .pointingHandCursor()
-
-                        if item.isInProgress {
-                            Button {
-                                triggerHeroPlay(item, fromStart: true)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "arrow.counterclockwise")
-                                    Text("从头播放")
-                                        .fontWeight(.medium)
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, LuminaUI.Control.secondaryPillPadH)
-                                .padding(.vertical, LuminaUI.Control.secondaryPillPadV)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                            .pointingHandCursor()
-                        }
-                    }
-
-                    Button {
-                        onInspect(item)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "info.circle")
-                            Text("媒体详情")
-                                .fontWeight(.medium)
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, LuminaUI.Control.secondaryPillPadH)
-                        .padding(.vertical, LuminaUI.Control.secondaryPillPadV)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .pointingHandCursor()
-                }
-                .padding(.top, 4)
-            }
-            .padding(32)
-        }
-        .frame(height: 350)
-        .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.hero, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: LuminaUI.Radius.hero, style: .continuous)
-                .stroke(.white.opacity(0.14), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.55), radius: 26, y: 12)
-        .contextMenu {
-            if !item.isTempDownloadFile {
-                Button(item.isInProgress ? "继续播放" : "立即播放", systemImage: "play.fill") {
-                    triggerHeroPlay(item, fromStart: false)
-                }
-                if item.isInProgress {
-                    Button("从头播放", systemImage: "arrow.counterclockwise") {
-                        triggerHeroPlay(item, fromStart: true)
-                    }
-                }
-            }
-            Button("媒体详情", systemImage: "info.circle") { onInspect(item) }
-            Divider()
-            if item.isInProgress {
-                Button("移出继续观看", systemImage: "minus.circle") {
-                    library.resetPlaybackProgress(item: item)
-                }
-            }
-            Button(item.isWatched ? "标为未看" : "标为已看", systemImage: item.isWatched ? "eye.slash" : "checkmark.circle") {
-                library.toggleWatched(item: item)
-            }
-            Divider()
-            Button("删除文件...", systemImage: "trash", role: .destructive) {
-                library.requestDeleteMedia(items: [item])
-            }
-        }
-        .confirmationDialog(
-            "该视频可能尚未下载完成",
-            isPresented: $confirmHeroIncomplete
-        ) {
-            Button("继续播放") {
-                if let p = pendingHeroPlay {
-                    onPlay(p.item, p.fromStart)
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("该文件可能尚未下载完成，播放容易中断。下载完成后刷新即可。")
-        }
-    }
-
-    private func triggerHeroPlay(_ item: MediaItem, fromStart: Bool) {
-        if item.isIncompleteDownload {
-            pendingHeroPlay = (item, fromStart)
-            confirmHeroIncomplete = true
-        } else {
-            onPlay(item, fromStart)
-        }
-    }
-
-    // MARK: - My Media (Multi-Library Category Shelf)
+    // MARK: - My Media (Top-of-Home Library Shelf)
 
     private var myMediaShelf: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -353,49 +141,65 @@ struct HomeView: View {
         }
     }
 
-    private var homeMediaOnlyEmptyState: some View {
-        VStack(spacing: 18) {
-            Spacer()
-            Image(systemName: "photo.on.rectangle.angled")
-                .font(.system(size: LuminaUI.Icon.empty, weight: .light))
-                .foregroundStyle(.white.opacity(0.45))
-            VStack(spacing: 6) {
-                Text("暂无影视内容")
-                    .font(.title3.weight(.semibold))
-                Text("家庭视频与照片在左侧独立浏览")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+    private func horizontalHomeMediaShelf(items: [MediaItem]) -> some View {
+        let allPhotos = library.homeMediaItems.filter { $0.mediaKind == .photo }
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("家庭视频与照片")
+                    .font(LuminaUI.Font.sectionTitle)
+                    .foregroundStyle(.white.opacity(0.95))
+                Text("\(library.homeMediaItems.count)")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.4))
+                Spacer()
             }
-            HStack(spacing: 12) {
-                Button {
-                    onOpenHomeMedia()
-                } label: {
-                    Text("前往家庭视频与照片")
-                        .fontWeight(.semibold)
-                        .foregroundStyle(.black)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 10)
-                        .background(.white, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .pointingHandCursor()
+            .padding(.horizontal, 28)
 
-                Button {
-                    onAddSource()
-                } label: {
-                    Text("添加影视媒体库")
-                        .fontWeight(.medium)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .background(.white.opacity(0.14), in: Capsule())
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 18) {
+                    ForEach(items) { item in
+                        if item.mediaKind == .photo {
+                            VStack(alignment: .leading, spacing: 6) {
+                                LocalThumbnailImage(path: item.thumbnailPath)
+                                    .frame(width: 240, height: 142)
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: LuminaUI.Radius.md, style: .continuous)
+                                            .stroke(.white.opacity(0.12), lineWidth: 0.8)
+                                    )
+                                Text(item.title)
+                                    .font(LuminaUI.Font.cardTitle)
+                                    .foregroundStyle(.white.opacity(0.94))
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 240)
+                            .contentShape(Rectangle())
+                            .pointingHandCursor()
+                            .onTapGesture { onOpenPhoto(item, allPhotos) }
+                            .contextMenu {
+                                Button("查看原图", systemImage: "photo") { onOpenPhoto(item, allPhotos) }
+                                Divider()
+                                Button("删除照片...", systemImage: "trash", role: .destructive) {
+                                    library.requestDeleteMedia(items: [item], title: "删除照片「\(item.title)」")
+                                }
+                            }
+                        } else {
+                            MediaCardView(
+                                item: item,
+                                onPlay: { onPlay(item, false) },
+                                onInspect: { onInspect(item) },
+                                onPlayFromStart: { onPlay(item, true) },
+                                onToggleWatched: { library.toggleWatched(item: item) }
+                            )
+                            .frame(width: 280)
+                        }
+                    }
                 }
-                .buttonStyle(.plain)
-                .pointingHandCursor()
+                .padding(.horizontal, 28)
+                .padding(.vertical, 6)
             }
-            .padding(.top, 4)
-            Spacer()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Empty Onboarding

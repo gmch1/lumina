@@ -10,12 +10,6 @@
     sourceId: null,
     sourceViewMode: localStorage.getItem('lumina.web.viewMode') || 'flat', // 'flat' | 'folders'
     sourceFolderPath: '',
-    moviesViewMode: localStorage.getItem('lumina.web.moviesViewMode') || 'flat',
-    moviesFolderPath: '',
-    homeMediaViewMode: localStorage.getItem('lumina.web.homeMediaViewMode') || 'flat', // 'flat' | 'folders'
-    homeMediaFolderPath: '',
-    foldersRootSourceId: null,
-    foldersSubPath: '',
     selectedSeries: null,
     selectedSeason: 1,
     search: '',
@@ -101,10 +95,6 @@
       const sQuery = state.selectedSeason > 1 ? `?s=${state.selectedSeason}` : '';
       return `${p}/series/${encodeURIComponent(state.selectedSeries)}${sQuery}`;
     }
-    if (state.nav === 'movies') return `${p}/movies`;
-    if (state.nav === 'shows') return `${p}/shows`;
-    if (state.nav === 'homeMedia') return `${p}/home-media`;
-    if (state.nav === 'folders') return `${p}/folders`;
     if (state.nav === 'source' && state.sourceId) return `${p}/library/${encodeURIComponent(state.sourceId)}`;
     return p || '/';
   }
@@ -206,26 +196,18 @@
 
     state.selectedSeries = null;
     state.sourceId = null;
-    if (segs[0] === 'movies') {
-      state.nav = 'movies';
-    } else if (segs[0] === 'shows') {
-      state.nav = 'shows';
-    } else if (segs[0] === 'home-media') {
-      state.nav = 'homeMedia';
-    } else if (segs[0] === 'folders') {
-      state.nav = 'folders';
-    } else if (segs[0] === 'library' && segs[1]) {
+    if (segs[0] === 'library' && segs[1]) {
       state.nav = 'source';
       state.sourceId = segs[1];
     } else if (segs[0] === 'series' && segs[1]) {
       const series = (state.lib.series || []).find(g => g.id === segs[1]);
       if (series) {
-        state.nav = 'shows';
+        state.nav = 'home';
         state.selectedSeries = series.id;
         const sParam = Number(params.get('s'));
         state.selectedSeason = (sParam && series.seasons.includes(sParam)) ? sParam : (series.seasons?.[0] || 1);
       } else {
-        state.nav = 'shows';
+        state.nav = 'home';
       }
     } else {
       state.nav = 'home';
@@ -322,9 +304,6 @@
       }
 
       updateSpaceChrome();
-      $('countMovies').textContent = (state.lib.movies || []).length;
-      $('countShows').textContent = (state.lib.series || []).length;
-      $('countHomeMedia').textContent = (state.lib.homeMedia || []).length;
       renderSourceSidebar();
       if (applyRoute) {
         applyRouteFromLocation(false);
@@ -383,10 +362,72 @@
         renderMain();
       };
     });
+    renderMobileNav();
+  }
+
+  function renderMobileNav() {
+    const nav = $('mobileNav');
+    if (!nav || !state.lib) return;
+    const sources = (state.lib.sources || []).slice(0, 4);
+    const homeActive = state.nav === 'home';
+    let html = `
+      <button class="mobile-nav-item ${homeActive ? 'active' : ''}" data-mobile-home="1" type="button">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>
+        <span>首页</span>
+      </button>`;
+    for (const s of sources) {
+      const isActive = state.nav === 'source' && state.sourceId === s.id;
+      html += `
+        <button class="mobile-nav-item ${isActive ? 'active' : ''}" data-mobile-source="${s.id}" type="button">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>
+          <span>${esc(s.name)}</span>
+        </button>`;
+    }
+    if (!sources.length) {
+      html += `
+        <button class="mobile-nav-item" data-mobile-add="1" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+          <span>添加媒体库</span>
+        </button>`;
+    }
+    nav.innerHTML = html;
+    const homeBtn = nav.querySelector('[data-mobile-home]');
+    if (homeBtn) {
+      homeBtn.onclick = () => {
+        state.nav = 'home';
+        state.sourceId = null;
+        state.sourceFolderPath = '';
+        state.selectedSeries = null;
+        state.search = '';
+        $('searchInput').value = '';
+        syncSearchClearButton();
+        closeMobileDrawer();
+        pushRoute(buildCurrentBrowsePath());
+        updateNavHighlight();
+        renderMain();
+      };
+    }
+    nav.querySelectorAll('[data-mobile-source]').forEach(btn => {
+      btn.onclick = () => {
+        state.nav = 'source';
+        state.sourceId = btn.dataset.mobileSource;
+        state.sourceFolderPath = '';
+        state.selectedSeries = null;
+        state.search = '';
+        $('searchInput').value = '';
+        syncSearchClearButton();
+        closeMobileDrawer();
+        pushRoute(buildCurrentBrowsePath());
+        updateNavHighlight();
+        renderMain();
+      };
+    });
+    const addBtn = nav.querySelector('[data-mobile-add]');
+    if (addBtn) addBtn.onclick = openAddSourceModal;
   }
 
   function updateNavHighlight() {
-    document.querySelectorAll('.nav-item[data-nav], .mobile-nav-item[data-nav]').forEach(n => {
+    document.querySelectorAll('.nav-item[data-nav]').forEach(n => {
       n.classList.toggle('active', n.dataset.nav === state.nav);
     });
     renderSourceSidebar();
@@ -644,7 +685,7 @@
         if (s.seasons.length && !s.seasons.includes(state.selectedSeason)) {
           state.selectedSeason = s.seasons[0] || 1;
         }
-        $('pageTitle').innerHTML = `<button class="back-btn" id="backSeriesBtn">← 返回</button><span>${esc(s.title)}</span>`;
+        $('pageTitle').innerHTML = `<button class="back-btn" id="backSeriesBtn">← 返回</button>`;
         $('backSeriesBtn').onclick = () => {
           state.selectedSeries = null;
           pushRoute(buildCurrentBrowsePath());
@@ -706,27 +747,6 @@
     if (state.nav === 'home') {
       $('pageTitle').textContent = '首页';
       let html = '';
-      if (lib.hero) {
-        const h = lib.hero;
-        html += `
-          <div class="hero">
-            ${h.thumbUrl ? `<img src="${h.thumbUrl}" alt="" />` : ''}
-            <div class="hero-grad"></div>
-            <div class="hero-body">
-              <div class="badges">
-                ${h.isInProgress ? `<span class="pill cyan">继续观看 · ${Math.round(h.progress * 100)}%</span>` : ''}
-                ${(h.technicalBadges || []).map(b => `<span class="pill ${b==='4K'||b==='HDR10'||b==='DV'?'accent':''}">${esc(b)}</span>`).join('')}
-              </div>
-              <div class="hero-title">${esc(h.title)}</div>
-              <div class="hero-sub">${esc([h.secondaryTitle, h.year, h.formattedDuration, h.formattedFileSize].filter(Boolean).join(' · '))}</div>
-              <div class="btn-row">
-                <button class="btn-primary" data-play-id="${h.id}">▶ ${h.isInProgress ? '继续播放' : '立即播放'}</button>
-                ${h.isInProgress ? `<button class="btn-secondary" data-play-id="${h.id}" data-from-zero="1">从头播放</button>` : ''}
-              </div>
-            </div>
-          </div>
-        `;
-      }
       if (lib.sources?.length) {
         html += `<div class="section"><div class="section-head"><h2>我的媒体</h2><span class="section-count">${lib.sources.length}</span></div><div class="shelf">${lib.sources.map(libraryCategoryCardHTML).join('')}</div></div>`;
       }
@@ -742,6 +762,9 @@
       if (lib.recentlyAdded?.length) {
         html += `<div class="section"><div class="section-head"><h2>最近添加</h2><span class="section-count">${lib.recentlyAdded.length}</span></div><div class="shelf">${lib.recentlyAdded.map(mediaCardHTML).join('')}</div></div>`;
       }
+      if (lib.homeMedia?.length) {
+        html += `<div class="section"><div class="section-head"><h2>家庭视频与照片</h2><span class="section-count">${lib.homeMedia.length}</span></div><div class="shelf">${lib.homeMedia.slice(0, 16).map(mediaCardHTML).join('')}</div></div>`;
+      }
       if (!html) {
         const hasSources = (lib.sources || []).length > 0;
         const emptyTitle = state.isPrivate
@@ -755,127 +778,18 @@
         container.innerHTML = html;
       }
       bindCards(container);
-    } else if (state.nav === 'movies') {
-      $('pageTitle').textContent = '电影';
-      const list = lib.movies || [];
-      const mode = state.moviesViewMode;
-      const toolbar = `
-        <div class="sub-toolbar">
-          <div class="breadcrumbs">${mode === 'folders' ? breadcrumbsHTML('全部电影文件夹', state.moviesFolderPath, 'movies') : `<span style="color:var(--muted);font-size:12.5px;">共 ${list.length} 部电影</span>`}</div>
-          <div class="view-seg">
-            <button class="view-seg-btn ${mode !== 'folders' ? 'active' : ''}" data-mv-mode="flat" type="button">平铺</button>
-            <button class="view-seg-btn ${mode === 'folders' ? 'active' : ''}" data-mv-mode="folders" type="button">文件夹</button>
-          </div>
-        </div>`;
-      if (!list.length) {
-        container.innerHTML = toolbar + `<div class="empty">暂无电影</div>`;
-      } else if (mode === 'folders') {
-        const listing = buildFolderListing(list, state.moviesFolderPath);
-        const foldersHtml = listing.folders.length ? `<div class="grid" style="margin-bottom:${listing.files.length ? '24px' : '0'}">${listing.folders.map(f => folderCardHTML(f, 'movies')).join('')}</div>` : '';
-        const filesHtml = listing.files.length ? `<div class="grid">${listing.files.map(mediaCardHTML).join('')}</div>` : '';
-        container.innerHTML = toolbar + (foldersHtml + filesHtml || `<div class="empty">该目录为空</div>`);
-      } else {
-        container.innerHTML = toolbar + `<div class="grid">${list.map(mediaCardHTML).join('')}</div>`;
-      }
-      bindCards(container);
-      container.querySelectorAll('[data-mv-mode]').forEach(b => {
-        b.onclick = () => {
-          state.moviesViewMode = b.dataset.mvMode;
-          localStorage.setItem('lumina.web.moviesViewMode', state.moviesViewMode);
-          renderMain();
-        };
-      });
-    } else if (state.nav === 'shows') {
-      $('pageTitle').textContent = '剧集';
-      const list = lib.series || [];
-      container.innerHTML = list.length ? `<div class="grid">${list.map(seriesCardHTML).join('')}</div>` : `<div class="empty">暂无剧集</div>`;
-      bindCards(container);
-    } else if (state.nav === 'folders') {
-      $('pageTitle').textContent = '文件夹';
-      const sources = lib.sources || [];
-      if (!sources.length) {
-        container.innerHTML = `<div class="empty">还没有添加媒体库</div>`;
-      } else if (!state.foldersRootSourceId) {
-        const rootFolders = sources.map(src => {
-          const srcItems = (lib.allItems || []).filter(i => i.sourceId === src.id);
-          const sub = buildFolderListing(srcItems, '');
-          return {
-            path: src.id,
-            name: src.name,
-            itemCount: srcItems.length,
-            subfolderCount: sub.folders.length,
-            downloadingCount: sub.files.filter(i => i.isDownloading).length,
-            coverUrl: src.thumbUrl || '',
-            singleItem: null
-          };
-        });
-        container.innerHTML = `<div class="grid">${rootFolders.map(f => folderCardHTML(f, 'allFoldersRoot')).join('')}</div>`;
-        bindCards(container);
-      } else {
-        const src = sources.find(s => s.id === state.foldersRootSourceId);
-        const srcItems = (lib.allItems || []).filter(i => i.sourceId === state.foldersRootSourceId);
-        const segs = state.foldersSubPath ? state.foldersSubPath.split('/').filter(Boolean) : [];
-        let crumbsHtml = `<button class="crumb-btn" type="button" data-allf-reset="1">全部媒体库</button>`;
-        crumbsHtml += `<span style="color:var(--muted);">›</span><button class="crumb-btn ${segs.length === 0 ? 'current' : ''}" type="button" data-crumb-path="" data-crumb-scope="allFolders">${esc(src?.name || '媒体库')}</button>`;
-        let acc = '';
-        segs.forEach((s, idx) => {
-          acc = acc ? `${acc}/${s}` : s;
-          crumbsHtml += `<span style="color:var(--muted);">›</span><button class="crumb-btn ${idx === segs.length - 1 ? 'current' : ''}" type="button" data-crumb-path="${esc(acc)}" data-crumb-scope="allFolders">${esc(s)}</button>`;
-        });
-        const toolbar = `<div class="sub-toolbar"><div class="breadcrumbs">${crumbsHtml}</div></div>`;
-        const listing = buildFolderListing(srcItems, state.foldersSubPath);
-        const foldersHtml = listing.folders.length ? `<div class="grid" style="margin-bottom:${listing.files.length ? '24px' : '0'}">${listing.folders.map(f => folderCardHTML(f, 'allFolders')).join('')}</div>` : '';
-        const filesHtml = listing.files.length ? `<div class="grid">${listing.files.map(mediaCardHTML).join('')}</div>` : '';
-        container.innerHTML = toolbar + (foldersHtml + filesHtml || `<div class="empty">该目录为空</div>`);
-        bindCards(container);
-        container.querySelectorAll('[data-allf-reset]').forEach(b => {
-          b.onclick = () => { state.foldersRootSourceId = null; state.foldersSubPath = ''; renderMain(); };
-        });
-      }
-    } else if (state.nav === 'homeMedia') {
-      $('pageTitle').textContent = '家庭视频与照片';
-      const list = lib.homeMedia || [];
-      const mode = state.homeMediaViewMode;
-      const toolbar = `
-        <div class="sub-toolbar">
-          <div class="breadcrumbs">${mode === 'folders' ? breadcrumbsHTML('全部家庭媒体', state.homeMediaFolderPath, 'homeMedia') : `<span style="color:var(--muted);font-size:12.5px;">共 ${list.length} 项</span>`}</div>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <div class="view-seg">
-              <button class="view-seg-btn ${mode !== 'folders' ? 'active' : ''}" data-hm-mode="flat" type="button">平铺</button>
-              <button class="view-seg-btn ${mode === 'folders' ? 'active' : ''}" data-hm-mode="folders" type="button">文件夹</button>
-            </div>
-            <button class="scrape-pill-btn" id="pageScrapeBtn" type="button">✦ 一键刮削</button>
-          </div>
-        </div>`;
-      if (!list.length) {
-        container.innerHTML = toolbar + `<div class="empty">暂无家庭视频或照片</div>`;
-      } else if (mode === 'folders') {
-        const listing = buildFolderListing(list, state.homeMediaFolderPath);
-        const foldersHtml = listing.folders.length ? `<div class="grid" style="margin-bottom:${listing.files.length ? '24px' : '0'}">${listing.folders.map(f => folderCardHTML(f, 'homeMedia')).join('')}</div>` : '';
-        const filesHtml = listing.files.length ? `<div class="grid">${listing.files.map(mediaCardHTML).join('')}</div>` : '';
-        container.innerHTML = toolbar + (foldersHtml + filesHtml || `<div class="empty">该目录为空</div>`);
-      } else {
-        container.innerHTML = toolbar + `<div class="grid">${list.map(mediaCardHTML).join('')}</div>`;
-      }
-      bindCards(container);
-      container.querySelectorAll('[data-hm-mode]').forEach(b => {
-        b.onclick = () => {
-          state.homeMediaViewMode = b.dataset.hmMode;
-          localStorage.setItem('lumina.web.homeMediaViewMode', state.homeMediaViewMode);
-          renderMain();
-        };
-      });
-      const psBtn = $('pageScrapeBtn');
-      if (psBtn) psBtn.onclick = () => triggerScrape(null, false);
     } else if (state.nav === 'source') {
       const src = (lib.sources || []).find(s => s.id === state.sourceId);
       $('pageTitle').textContent = src ? `${src.name}` : '媒体库';
       const list = (lib.allItems || []).filter(i => i.sourceId === state.sourceId);
       const mode = state.sourceViewMode;
       const metaSummary = src ? `${esc(src.contentTypeLabel || '')} · ${esc(src.kind)} · 共 ${list.length} 项` : '';
+      const toolbarLeft = (mode === 'folders' && state.sourceFolderPath)
+        ? breadcrumbsHTML(src?.name || '根目录', state.sourceFolderPath, 'source')
+        : `<span style="color:var(--muted);font-size:12.5px;">${metaSummary}</span>`;
       const toolbar = `
         <div class="sub-toolbar">
-          <div class="breadcrumbs">${mode === 'folders' ? breadcrumbsHTML(src?.name || '根目录', state.sourceFolderPath, 'source') : `<span style="color:var(--muted);font-size:12.5px;">${metaSummary}</span>`}</div>
+          <div class="breadcrumbs">${toolbarLeft}</div>
           <div style="display:flex;align-items:center;gap:8px;">
             <div class="view-seg">
               <button class="view-seg-btn ${mode !== 'folders' ? 'active' : ''}" data-src-mode="flat" type="button">平铺</button>
@@ -1183,12 +1097,7 @@
     const t = folderMenuTarget;
     closeFolderMenu();
     if (!t) return;
-    const scope = t.scope;
-    const path = t.folder.path;
-    if (scope === 'homeMedia') state.homeMediaFolderPath = path;
-    else if (scope === 'movies') state.moviesFolderPath = path;
-    else if (scope === 'allFolders') state.foldersSubPath = path;
-    else state.sourceFolderPath = path;
+    state.sourceFolderPath = t.folder.path;
     renderMain();
   };
   $('fmDeleteBtn').onclick = () => {
@@ -1861,34 +1770,13 @@
     });
     root.querySelectorAll('[data-folder-path]').forEach(el => {
       el.onclick = () => {
-        const scope = el.dataset.folderScope;
-        if (scope === 'homeMedia') {
-          state.homeMediaFolderPath = el.dataset.folderPath;
-        } else if (scope === 'movies') {
-          state.moviesFolderPath = el.dataset.folderPath;
-        } else if (scope === 'allFoldersRoot') {
-          state.foldersRootSourceId = el.dataset.folderPath;
-          state.foldersSubPath = '';
-        } else if (scope === 'allFolders') {
-          state.foldersSubPath = el.dataset.folderPath;
-        } else {
-          state.sourceFolderPath = el.dataset.folderPath;
-        }
+        state.sourceFolderPath = el.dataset.folderPath;
         renderMain();
       };
     });
     root.querySelectorAll('[data-crumb-path]').forEach(el => {
       el.onclick = () => {
-        const scope = el.dataset.crumbScope;
-        if (scope === 'homeMedia') {
-          state.homeMediaFolderPath = el.dataset.crumbPath;
-        } else if (scope === 'movies') {
-          state.moviesFolderPath = el.dataset.crumbPath;
-        } else if (scope === 'allFolders') {
-          state.foldersSubPath = el.dataset.crumbPath;
-        } else {
-          state.sourceFolderPath = el.dataset.crumbPath;
-        }
+        state.sourceFolderPath = el.dataset.crumbPath;
         renderMain();
       };
     });
@@ -2250,7 +2138,7 @@
       }
       // Direct entry to /watch/:id -> return cleanly to parent series or home route
       if (!state.isPrivate && closedItem?.mediaKind === 'episode' && closedItem.seriesKey) {
-        state.nav = 'shows';
+        state.nav = 'home';
         state.selectedSeries = closedItem.seriesKey;
         state.selectedSeason = closedItem.seasonNumber || 1;
       }
@@ -2751,15 +2639,12 @@
     if (btn) btn.classList.toggle('show', ($('searchInput')?.value || '').length > 0);
   }
 
-  document.querySelectorAll('.nav-item[data-nav], .mobile-nav-item[data-nav]').forEach(el => {
+  document.querySelectorAll('.nav-item[data-nav]').forEach(el => {
     el.onclick = () => {
       state.nav = el.dataset.nav;
       state.sourceId = null;
+      state.sourceFolderPath = '';
       state.selectedSeries = null;
-      state.foldersRootSourceId = null;
-      state.foldersSubPath = '';
-      state.moviesFolderPath = '';
-      state.homeMediaFolderPath = '';
       state.search = '';
       $('searchInput').value = '';
       syncSearchClearButton();
@@ -3002,10 +2887,6 @@
     state.nav = 'home';
     state.sourceId = null;
     state.sourceFolderPath = '';
-    state.foldersRootSourceId = null;
-    state.foldersSubPath = '';
-    state.moviesFolderPath = '';
-    state.homeMediaFolderPath = '';
     state.selectedSeries = null;
     state.search = '';
     $('searchInput').value = '';

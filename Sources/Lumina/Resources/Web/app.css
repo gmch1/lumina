@@ -1326,14 +1326,16 @@
     backdrop-filter: blur(22px);
     -webkit-backdrop-filter: blur(22px);
     z-index: 400;
-    grid-template-columns: repeat(5, 1fr);
-    align-items: center;
+    align-items: stretch;
   }
   .app.private-mode .mobile-nav {
     background: rgba(18, 14, 32, 0.94);
     border-top-color: rgba(129,140,248,0.2);
   }
   .mobile-nav-item {
+    flex: 1;
+    min-width: 0;
+    padding: 0 4px;
     border: none;
     background: transparent;
     color: var(--muted);
@@ -1348,6 +1350,12 @@
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
   }
+  .mobile-nav-item span {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .mobile-nav-item svg { width: 20px; height: 20px; }
   .mobile-nav-item.active { color: #fff; font-weight: 600; }
   .app.private-mode .mobile-nav-item.active { color: #a5b4fc; }
@@ -1355,7 +1363,7 @@
   /* Tablet & Mobile Responsive Layout (<= 860px) */
   @media (max-width: 860px) {
     .mobile-menu-btn { display: grid; }
-    .mobile-nav { display: grid; }
+    .mobile-nav { display: flex; }
     .sidebar {
       position: fixed;
       top: 0;

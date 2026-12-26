@@ -2,11 +2,6 @@ import SwiftUI
 
 enum SidebarDestination: Hashable {
     case home
-    case movies
-    case shows
-    case homeMedia
-    case folders
-    case allVideos
     case source(UUID)
 }
 
@@ -241,20 +236,8 @@ struct MainContentView: View {
             .padding(.vertical, 6)
             .listRowSeparator(.hidden)
 
-            Section("浏览") {
-                sidebarRow("首页", icon: "play.tv")
-                    .tag(SidebarDestination.home)
-                sidebarRow("电影", icon: "film")
-                    .tag(SidebarDestination.movies)
-                sidebarRow("剧集", icon: "tv")
-                    .tag(SidebarDestination.shows)
-                sidebarRow("家庭视频与照片", icon: "photo.on.rectangle.angled")
-                    .tag(SidebarDestination.homeMedia)
-                sidebarRow("文件夹", icon: "folder")
-                    .tag(SidebarDestination.folders)
-                sidebarRow("全部视频", icon: "square.grid.2x2")
-                    .tag(SidebarDestination.allVideos)
-            }
+            sidebarRow("首页", icon: "house")
+                .tag(SidebarDestination.home)
 
             Section {
                 ForEach(library.sources) { src in
@@ -300,7 +283,7 @@ struct MainContentView: View {
                         Image(systemName: "plus.circle")
                             .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
                             .frame(width: 20)
-                        Text("添加媒体库...")
+                        Text(library.isPrivateMode ? "添加隐私媒体库..." : "添加媒体库...")
                     }
                     .foregroundStyle(.white.opacity(0.82))
                 }
@@ -679,53 +662,15 @@ struct MainContentView: View {
             case .home:
                 HomeView(
                     onAddSource: { showAddSourceSheet = true },
-                    onOpenHomeMedia: { selection = .homeMedia },
                     onOpenSource: { selection = .source($0.id) },
                     onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
                     onInspect: { inspectedItem = $0 },
-                    onOpenSeries: { selectedSeries = $0 }
-                )
-
-            case .movies:
-                MediaCollectionBrowseView(
-                    items: library.movieItems,
-                    emptyMessage: "当前分类下还没有电影文件",
-                    onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
-                    onInspect: { inspectedItem = $0 }
-                )
-                .id("movies")
-
-            case .shows:
-                showsGrid(groups: library.seriesGroups)
-
-            case .homeMedia:
-                HomeMediaView(
-                    sourceId: nil,
-                    onPlayVideo: { startPlayback($0, fromStart: false) },
+                    onOpenSeries: { selectedSeries = $0 },
                     onOpenPhoto: { photo, all in
                         let idx = all.firstIndex(where: { $0.id == photo.id }) ?? 0
                         activePhotoLightbox = (all, idx)
                     }
                 )
-
-            case .folders:
-                AllFoldersBrowseView(
-                    onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
-                    onInspect: { inspectedItem = $0 },
-                    onOpenPhoto: { photo, all in
-                        let idx = all.firstIndex(where: { $0.id == photo.id }) ?? 0
-                        activePhotoLightbox = (all, idx)
-                    }
-                )
-
-            case .allVideos:
-                MediaCollectionBrowseView(
-                    items: library.recentlyAddedItems,
-                    emptyMessage: "当前分类下还没有视频文件",
-                    onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
-                    onInspect: { inspectedItem = $0 }
-                )
-                .id("allVideos")
 
             case .source(let srcId):
                 if let src = library.sources.first(where: { $0.id == srcId }) {
@@ -834,31 +779,6 @@ struct MainContentView: View {
         .luminaOverlayScrollbar()
     }
 
-    private func showsGrid(groups: [SeriesGroup]) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if groups.isEmpty {
-                    emptySectionView(message: "暂无剧集")
-                } else {
-                    LazyVGrid(
-                        columns: LuminaUI.Grid.cardColumns,
-                        spacing: LuminaUI.Grid.rowSpacing
-                    ) {
-                        ForEach(groups) { group in
-                            SeriesCardView(series: group) {
-                                selectedSeries = group
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 28)
-                }
-            }
-            .padding(.top, 12)
-            .padding(.bottom, 40)
-        }
-        .luminaOverlayScrollbar()
-    }
-
     private func emptySectionView(message: String) -> some View {
         VStack(spacing: 14) {
             Image(systemName: "film.stack")
@@ -874,12 +794,7 @@ struct MainContentView: View {
 
     private var currentPageTitle: String {
         switch selection ?? .home {
-        case .home: return "立即观看"
-        case .movies: return "电影"
-        case .shows: return "剧集"
-        case .homeMedia: return "家庭视频与照片"
-        case .folders: return "文件夹"
-        case .allVideos: return "全部视频"
+        case .home: return "首页"
         case .source(let id):
             return library.sources.first(where: { $0.id == id })?.name ?? "媒体库"
         }
