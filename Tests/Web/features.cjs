@@ -17,13 +17,15 @@ async function check(b, width) {
     duration: 60,
     fileSize: 1024,
     fingerprint: 'v1',
+    relativePath: 'Album/2026/1.mp4',
     directPlayable: true,
   }
   let items = [
-    { ...movie, id: '1', isInProgress: true, progress: 0.4 },
-    { ...movie, id: '2', title: 'Another', duration: 90 },
+    { ...movie, id: '1', isInProgress: true, progress: 0.4, playbackPosition: 24 },
+    { ...movie, id: '2', title: 'Another', duration: 90, isDownloading: true },
     ...['a', 'b'].map((id) => ({ ...movie, id, title: 'Photo ' + id, mediaKind: 'photo' })),
   ]
+  let deletion = false
   let polls = -1,
     tries = 0
   await p.route('**/*', (r) => {
@@ -32,6 +34,7 @@ async function check(b, width) {
     if (!u.startsWith('/api/'))
       return r.fulfill({ path: path.join(web, u.startsWith('/assets/') ? path.basename(u) : 'index.html') })
     if (req.method() === 'POST') writes.push([u, req.postDataJSON()])
+    if (u === '/api/info') return r.fulfill({ json: { allowFileDeletion: deletion } })
     if (u === '/api/scan') polls = 0
     if (u === '/api/console' && polls >= 0) {
       polls++
@@ -43,6 +46,8 @@ async function check(b, width) {
         json: {
           sources: [{ id: 's', kind: 'SMB', kindRaw: 'smb', name: '家庭' }],
           allItems: items,
+          continueWatchingIds: ['2', '1'],
+          recentlyAddedIds: ['1'],
           movieIds: ['1', '2'],
           homeMediaIds: ['a', 'b'],
         },
@@ -52,9 +57,9 @@ async function check(b, width) {
     if (u === '/api/items/delete') {
       if (!tries++) return r.fulfill({ status: 503, json: { error: '模拟失败' } })
       const { itemIds, fingerprints } = req.postDataJSON()
-      assert(itemIds.every(id=>fingerprints[id]==='v1'))
-      const deletedIds = itemIds.slice(0,1)
-      const failed = itemIds.slice(1).map(id=>({id,title:'Another',error:'模拟部分失败'}))
+      assert(itemIds.every((id) => fingerprints[id] === 'v1'))
+      const deletedIds = itemIds.slice(0, 1)
+      const failed = itemIds.slice(1).map((id) => ({ id, title: 'Another', error: '模拟部分失败' }))
       items = items.filter((i) => !deletedIds.includes(i.id))
       return r.fulfill({ json: { deletedIds, failed } })
     }
@@ -66,11 +71,27 @@ async function check(b, width) {
   const button = (name) => p.getByRole('button', { name, exact: true }).first().click()
   await p.goto('http://localhost/')
   await p.locator('[data-more-id="1"]').waitFor()
+  const banner = p.locator('.resume-banner')
+  assert.equal(await p.locator('[data-play-id="1"]').count(), 1)
+  assert.equal(await banner.locator('progress').getAttribute('value'), '0.4')
+  assert.equal(await banner.locator('[data-play-id]').getAttribute('data-play-id'), '1')
+  assert.match(await banner.innerText(), /还剩 1 分钟/)
+  await banner.getByRole('button', { name: '更多操作' }).click()
+  await p.locator('#cmDetailsBtn').waitFor()
+  await p.keyboard.press('Escape')
+  await p.evaluate(() => window.dispatchEvent(new Event('offline')))
+  await p.locator('.reconnect').waitFor()
+  await p.evaluate(() => window.dispatchEvent(new Event('online')))
+  await p.locator('.reconnect').waitFor({ state: 'detached' })
+  await click('[data-more-id="1"]')
+  assert.equal(await p.locator('#cmDeleteBtn').count(), 0)
+  await p.keyboard.press('Escape')
+  deletion = true
   if (width === 390) {
     await click('#mobileMenuBtn')
     await button('刷新全部')
   } else await click('#refreshBtn')
-  await p.getByText('扫描完成', { exact: true }).waitFor()
+  await banner.getByText('扫描完成', { exact: true }).waitFor()
   await click('[data-more-id="1"]')
   await click('#cmDetailsBtn')
   assert.match(await p.locator('#infoModal').innerText(), /原画直连[\s\S]*40%/)
@@ -95,6 +116,15 @@ async function check(b, width) {
   assert.equal(await p.inputValue('#asPort'), '9443')
   await click('#asSubmitBtn')
   await p.getByText(/共索引 30 .*跳过 3/).waitFor()
+  await click('[data-open-source]')
+  await click('[data-src-mode=folders]')
+  await click('[data-folder-path="Album"]')
+  await click('[data-folder-path="Album/2026"]')
+  await p.goBack()
+  await p.locator('[data-folder-path="Album/2026"]').waitFor()
+  await p.goBack()
+  await p.locator('[data-folder-path="Album"]').waitFor()
+  await p.goBack()
   await click('[data-section=movies]')
   await p.selectOption('[aria-label=排序]', 'duration')
   assert.equal(await p.locator('.grid .card').first().getAttribute('data-play-id'), '2')
@@ -114,8 +144,8 @@ async function check(b, width) {
   await click('#delConfirmBtn')
   await p.getByText(/模拟部分失败/).waitFor()
   const original = writes.at(-1)[1].itemIds
-  assert.equal(original.length,2)
-  assert.equal(await p.locator('.del-row').count(),1)
+  assert.equal(original.length, 2)
+  assert.equal(await p.locator('.del-row').count(), 1)
   await button('重试删除')
   await p.waitForFunction(() => !document.querySelector('#deleteMediaModal'))
   assert.deepEqual(writes.at(-1)[1].itemIds, original.slice(1))

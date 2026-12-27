@@ -22,15 +22,15 @@ enum AutoScanInterval: Int, CaseIterable, Identifiable {
 struct LuminaTaskRecord: Identifiable, Hashable {
     enum Kind: String, Hashable {
         case scan = "扫描媒体库"
-        case scrape = "增量刮削"
-        case forceScrape = "强制重刮"
+        case scrape = "更新媒体信息"
+        case forceScrape = "重新生成媒体信息"
         case probe = "媒体解析与封面"
 
         var shortLabel: String {
             switch self {
             case .scan: return "扫描"
-            case .scrape: return "刮削"
-            case .forceScrape: return "重刮"
+            case .scrape: return "更新"
+            case .forceScrape: return "重新生成"
             case .probe: return "解析"
             }
         }

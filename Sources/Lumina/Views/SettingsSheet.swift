@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ServiceManagement
 import CoreImage.CIFilterBuiltins
 
 /// Native CoreImage QR code renderer (zero third-party dependencies) for one-scan phone/iPad LAN access.
@@ -55,6 +56,10 @@ struct SettingsSheet: View {
     }
 
     @State private var selectedTab: SettingsTab = .storage
+    @AppStorage("lumina.keepServing") private var keepServing = true
+    @AppStorage("lumina.remote.allowFileDeletion") private var allowFileDeletion = false
+    @State private var loginStatus = SMAppService.mainApp.status
+    @State private var loginError: String?
     @State private var remotePortText = ""
     @State private var stats = StorageStats()
     @State private var openSubtitlesKey = ""
@@ -89,7 +94,7 @@ struct SettingsSheet: View {
         VStack(spacing: 0) {
             // Header
             HStack {
-                Text(library.isPrivateMode ? "隐私空间设置" : "偏好设置")
+                Text(library.isPrivateMode ? "隐私空间设置" : "设置")
                     .font(.title2.weight(.semibold))
                 Spacer()
                 Button {
@@ -107,12 +112,14 @@ struct SettingsSheet: View {
             .padding(.top, 20)
             .padding(.bottom, 14)
 
-            Picker("", selection: $selectedTab) {
+            Picker("设置类别", selection: $selectedTab) {
                 ForEach(visibleTabs) { tab in
                     Text(tab.rawValue).tag(tab)
                 }
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
+            .controlSize(.large)
             .padding(.horizontal, 24)
             .padding(.bottom, 16)
             .onChange(of: selectedTab) { _, _ in
@@ -196,7 +203,7 @@ struct SettingsSheet: View {
             }
             Button("取消", role: .cancel) {}
         }
-        .confirmationDialog("确定彻底重置并抹除隐私空间？", isPresented: $confirmResetPrivate) {
+        .confirmationDialog("永久清空隐私空间？", isPresented: $confirmResetPrivate) {
             Button("清空隐私空间全部数据", role: .destructive) {
                 library.resetPrivateSpaceCompletely()
                 dismiss()
@@ -225,7 +232,7 @@ struct SettingsSheet: View {
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 8) {
-                            Text("局域网网页服务")
+                            Text("网页服务")
                                 .font(.headline)
                             if remoteServer.isRunning {
                                 Text("运行中")
@@ -251,14 +258,14 @@ struct SettingsSheet: View {
                                 }
                             }
                         }
-                        Text("局域网内浏览器访问（仅 IPv4）")
+                        Text("同一局域网内的浏览器和 Android 客户端可连接此 Mac。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
 
                     Spacer()
 
-                    Toggle("", isOn: Binding(
+                    Toggle("网页服务", isOn: Binding(
                         get: { remoteServer.isEnabledPreference },
                         set: { enabled in
                             remoteServer.setEnabled(enabled)
@@ -267,40 +274,6 @@ struct SettingsSheet: View {
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
-                }
-
-                Divider().opacity(0.2)
-
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("插电时阻止系统休眠")
-                            .font(.callout.weight(.medium))
-                        Text("禁用 App Nap；电池、低电量或合盖息屏时系统仍会休眠，建议开盖锁屏")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Toggle("", isOn: $remoteServer.preventSystemSleep)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                }
-
-                Divider().opacity(0.2)
-
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("允许网页端解锁隐私空间")
-                            .font(.callout.weight(.medium))
-                        Text("需 4 位密码，关闭浏览器后自动锁定")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Toggle("", isOn: $remoteServer.allowWebPrivateAccess)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
                 }
 
                 Divider().opacity(0.2)
@@ -369,9 +342,9 @@ struct SettingsSheet: View {
                         if let primary = remoteServer.lanAddresses.first {
                             let primaryURL = primary.urlString(port: remoteServer.activePort)
                             HStack(spacing: 16) {
-                                LANQRCodeView(text: primaryURL, size: 96)
+                                LANQRCodeView(text: primaryURL, size: 112)
                                 VStack(alignment: .leading, spacing: 6) {
-                                    Text("手机 / 平板扫码打开")
+                                    Text("用手机或平板扫码连接")
                                         .font(.callout.weight(.semibold))
                                     Text(primaryURL)
                                         .font(.caption.monospaced().weight(.semibold))
@@ -386,7 +359,7 @@ struct SettingsSheet: View {
                                         .buttonStyle(.bordered)
                                         .controlSize(.small)
 
-                                        Button("浏览器打开") {
+                                        Button("在浏览器中打开") {
                                             if let u = URL(string: primaryURL) {
                                                 NSWorkspace.shared.open(u)
                                             }
@@ -431,6 +404,80 @@ struct SettingsSheet: View {
                     }
                 }
             }
+
+            VStack(alignment: .leading, spacing: 12) {
+                Label("后台运行", systemImage: "power")
+                    .font(.headline)
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("接通电源时保持唤醒")
+                            .font(.callout.weight(.medium))
+                        Text("连接外接显示器后可合盖使用。Mac 睡眠时服务暂停，唤醒后自动恢复。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("接通电源时保持唤醒", isOn: $remoteServer.preventSystemSleep)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+
+                Divider().opacity(0.2)
+
+                Toggle("关闭窗口后在菜单栏保持网页或投屏服务", isOn: $keepServing)
+                Toggle("登录 Mac 时启动 Lumina", isOn: Binding(
+                    get: { loginStatus == .enabled || loginStatus == .requiresApproval },
+                    set: { enabled in
+                        do {
+                            if enabled { try SMAppService.mainApp.register() }
+                            else { try SMAppService.mainApp.unregister() }
+                            loginError = nil
+                        } catch { loginError = error.localizedDescription }
+                        loginStatus = SMAppService.mainApp.status
+                    }
+                ))
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    loginStatus = SMAppService.mainApp.status
+                }
+                if loginStatus == .requiresApproval {
+                    Button("在系统设置中允许登录项") { SMAppService.openSystemSettingsLoginItems() }
+                }
+                if let loginError { Text(loginError).foregroundStyle(.orange).font(.caption) }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .padding(16)
+            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
+
+            VStack(alignment: .leading, spacing: 12) {
+                Label("访问权限", systemImage: "lock.shield")
+                    .font(.headline)
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("允许远程解锁隐私空间")
+                            .font(.callout.weight(.medium))
+                        Text("需 4 位密码，离开共用设备前请主动锁定")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("允许远程解锁隐私空间", isOn: $remoteServer.allowWebPrivateAccess)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+
+                Divider().opacity(0.2)
+
+                Toggle("允许远程删除原文件", isOn: $allowFileDeletion)
+                Text("开启后，已连接的设备可以将 Mac 文件移至废纸篓，或永久删除 NAS 文件。移除媒体库会保留原文件。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .padding(16)
+            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
         }
     }
 
@@ -486,12 +533,12 @@ struct SettingsSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("定时自动检测媒体库")
                             .font(.callout.weight(.medium))
-                        Text("仅插电时增量扫描新文件与下载完成状态，未变化文件零写盘")
+                        Text("接通电源时自动查找新增文件，并检查下载是否完成。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Picker("", selection: $taskCenter.autoScanInterval) {
+                    Picker("设置类别", selection: $taskCenter.autoScanInterval) {
                         ForEach(AutoScanInterval.allCases) { opt in
                             Text(opt.label).tag(opt)
                         }
@@ -620,7 +667,7 @@ struct SettingsSheet: View {
 
                     actionRow(
                         icon: "lock.fill",
-                        title: "锁定退出",
+                        title: "锁定",
                         subtitle: "立即锁定并返回普通模式 (⌘⇧L)",
                         buttonTitle: "锁定",
                         prominent: false

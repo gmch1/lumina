@@ -16,23 +16,60 @@ struct HomeView: View {
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 32) {
-                    // Jellyfin-style top row: My Media (all configured libraries right at the top)
-                    myMediaShelf
+                    let queue = library.continueWatchingItems
+                    let resume = queue.first { !$0.isIncompleteDownload }
+                    let resumeID = resume?.id
+                    if let item = resume {
+                        mediaCard(item, featured: true)
+                            .id(item.id)
+                            .padding(.horizontal, 28)
+                    }
+                    let remaining = queue.filter { $0.id != resumeID }
+                    if !remaining.isEmpty {
+                        horizontalMediaShelf(title: "继续观看", items: remaining)
+                    }
 
-                    if !library.continueWatchingItems.isEmpty {
-                        horizontalMediaShelf(title: "继续观看", items: library.continueWatchingItems)
+                    if library.sources.count == 1, let source = library.sources.first {
+                        Button { onOpenSource(source) } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: source.kind.iconName)
+                                    .foregroundStyle(accent)
+                                    .font(.title2)
+                                Text(source.name)
+                                    .font(.headline)
+                                    .lineLimit(1)
+                                Text(source.kind.shortBadge)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(library.items(for: source.id).count) 项")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(16)
+                            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
+                        .pointingHandCursor()
+                        .padding(.horizontal, 28)
+                    } else {
+                        myMediaShelf
                     }
 
                     if !library.seriesGroups.isEmpty {
                         horizontalSeriesShelf(title: "剧集", groups: library.seriesGroups)
                     }
 
-                    if !library.movieItems.isEmpty {
-                        horizontalMediaShelf(title: "电影", items: library.movieItems)
+                    let movies = library.movieItems
+                    let featuredMovie = resume?.mediaKind == .episode ? nil : resumeID
+                    if movies.count > (featuredMovie == nil ? 0 : 1) {
+                        horizontalMediaShelf(title: "电影", items: movies, excluding: featuredMovie)
                     }
 
-                    if !library.recentlyAddedItems.isEmpty {
-                        horizontalMediaShelf(title: "最近添加", items: Array(library.recentlyAddedItems.prefix(16)))
+                    let recent = library.recentlyAddedItems.prefix(17).filter { $0.id != resumeID }
+                    if !recent.isEmpty {
+                        horizontalMediaShelf(title: "最近添加", items: Array(recent.prefix(16)))
                     }
 
                     if !library.homeMediaItems.isEmpty {
@@ -46,17 +83,28 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - My Media (Top-of-Home Library Shelf)
+    private var accent: Color { LuminaUI.accent(isPrivate: library.isPrivateMode) }
+
+    private func mediaCard(_ item: MediaItem, featured: Bool = false) -> some View {
+        MediaCardView(
+            item: item,
+            onPlay: { onPlay(item, false) },
+            onInspect: { onInspect(item) },
+            onPlayFromStart: { onPlay(item, true) },
+            onToggleWatched: { library.toggleWatched(item: item) },
+            featured: featured
+        )
+    }
 
     private var myMediaShelf: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("我的媒体")
+                Text("媒体库")
                     .font(LuminaUI.Font.sectionTitle)
                     .foregroundStyle(.white.opacity(0.95))
                 Text("\(library.sources.count)")
                     .font(.callout.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.4))
+                    .foregroundStyle(.white.opacity(0.65))
                 Spacer()
             }
             .padding(.horizontal, 28)
@@ -81,15 +129,15 @@ struct HomeView: View {
 
     // MARK: - Horizontal Shelves
 
-    private func horizontalMediaShelf(title: String, items: [MediaItem]) -> some View {
+    private func horizontalMediaShelf(title: String, items: [MediaItem], excluding: UUID? = nil) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(title)
                     .font(LuminaUI.Font.sectionTitle)
                     .foregroundStyle(.white.opacity(0.95))
-                Text("\(items.count)")
+                Text("\(items.count - (excluding == nil ? 0 : 1))")
                     .font(.callout.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.4))
+                    .foregroundStyle(.white.opacity(0.65))
                 Spacer()
             }
             .padding(.horizontal, 28)
@@ -97,14 +145,9 @@ struct HomeView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 18) {
                     ForEach(items) { item in
-                        MediaCardView(
-                            item: item,
-                            onPlay: { onPlay(item, false) },
-                            onInspect: { onInspect(item) },
-                            onPlayFromStart: { onPlay(item, true) },
-                            onToggleWatched: { library.toggleWatched(item: item) }
-                        )
-                        .frame(width: 280)
+                        if item.id != excluding {
+                            mediaCard(item).frame(width: 280)
+                        }
                     }
                 }
                 .padding(.horizontal, 28)
@@ -121,7 +164,7 @@ struct HomeView: View {
                     .foregroundStyle(.white.opacity(0.95))
                 Text("\(groups.count)")
                     .font(.callout.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.4))
+                    .foregroundStyle(.white.opacity(0.65))
                 Spacer()
             }
             .padding(.horizontal, 28)
@@ -150,7 +193,7 @@ struct HomeView: View {
                     .foregroundStyle(.white.opacity(0.95))
                 Text("\(library.homeMediaItems.count)")
                     .font(.callout.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.4))
+                    .foregroundStyle(.white.opacity(0.65))
                 Spacer()
             }
             .padding(.horizontal, 28)
@@ -214,8 +257,8 @@ struct HomeView: View {
                 Text(library.isPrivateMode ? "隐私空间" : "Lumina")
                     .font(LuminaUI.Font.heroTitle)
                 Text(library.isPrivateMode
-                     ? "添加独立加密的隐私媒体库"
-                     : "添加本地或 NAS 媒体库开始观影")
+                     ? "在这里添加的媒体库只在解锁后显示。"
+                     : "选择 Mac、外接硬盘或 NAS 上的文件夹，开始整理影片和照片。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -231,7 +274,7 @@ struct HomeView: View {
                 .foregroundStyle(.black)
                 .padding(.horizontal, 24)
                 .padding(.vertical, 12)
-                .background(.white, in: Capsule())
+                .background(accent, in: Capsule())
             }
             .buttonStyle(.plain)
             .pointingHandCursor()

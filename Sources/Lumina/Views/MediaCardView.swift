@@ -134,13 +134,69 @@ struct MediaCardView: View {
     var onPlayFromStart: (() -> Void)? = nil
     var onToggleWatched: (() -> Void)? = nil
     var onDelete: (() -> Void)? = nil
+    var featured = false
 
     @State private var isHovered = false
     @State private var confirmPlayIncomplete = false
     @State private var pendingPlayFromStart = false
     @State private var showCast = false
 
-    var body: some View {
+    private var accent: Color { LuminaUI.accent(isPrivate: library.isPrivateMode) }
+
+    private var resumeBanner: some View {
+        ZStack(alignment: .leading) {
+            LuminaUI.canvas
+            LocalThumbnailImage(path: item.thumbnailPath)
+                .frame(maxWidth: .infinity)
+                .mask(LinearGradient(colors: [.clear, .white], startPoint: .leading, endPoint: .trailing))
+            LinearGradient(colors: [LuminaUI.canvas.opacity(0.96), LuminaUI.canvas.opacity(0.72), .clear],
+                           startPoint: .leading, endPoint: .trailing)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Label("上次播放", systemImage: "play.circle.fill")
+                        .foregroundStyle(accent)
+                    if let code = item.displayEpisodeCode { Text(code) }
+                    if let minutes = Int(exactly: ceil((item.duration - item.playbackPosition) / 60)), minutes > 0 {
+                        Text("还剩 \(minutes) 分钟")
+                    }
+                }
+                .font(.callout.weight(.medium))
+                Text(item.title)
+                    .font(.system(size: 28, weight: .bold))
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .help(item.title)
+                if item.progress > 0 {
+                    ProgressView(value: item.progress)
+                        .tint(accent)
+                        .frame(maxWidth: 260)
+                }
+                HStack(spacing: 12) {
+                    Button { onPlay() } label: {
+                        Label("继续播放", systemImage: "play.fill")
+                            .foregroundStyle(LuminaUI.canvas)
+                            .padding(.horizontal, 18).frame(height: 36)
+                            .background(accent, in: Capsule())
+                    }
+                    Button { onInspect() } label: {
+                        Text("查看详情")
+                            .padding(.horizontal, 16).frame(height: 36)
+                            .background(.white.opacity(0.13), in: Capsule())
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.body.weight(.semibold))
+                .pointingHandCursor()
+            }
+            .padding(26)
+            .frame(maxWidth: 540, alignment: .leading)
+        }
+        .frame(height: 230)
+        .clipShape(RoundedRectangle(cornerRadius: 20))
+        .overlay(RoundedRectangle(cornerRadius: 20).stroke(.white.opacity(0.1)))
+    }
+
+    private var tile: some View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .bottomLeading) {
                 LocalThumbnailImage(path: item.thumbnailPath)
@@ -241,7 +297,7 @@ struct MediaCardView: View {
                         ZStack(alignment: .leading) {
                             Capsule().fill(.white.opacity(0.28))
                             Capsule()
-                                .fill(.white)
+                                .fill(LuminaUI.accent(isPrivate: library.isPrivateMode))
                                 .frame(width: max(8, geo.size.width * item.progress))
                         }
                     }
@@ -298,6 +354,12 @@ struct MediaCardView: View {
         }
         .onTapGesture {
             triggerPlay(fromStart: false)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if featured { resumeBanner } else { tile }
         }
         .sheet(isPresented: $showCast) {
             DLNACastView(item: item, position: item.isInProgress ? item.playbackPosition : 0)

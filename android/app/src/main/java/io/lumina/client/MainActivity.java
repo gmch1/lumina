@@ -1,6 +1,7 @@
 package io.lumina.client;
 
 import android.app.*;
+import com.google.zxing.integration.android.IntentIntegrator;
 import android.os.*;
 import android.text.*;
 import android.view.*;
@@ -22,6 +23,50 @@ public final class MainActivity extends Activity {
     private final Set<Dialog> overlays = new HashSet<>();
     private Offline offline;
     private int attempt;
+    private Nearby nearby;
+    private LinearLayout devices;
+    private EditText connectionAddress;
+    private TextView connectionMessage;
+    private final Handler reconnect = new Handler(Looper.getMainLooper());
+    private int retryDelay = 2;
+
+    private void discover() {
+        if (started && server == null && devices != null && nearby == null) {
+            nearby = new Nearby(this, devices, address -> {
+                connectionAddress.setText(address);
+                connect(address,connectionMessage);
+            });
+            nearby.start();
+        }
+    }
+
+    private void stopDiscovery() {
+        if (nearby != null) nearby.stop();
+        nearby = null;
+    }
+
+    private void retry(int token, Runnable action) {
+        if (!started || token != attempt) return;
+        reconnect.removeCallbacksAndMessages(null);
+        reconnect.postDelayed(() -> {
+            if (started && token == attempt && playback == null) action.run();
+        }, retryDelay * 1000L);
+        retryDelay = Math.min(30, retryDelay * 2);
+    }
+
+    @Override protected void onActivityResult(int code, int result, android.content.Intent data) {
+        var scan = IntentIntegrator.parseActivityResult(code,result,data);
+        if (scan == null) { super.onActivityResult(code,result,data); return; }
+        if (scan.getContents() == null || connectionAddress == null || server != null) return;
+        try {
+            var target = new Server(scan.getContents());
+            connectionAddress.setText(target.base);
+            connectionMessage.setText("请核对 Mac 地址，再点连接媒体库");
+            target.close();
+        } catch (IllegalArgumentException e) {
+            connectionMessage.setText("请扫描 Lumina 网页服务的局域网地址二维码");
+        }
+    }
     private int category;
     private String query = "";
     private final List<Film> visible = new ArrayList<>();
@@ -68,6 +113,8 @@ public final class MainActivity extends Activity {
 
     private void connectPage(String saved, boolean auto) {
         attempt++;
+        stopDiscovery();
+        retryDelay = 2;
         if (server != null) server.close();
         server = null;
         selected = null;
@@ -85,17 +132,18 @@ public final class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         LinearLayout card = ui.stack(true);
-        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setGravity(Gravity.TOP);
         int pad = ui.dp(24);
         card.setPadding(pad,pad,pad,pad);
-        scroll.setBackground(ui.fade(android.graphics.drawable.GradientDrawable.Orientation.TL_BR,0xff123338,BG));
+        scroll.setBackground(ui.fade(android.graphics.drawable.GradientDrawable.Orientation.TL_BR,0xff10292f,BG));
         var brand = ui.stack(false);
         brand.addView(ui.brand(),ui.dp(38),ui.dp(38));
         brand.addView(ui.label("  Lumina",24,TEXT));
-        card.addView(brand,FULL,ui.dp(92));
-        card.addView(ui.label("连接你的 Mac", 31, TEXT), FULL, ui.dp(66));
-        TextView help = ui.label("在 Mac 的 Lumina 中开启「局域网远程访问」，连接同一个 Wi-Fi，输入显示的地址。", 15, DIM);
+        card.addView(brand,FULL,ui.dp(70));
+        card.addView(ui.label("连接 Mac", 28, TEXT), FULL, ui.dp(66));
+        TextView help = ui.label("让两台设备接入同一局域网，在 Mac 上打开 Lumina → 设置 → 网页服务，开启服务后扫码或输入地址。", 15, DIM);
         help.setMaxLines(5);
+        help.setLineSpacing(ui.dp(4),1);
         help.setPadding(0,0,0,pad);
         card.addView(help);
         EditText address = ui.input("例如 192.168.1.10:8096");
@@ -104,15 +152,37 @@ public final class MainActivity extends Activity {
         address.setText(saved);
         address.setSelectAllOnFocus(true);
         card.addView(address, FULL, WRAP);
-        TextView message = ui.label("默认端口 8096  ·  仅在可信家庭网络使用", 13, DIM);
+        TextView message = ui.label("默认端口 8096，请在可信网络中连接", 13, DIM);
         message.setMaxLines(4);
         message.setPadding(0,ui.dp(12),0,ui.dp(18));
         card.addView(message);
+        connectionAddress = address;
+        connectionMessage = message;
+        address.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) {}
+            public void afterTextChanged(Editable s) {
+                attempt++;
+                retryDelay = 2;
+                reconnect.removeCallbacksAndMessages(null);
+                message.setText("请在可信网络中连接");
+            }
+        });
         TextView connect = ui.button("连接媒体库", true, () -> {
             message.setText("正在连接…");
             connect(address.getText().toString(), message);
         });
-        card.addView(connect, FULL, WRAP);
+        var actions = ui.stack(false);
+        var manual = new LinearLayout.LayoutParams(0, WRAP, 1);
+        manual.setMarginEnd(ui.dp(10));
+        actions.addView(connect,manual);
+        actions.addView(ui.button("扫码连接", false, () -> {
+            attempt++;
+            new IntentIntegrator(this).setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+                    .setPrompt("扫描 Lumina 网页服务二维码").setBeepEnabled(false)
+                    .setBarcodeImageEnabled(false).initiateScan();
+        }),new LinearLayout.LayoutParams(0, WRAP, 1));
+        card.addView(actions,FULL,WRAP);
         var gapParams = new LinearLayout.LayoutParams(FULL, WRAP);
         gapParams.topMargin = ui.dp(10);
         card.addView(ui.button("离线视频",false,offline::show), gapParams);
@@ -126,6 +196,10 @@ public final class MainActivity extends Activity {
                 connectPage("", false);
             }), forgetParams);
         }
+
+        devices = ui.stack(true);
+        card.addView(devices,FULL,WRAP);
+        discover();
         scroll.addView(card);
         var frame = new FrameLayout(this) {
             @Override protected void onMeasure(int w, int h) {
@@ -154,6 +228,11 @@ public final class MainActivity extends Activity {
                     if (token != attempt || playback != null) { next.close(); return; }
                     if (server != null) server.close();
                     install.run();
+                    stopDiscovery();
+                    devices = null;
+                    connectionMessage = null;
+                    connectionAddress = null;
+                    retryDelay = 2;
                     server = next;
                     selected = null;
                     getSharedPreferences("connection",MODE_PRIVATE).edit().putString("server", server.base).apply();
@@ -167,7 +246,14 @@ public final class MainActivity extends Activity {
                             error instanceof java.net.SocketTimeoutException ? "连接超时，请检查 Wi-Fi 和 Mac 防火墙" :
                             "连接失败，请检查 Mac 地址、网页服务和 Wi-Fi";
                     android.util.Log.w("Lumina", "Library request failed: " + error.getClass().getSimpleName());
-                    if (server == null) message.setText(reason);
+                    if (server == null) {
+                        message.setText(reason);
+                        if (error instanceof java.io.IOException && !(error instanceof Server.Failure)
+                                && address.equals(connectionAddress.getText().toString())) {
+                            message.setText(reason + "，" + retryDelay + " 秒后重试");
+                            retry(token, () -> connect(address,message));
+                        }
+                    }
                     else toast(reason);
                 });
             }
@@ -228,11 +314,14 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (token != attempt || server != current || playback != null) return;
                     install.run();
+                    retryDelay = 2;
                     render(windowMode());
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> {
-                    if (token == attempt) toast("刷新失败，请检查连接");
+                    if (token != attempt || !started) return;
+                    if (retryDelay == 2) toast("刷新失败，正在尝试重连");
+                    if (!current.privateSpace) retry(token,this::refresh);
                 });
             }
         });
@@ -271,6 +360,8 @@ public final class MainActivity extends Activity {
         LinearLayout header = ui.stack(false);
         header.addView(ui.brand(),ui.dp(28),ui.dp(28));
         header.addView(ui.label(server.privateSpace ? "  隐私空间" : "  Lumina", 23, TEXT), flex());
+        if (server.canCast) header.addView(ui.icon(R.drawable.ic_cast,"投屏遥控器",
+                () -> new Cast(this,null,0,()->{}).show()));
         if (!server.privateSpace) header.addView(ui.icon(R.drawable.ic_download,"离线视频",offline::show));
         if (server.privateSpace) header.addView(ui.button("锁定",true,privacy::lock));
         header.addView(ui.icon(R.drawable.ic_refresh,"刷新",() -> {
@@ -353,11 +444,13 @@ public final class MainActivity extends Activity {
         grid.setAdapter(new Covers());
         grid.setOnItemClickListener((parent,v,i,id) -> {
             selected = visible.get(i);
-            if (details == null) play(selected);
+            if (grouped(selected)) Episodes.show(this,selected,this::play);
+            else if (details == null) play(selected);
             else { showSelection(); ((Covers)grid.getAdapter()).notifyDataSetChanged(); }
         });
         grid.setOnItemLongClickListener((parent,v,i,id) -> {
-            actions(visible.get(i));
+            if (grouped(visible.get(i))) Episodes.show(this,visible.get(i),this::play);
+            else actions(visible.get(i));
             return true;
         });
         body.addView(grid,fill());
@@ -436,6 +529,10 @@ public final class MainActivity extends Activity {
                 }).create());
     }
 
+    private boolean grouped(Film item) {
+        return (category == 0 || category == 3) && query.trim().isEmpty() && item.episodes.size()>1;
+    }
+
     private void filter(boolean reset) {
         String location = server.name;
         if (!sourceId.isEmpty()) {
@@ -454,6 +551,7 @@ public final class MainActivity extends Activity {
         visible.clear();
         for (Film f : category == 1 ? server.resume : server.films) {
             if (!sourceId.isEmpty() && !sourceId.equals(f.sourceId)) continue;
+            if (grouped(f) && f.episodes.get(0) != f) continue;
             boolean include = switch (category) {
                 case 2 -> f.kind.equals("movie");
                 case 3 -> f.kind.equals("episode");
@@ -469,38 +567,51 @@ public final class MainActivity extends Activity {
             case 3 -> visible.sort(Comparator.comparing(f -> f.watched));
         }
         resumeSlot.removeAllViews();
+        int resultCount = visible.size();
         if (layout != 2 && sourceId.isEmpty() && key.isEmpty() && category == 0 && !server.resume.isEmpty()
                 && root.getHeight() >= ui.dp(660)) {
-            var film = server.resume.get(0);
-            var card = ui.stack(false);
-            card.setPadding(ui.dp(12),ui.dp(12),ui.dp(10),ui.dp(12));
-            var fade = ui.fade(android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,0xff1c363e,0xff12232d);
-            fade.setCornerRadius(ui.dp(18));
-            card.setBackground(fade);
-            var image = ui.image();
-            server.cover(film,image);
-            card.addView(image,ui.dp(100),ui.dp(68));
-            var info = ui.stack(true);
-            info.setPadding(ui.dp(12),0,0,0);
-            info.addView(ui.label("继续观看  ·  "+time(film.position),12,ACCENT));
-            info.addView(ui.label(film.title,16,TEXT),FULL,ui.dp(32));
-            card.addView(info,flex());
-            var arrow = ui.icon(R.drawable.ic_play,"继续播放",() -> play(film));
-            arrow.setColorFilter(ACCENT);
-            card.addView(arrow);
-            card.setOnClickListener(v -> play(film));
-            var params = new LinearLayout.LayoutParams(FULL,WRAP);
-            params.topMargin = ui.dp(12);
-            resumeSlot.addView(card,params);
+            var film = server.resume.stream().filter(f -> !f.downloading).findFirst().orElse(null);
+            if (film != null) {
+                showResume(film);
+                if (!grouped(film)) visible.remove(film);
+            }
         }
         if (!visible.contains(selected)) selected = visible.isEmpty() ? null : visible.get(0);
         boolean photos = category == 5 || visible.stream().anyMatch(f -> f.photo);
-        String summary = visible.isEmpty() ? (photos ? "暂无匹配的照片" : "暂无匹配的视频")
-                : visible.size() + (photos ? " 项媒体" : " 部视频");
+        String summary = resultCount == 0 ? (photos ? "暂无匹配的照片" : "暂无匹配的视频")
+                : resultCount + (photos ? " 项媒体" : " 部视频");
         count.setText(location + "   /   " + summary);
         ((Covers)grid.getAdapter()).notifyDataSetChanged();
         if (reset) grid.setSelection(0);
         showSelection();
+    }
+
+    private void showResume(Film film) {
+        var card = ui.stack(false);
+        card.setPadding(ui.dp(12),ui.dp(12),ui.dp(10),ui.dp(12));
+        var fade = ui.fade(android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,0xff1c363e,0xff12232d);
+        fade.setCornerRadius(ui.dp(18));
+        card.setBackground(fade);
+        var image = ui.image();
+        server.cover(film,image);
+        image.setBackground(ui.box(BG,10));
+        image.setClipToOutline(true);
+        card.addView(image,ui.dp(104),ui.dp(64));
+        var info = ui.stack(true);
+        info.setPadding(ui.dp(12),0,0,0);
+        String remaining = film.duration > film.position ? "还剩 " + time(film.duration-film.position) : "已看 " + time(film.position);
+        info.addView(ui.label("上次播放  ·  "+remaining,12,ACCENT));
+        info.addView(ui.label(film.title,16,TEXT),FULL,ui.dp(32));
+        card.addView(info,flex());
+        var arrow = ui.icon(R.drawable.ic_play,"继续播放",() -> play(film));
+        arrow.setColorFilter(BG);
+        arrow.setBackground(ui.box(ACCENT,24));
+        card.addView(arrow,ui.dp(44),ui.dp(44));
+        card.setOnClickListener(v -> play(film));
+        card.setOnLongClickListener(v -> { actions(film); return true; });
+        var params = new LinearLayout.LayoutParams(FULL,WRAP);
+        params.topMargin = ui.dp(12);
+        resumeSlot.addView(card,params);
     }
 
     private void showSelection() {
@@ -517,6 +628,12 @@ public final class MainActivity extends Activity {
         details.addView(title);
         details.addView(ui.label(f.source,14,ACCENT));
         details.addView(ui.label(f.details,14,DIM),FULL,ui.dp(54));
+        if (grouped(f)) {
+            title.setText(Episodes.name(f));
+            details.addView(ui.button("选集 · 共 "+f.episodes.size()+" 集",true,
+                    ()->Episodes.show(this,f,this::play)),FULL,WRAP);
+            return;
+        }
         if (f.downloading) { details.addView(ui.label("下载未完成",14,DIM)); return; }
         if (f.photo) {
             details.addView(ui.button("查看照片",true,() -> play(f)),FULL,WRAP);
@@ -574,7 +691,8 @@ public final class MainActivity extends Activity {
             addView(poster,FULL,ui.dp(90));
             var line = ui.stack(false);
             var text = ui.stack(true);
-            text.addView(title,FULL,ui.dp(28));
+            title.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL));
+            text.addView(title,FULL,ui.dp(30));
             text.addView(meta,FULL,ui.dp(18));
             line.addView(text,flex());
             more = ui.icon(R.drawable.ic_more,"影片操作",() -> actions(film));
@@ -594,7 +712,7 @@ public final class MainActivity extends Activity {
             }
             server.cover(f,image);
             boolean chosen = details != null && selected == f;
-            title.setText(f.title);
+            title.setText(grouped(f)?Episodes.name(f):f.title);
             title.setTextColor(chosen ? ACCENT : TEXT);
             if (chosen) {
                 var border = ui.box(0,12);
@@ -603,11 +721,14 @@ public final class MainActivity extends Activity {
             } else poster.setForeground(null);
             String tag = f.downloading ? "下载中" : f.watched ? "已看" :
                     f.duration > 0 ? time(f.duration) : "";
+            if (grouped(f)) tag=f.episodes.size()+" 集";
+            boolean watched = f.watched && !grouped(f) && !f.downloading;
+            badge.setTextColor(watched ? ACCENT : TEXT);
             badge.setText(tag);
             badge.setVisibility(tag.isEmpty() ? GONE : VISIBLE);
-            progress.setVisibility(f.duration > 0 && f.position > 0 ? VISIBLE : GONE);
+            progress.setVisibility(!watched && !grouped(f) && f.duration > 0 && f.position > 0 ? VISIBLE : GONE);
             progress.setProgress(f.duration > 0 ? (int)(100.0*f.position/f.duration) : 0);
-            more.setVisibility(f.photo ? GONE : VISIBLE);
+            more.setVisibility(f.photo || grouped(f) ? GONE : VISIBLE);
             meta.setText(f.cardInfo.isEmpty() ? f.source : f.cardInfo);
         }
     }
@@ -648,6 +769,8 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed() { back(); }
     @Override protected void onStop() {
         started = false;
+        stopDiscovery();
+        reconnect.removeCallbacksAndMessages(null);
         privacy.lock();
         offline.cancel();
         if (playback != null) playback.suspend();
@@ -658,6 +781,12 @@ public final class MainActivity extends Activity {
         super.onStart();
         started = true;
         if (playback != null) playback.restore();
+        else if (server != null) refresh();
+        else {
+            discover();
+            if (connectionAddress != null && retryDelay > 2)
+                connect(connectionAddress.getText().toString(),connectionMessage);
+        }
     }
     @Override protected void onDestroy() {
         attempt++;

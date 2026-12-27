@@ -15,6 +15,9 @@ function NavIcon({ home = false }) {
 }
 export function Shell({
   token,
+  idleMinutes,
+  updateIdle,
+  offline,
   info,
   api,
   lib,
@@ -39,11 +42,11 @@ export function Shell({
   const searchBox = useRef(null)
   const busy = consoleState.data.tasks?.find((t) => t.isActive)
   async function clearHistory() {
-    if (!confirm('确定清理当前空间的全部观看进度？')) return
+    if (!confirm('确定清空当前空间的全部观看进度？')) return
     try {
       await api.request('/clear-progress', {})
       reload()
-      toast('观看进度已清理')
+      toast('观看进度已清空')
     } catch (e) {
       toast(e.message, true)
     }
@@ -134,7 +137,7 @@ export function Shell({
               actions.job('/scrape')
             }}
           >
-            全部刮削
+            更新媒体信息
           </button>
           <button
             onClick={() => {
@@ -145,9 +148,21 @@ export function Shell({
             管理媒体库
           </button>
         </div>
+        {token && (
+          <label className="nav-item">
+            闲置后自动锁定
+            <select className="hud-select" value={idleMinutes} onChange={(e) => updateIdle(+e.target.value)}>
+              {[1, 5, 15].map((n) => (
+                <option key={n} value={n}>
+                  {n} 分钟
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <div className="sidebar-footer">
           <button className="clear-priv-btn" id="clearPrivProgressBtn" onClick={clearHistory}>
-            {token ? '清理隐私进度' : '清理观看进度'}
+            {token ? '清空隐私观看进度' : '清空观看进度'}
           </button>
         </div>
       </aside>
@@ -201,7 +216,8 @@ export function Shell({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               type="search"
-              placeholder="搜索影片、剧集、文件名..."
+              placeholder="搜索媒体"
+              aria-label="搜索影片、剧集或文件名"
             />
             <button
               id="searchClearBtn"
@@ -259,7 +275,7 @@ export function Shell({
               <rect x="3" y="11" width="18" height="11" rx="2" />
               <path d="M7 11V7a5 5 0 0 1 9.9-1" />
             </svg>
-            <span>锁定退出</span>
+            <span>锁定</span>
           </button>
           <button
             className="cast-status-pill"
@@ -317,7 +333,7 @@ export function Shell({
             className="icon-btn"
             id="scrapeBtn"
             onClick={() => actions.job('/scrape')}
-            title="一键刮削（提取全部封面与媒体信息）"
+            title="更新媒体信息"
           >
             <svg
               width="15"
@@ -369,9 +385,14 @@ export function Shell({
               <line x1="12" y1="5" x2="12" y2="19" />
               <line x1="5" y1="12" x2="19" y2="12" />
             </svg>
-            <span id="addSourceTopLabel">{token ? '添加隐私库' : '添加媒体库'}</span>
+            <span id="addSourceTopLabel">{token ? '添加隐私媒体库' : '添加媒体库'}</span>
           </button>
         </header>
+        {offline && (
+          <button className="reconnect" onClick={reload}>
+            Mac 连接中断，正在重连 · 立即重试
+          </button>
+        )}
         {children}
         <nav className="mobile-nav" id="mobileNav">
           <button

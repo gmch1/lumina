@@ -20,6 +20,7 @@ export function hydrateLibrary(raw) {
 
   return {
     ...raw,
+    sources: raw.sources || [],
     allItems,
     byId,
     bySource,

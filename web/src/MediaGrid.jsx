@@ -84,13 +84,15 @@ export default function MediaGrid({ items, actions, children }) {
             <button disabled={busy || !videos.length} onClick={() => mark(false)}>
               标为未看
             </button>
-            <button
-              className="danger"
-              disabled={busy || !chosen.length}
-              onClick={() => actions.remove(chosen)}
-            >
-              删除…
-            </button>
+            {actions.remove && (
+              <button
+                className="danger"
+                disabled={busy || !chosen.length}
+                onClick={() => actions.remove(chosen)}
+              >
+                删除…
+              </button>
+            )}
           </>
         ) : (
           <>

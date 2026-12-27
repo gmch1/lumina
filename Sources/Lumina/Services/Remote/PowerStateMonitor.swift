@@ -1,8 +1,9 @@
 import Foundation
 import AppKit
 import IOKit.ps
+import OSLog
 
-/// Monitors macOS AC vs. Battery power, Low Power Mode, and lid-close / system sleep & wake events.
+/// Monitors macOS AC vs. Battery power, Low Power Mode, and system sleep & wake events.
 /// Ensures Lumina never blocks MacBook sleep on battery, never heats up in a bag when the lid closes,
 /// and stops active transcoders & background work immediately when entering sleep.
 @MainActor
@@ -13,6 +14,7 @@ final class PowerStateMonitor: ObservableObject {
     @Published private(set) var isLowPowerMode: Bool
     @Published private(set) var isSystemSleeping: Bool = false
 
+    private let log = Logger(subsystem: "com.lumina.videoplayer", category: "Power")
     private var powerRunLoopSource: CFRunLoopSource?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
@@ -91,15 +93,14 @@ final class PowerStateMonitor: ObservableObject {
             }
         }
 
-        // 3. Lid-close / System Sleep notification -> immediately stop transcoders & release sleep assertion
+        // These observers run on the main queue. Handle the pair in delivery order:
+        // a docked Mac can wake immediately after a sleep transition.
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleSystemWillSleep()
-            }
+            MainActor.assumeIsolated { self?.handleSystemWillSleep() }
         }
 
         // 4. System Wake notification -> refresh LAN IPv4 & resume server cleanly if enabled
@@ -108,9 +109,7 @@ final class PowerStateMonitor: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleSystemDidWake()
-            }
+            MainActor.assumeIsolated { self?.handleSystemDidWake() }
         }
     }
 
@@ -130,6 +129,8 @@ final class PowerStateMonitor: ObservableObject {
     }
 
     private func handleSystemWillSleep() {
+        guard !isSystemSleeping else { return }
+        log.info("System sleep: pausing LAN services, AC=\(self.isOnACPower), lowPower=\(self.isLowPowerMode)")
         isSystemSleeping = true
         BackgroundTaskCenter.shared.handleSystemWillSleep()
         SeekThumbnailService.shared.suspendAllActivity()
@@ -138,9 +139,11 @@ final class PowerStateMonitor: ObservableObject {
     }
 
     private func handleSystemDidWake() {
+        guard isSystemSleeping else { return }
         isSystemSleeping = false
         isOnACPower = Self.queryIsOnACPower()
         isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        log.info("System wake: restoring LAN services, AC=\(self.isOnACPower), lowPower=\(self.isLowPowerMode)")
         RemoteWebServer.shared.handleSystemDidWake()
     }
 }

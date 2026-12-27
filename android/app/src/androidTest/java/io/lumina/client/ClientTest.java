@@ -35,12 +35,47 @@ public class ClientTest {
         throw new AssertionError("Connect test device to Wi-Fi");
     }
 
+    // The fixture has no audio. Exercise Media3's explicit audio override across
+    // player recreation without relying on a particular device's decoder.
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
+    private static void verifyPlayerRestore(MainActivity activity) {
+        try {
+            var dialogField = MainActivity.class.getDeclaredField("playback");
+            dialogField.setAccessible(true);
+            Playback dialog = (Playback)dialogField.get(activity);
+            var field = Playback.class.getDeclaredField("player");
+            field.setAccessible(true);
+            var before = (androidx.media3.common.Player)field.get(dialog);
+            var group = new androidx.media3.common.TrackGroup(
+                    new androidx.media3.common.Format.Builder().setSampleMimeType("audio/mp4a-latm").build());
+            var choice = new androidx.media3.common.TrackSelectionOverride(group,0);
+            before.setVolume(.35f);
+            before.setTrackSelectionParameters(before.getTrackSelectionParameters().buildUpon()
+                    .setOverrideForType(choice).build());
+            dialog.suspend();
+            dialog.restore();
+            var after = (androidx.media3.common.Player)field.get(dialog);
+            assertNotSame(before,after);
+            assertEquals(.35f,after.getVolume(),.001f);
+            assertEquals(choice,after.getTrackSelectionParameters().overrides.get(group));
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     @Test public void browsePlayAndSync() throws Exception {
         var inst = InstrumentationRegistry.getInstrumentation();
         var prefs = inst.getTargetContext().getSharedPreferences("connection",0);
         String previous = prefs.getString("server",null);
         prefs.edit().remove("server").commit();
         String id = "AABBCCDD-0102-0304-0506-010203040506";
+        var episodes = new StringBuilder();
+        for (int n=1;n<=2;n++) {
+            episodes.append(",").append(new JSONObject().put("sourceId","s1")
+                    .put("id",id.substring(0,id.length()-1)+n).put("title","第"+n+"集")
+                    .put("seriesName","季节").put("seriesKey","seasons").put("seasonNumber",n)
+                    .put("episodeNumber",1).put("mediaKind","episode").put("fingerprint","v2").put("duration",12));
+        }
         BlockingQueue<RecordedRequest> saves = new LinkedBlockingQueue<>();
         CountDownLatch subtitles = new CountDownLatch(1);
         CountDownLatch streamed = new CountDownLatch(1);
@@ -55,9 +90,9 @@ public class ClientTest {
                     if (path.equals("/api/info")) return res.setBody("{\"name\":\"Lumina\",\"hostName\":\"Studio\",\"castEnabled\":true}");
                     if (path.equals("/api/library")) return res.setBody("{\"sources\":[{\"id\":\"s1\",\"name\":\"客厅\"},{\"id\":\"s2\",\"name\":\"书房\"}]," +
                         "\"allItems\":[{\"sourceId\":\"s1\",\"id\":\"" + id +
-                        "\",\"fingerprint\":\"v1\",\"title\":\"旅程\",\"duration\":12,\"mediaKind\":\"movie\"}]}");
-                    if (path.equals("/api/direct/" + id + ".mp4")) {
-                        streamed.countDown();
+                        "\",\"fingerprint\":\"v1\",\"title\":\"旅程\",\"duration\":12,\"mediaKind\":\"movie\"}"+episodes+"]}");
+                    if (path.startsWith("/api/direct/")) {
+                        if(path.contains(id)) streamed.countDown();
                         return res.setHeader("Content-Type","video/mp4").setBody(video.clone());
                     }
                     if (path.startsWith("/api/transcode/" + id + ".mp4?")) {
@@ -82,7 +117,19 @@ public class ClientTest {
             server.start(addr,0);
             String endpoint = "http://" + addr.getHostAddress() + ":" + server.getPort();
             try (var scene = ActivityScenario.launch(MainActivity.class)) {
-                onView(isAssignableFrom(EditText.class)).perform(replaceText(endpoint),closeSoftKeyboard());
+                // Exercise scan results without capturing real camera images.
+                scene.onActivity(a -> {
+                    var result = new android.content.Intent().putExtra("SCAN_RESULT",endpoint);
+                    a.onActivityResult(com.google.zxing.integration.android.IntentIntegrator.REQUEST_CODE,
+                            android.app.Activity.RESULT_OK,result);
+                });
+                onView(isAssignableFrom(EditText.class)).check(matches(withText(endpoint)));
+                scene.onActivity(a -> {
+                    var result = new android.content.Intent().putExtra("SCAN_RESULT","http://example.org/");
+                    a.onActivityResult(com.google.zxing.integration.android.IntentIntegrator.REQUEST_CODE,
+                            android.app.Activity.RESULT_OK,result);
+                });
+                onView(isAssignableFrom(EditText.class)).check(matches(withText(endpoint)));
                 onView(withText("连接媒体库")).perform(click());
                 for (int i=0; i<80; i++) {
                     boolean[] loaded = {false};
@@ -97,6 +144,22 @@ public class ClientTest {
                 onView(withText("全部媒体库")).perform(click());
                 onView(withText("最近添加  ▾")).perform(click());
                 onView(withText("未看优先")).perform(click());
+                onView(withText("剧集")).perform(click());
+                onView(withText("季节")).check(matches(isDisplayed()));
+                androidx.test.espresso.Espresso.onData(org.hamcrest.Matchers.anything())
+                        .inAdapterView(isAssignableFrom(GridView.class)).atPosition(0).perform(click());
+                onView(withText("第 2 季")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
+                onView(withText("第2集")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
+                onView(withContentDescription("播放设置")).perform(click());
+                onView(withText("选集")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
+                onView(withText("第 1 季")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
+                onView(withText("第1集")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
+                scene.onActivity(ClientTest::verifyPlayerRestore);
+                onView(withContentDescription("返回")).perform(click());
+                onView(withContentDescription("投屏遥控器")).perform(click());
+                SystemClock.sleep(400);
+                onView(withText("当前没有投屏，请从影片发起")).check(matches(isDisplayed()));
+                onView(withText("关闭")).perform(click());
                 onView(withText("电影")).perform(click());
                 onView(isAssignableFrom(EditText.class)).perform(replaceText("missing"),closeSoftKeyboard());
                 onView(withText("Studio   /   暂无匹配的视频")).check(matches(isDisplayed()));
@@ -114,6 +177,9 @@ public class ClientTest {
                 onView(isAssignableFrom(android.view.TextureView.class)).perform(click());
                 SystemClock.sleep(android.view.ViewConfiguration.getDoubleTapTimeout()+150);
                 onView(withContentDescription("暂停")).perform(click());
+                onView(withContentDescription("播放设置")).perform(click());
+                onView(withText("锁定触摸")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
+                onView(withContentDescription("解除触摸锁定")).perform(click());
                 onView(withContentDescription("全屏")).perform(click());
                 SystemClock.sleep(900);
                 scene.onActivity(a -> assertEquals(android.content.res.Configuration.ORIENTATION_LANDSCAPE,

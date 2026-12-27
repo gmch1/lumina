@@ -32,7 +32,7 @@ struct MainContentView: View {
     private var backgroundCanvas: Color {
         library.isPrivateMode
             ? Color(red: 0.052, green: 0.045, blue: 0.088)
-            : Color(red: 0.047, green: 0.052, blue: 0.068)
+            : LuminaUI.canvas
     }
 
     var body: some View {
@@ -230,7 +230,7 @@ struct MainContentView: View {
                     if library.isPrivateMode {
                         Text("隐私空间")
                             .font(LuminaUI.Font.micro)
-                            .foregroundStyle(Color.indigo.opacity(0.95))
+                            .foregroundStyle(LuminaUI.lavender)
                     }
                 }
             }
@@ -246,24 +246,27 @@ struct MainContentView: View {
                         Image(systemName: src.kind.iconName)
                             .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
                             .foregroundStyle(sourceAccentColor(src.kind))
-                            .frame(width: 20)
-                        VStack(alignment: .leading, spacing: 1) {
+                            .frame(width: 30, height: 30)
+                            .background(sourceAccentColor(src.kind).opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                        VStack(alignment: .leading, spacing: 3) {
                             Text(src.name)
+                                .font(.body.weight(.medium))
                                 .lineLimit(1)
                             Text("\(src.contentType.label) · \(src.kind.shortBadge)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .padding(.vertical, 4)
                     .tag(SidebarDestination.source(src.id))
                     .contextMenu {
                         Button("刷新", systemImage: "arrow.clockwise") {
                             Task { await library.scanSource(src) }
                         }
-                        Button("一键刮削", systemImage: "sparkles") {
+                        Button("更新媒体信息", systemImage: "sparkles") {
                             library.scrapeSource(src, forceRefresh: false)
                         }
-                        Button("强制全部重刮", systemImage: "arrow.triangle.2.circlepath") {
+                        Button("重新生成全部封面和媒体信息", systemImage: "arrow.triangle.2.circlepath") {
                             library.forceRescrapeSource(src)
                         }
                         Button("编辑...", systemImage: "pencil") {
@@ -298,23 +301,41 @@ struct MainContentView: View {
         .listStyle(.sidebar)
         .luminaOverlayScrollbar()
         .safeAreaInset(edge: .bottom) {
-            if let banner = library.statusBanner {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(banner)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+            VStack(alignment: .leading, spacing: 4) {
+                sidebarSettings
+                if let banner = library.statusBanner {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(banner)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.ultraThinMaterial)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.ultraThinMaterial)
             }
         }
     }
 
-    // MARK: - Top Bar
+    private var sidebarSettings: some View {
+        Button {
+            settingsInitialTab = nil
+            showSettingsSheet = true
+        } label: {
+            Label("设置", systemImage: "gearshape")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .pointingHandCursor()
+        .help("设置 (⌘,)")
+        .keyboardShortcut(",", modifiers: .command)
+    }
 
     private var topBarView: some View {
         HStack(spacing: 12) {
@@ -364,7 +385,7 @@ struct MainContentView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField("搜索影片、剧集、文件名... (⌘F)", text: $searchText)
+                TextField("搜索媒体  ⌘F", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.callout)
                     .focused($isSearchFocused)
@@ -375,7 +396,7 @@ struct MainContentView: View {
                             isSearchFocused = false
                         }
                     }
-                    .frame(minWidth: 150, idealWidth: 205, maxWidth: 220)
+                    .frame(minWidth: 105, idealWidth: 175, maxWidth: 220)
                 if !searchText.isEmpty {
                     Button {
                         searchText = ""
@@ -414,7 +435,8 @@ struct MainContentView: View {
                         Image(systemName: "airplayvideo")
                             .font(.caption)
                             .foregroundStyle(dlnaHost.paused ? Color.orange : Color.green)
-                        Text("投屏中 · \(dlnaHost.activeDeviceName)")
+                        Text(dlnaHost.activeDeviceName)
+                            .frame(maxWidth: 90)
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
                     }
@@ -443,8 +465,8 @@ struct MainContentView: View {
                         Circle()
                             .fill(Color.green)
                             .frame(width: 6.5, height: 6.5)
-                        Text(verbatim: "网页端 :\(remoteServer.activePort)")
-                            .font(.caption.monospacedDigit().weight(.medium))
+                        Image(systemName: "qrcode")
+                            .accessibilityLabel("网页服务")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -459,7 +481,7 @@ struct MainContentView: View {
                         if let primary = remoteServer.lanAddresses.first {
                             let urlStr = primary.urlString(port: remoteServer.activePort)
                             LANQRCodeView(text: urlStr, size: 136)
-                            Text("手机 / 平板扫码打开")
+                            Text("用手机或平板扫码连接")
                                 .font(.callout.weight(.semibold))
                             Text(urlStr)
                                 .font(.caption.monospaced().weight(.medium))
@@ -515,8 +537,8 @@ struct MainContentView: View {
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
-                .help("一键清理隐私空间观看进度")
-                .confirmationDialog("一键清理隐私空间观看进度？", isPresented: $confirmQuickClearProgress) {
+                .help("清空隐私空间的观看进度")
+                .confirmationDialog("清空隐私空间的观看进度？", isPresented: $confirmQuickClearProgress) {
                     Button("立即清理全部观看进度与已看状态", role: .destructive) {
                         library.clearActivePlaybackHistory()
                     }
@@ -529,14 +551,14 @@ struct MainContentView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "lock.open.fill")
                             .font(.system(size: LuminaUI.Icon.xs, weight: .semibold))
-                        Text("锁定退出")
+                        Text("锁定")
                             .font(LuminaUI.Font.captionMedium)
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
                     .frame(height: LuminaUI.Control.topBarButton)
                     .background(Color.indigo.opacity(0.75), in: Capsule())
-                    .overlay(Capsule().stroke(Color.indigo.opacity(0.95), lineWidth: 0.8))
+                    .overlay(Capsule().stroke(LuminaUI.lavender, lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
@@ -591,55 +613,26 @@ struct MainContentView: View {
                     .environmentObject(library)
             }
 
-            Button {
-                settingsInitialTab = nil
-                showSettingsSheet = true
-            } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
-                    .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
-            }
-            .buttonStyle(.plain)
-            .pointingHandCursor()
-            .help("偏好设置 (⌘,)")
-            .keyboardShortcut(",", modifiers: .command)
-
-            Button {
-                library.scrapeAll(forceRefresh: false)
-            } label: {
-                Image(systemName: "sparkles")
-                    .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
-                    .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
-            }
-            .buttonStyle(.plain)
-            .pointingHandCursor()
-            .help("一键刮削（右键强制重刮）")
-            .disabled(library.sources.isEmpty || library.isScanning)
-            .contextMenu {
-                Button("增量刮削", systemImage: "sparkles") {
+            Menu {
+                Button("扫描全部媒体库", systemImage: "arrow.clockwise") { library.rescanAll() }
+                Divider()
+                Button("更新媒体信息", systemImage: "sparkles") {
                     library.scrapeAll(forceRefresh: false)
                 }
-                Button("强制全部重刮", systemImage: "arrow.triangle.2.circlepath") {
+                Button("重新生成全部封面和媒体信息", systemImage: "arrow.triangle.2.circlepath") {
                     library.scrapeAll(forceRefresh: true)
                 }
-            }
-
-            Button {
-                library.rescanAll()
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
                     .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
                     .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
             }
-            .buttonStyle(.plain)
-            .pointingHandCursor()
-            .help("刷新全部媒体库")
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("更新媒体库")
+            .help("扫描媒体库、更新封面和媒体信息")
             .disabled(library.sources.isEmpty || library.isScanning)
 
             Button {
@@ -648,13 +641,14 @@ struct MainContentView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "plus")
                         .font(.system(size: LuminaUI.Icon.xs, weight: .semibold))
-                    Text("添加媒体库")
-                        .font(LuminaUI.Font.callout)
+                    Text(library.isPrivateMode ? "添加隐私媒体库" : "添加媒体库")
+                        .font(.callout.weight(.semibold))
+                        .fixedSize()
                 }
                 .padding(.horizontal, 14)
                 .frame(height: LuminaUI.Control.topBarButton)
-                .background(.white.opacity(0.14), in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.7))
+                .foregroundStyle(LuminaUI.canvas)
+                .background(LuminaUI.accent(isPrivate: library.isPrivateMode), in: Capsule())
             }
             .buttonStyle(.plain)
             .pointingHandCursor()

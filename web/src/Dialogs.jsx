@@ -141,9 +141,11 @@ export function Lightbox({ lib, api, route, photo, setPhoto, modal, actions, toa
         <div>
           {photo?.title} {index + 1} / {photos.length}
         </div>
-        <button className="back-btn danger-pill" onClick={() => actions.remove([photo])}>
-          删除
-        </button>
+        {actions.remove && (
+          <button className="back-btn danger-pill" onClick={() => actions.remove([photo])}>
+            删除
+          </button>
+        )}
       </div>
       <button className="lightbox-nav-btn prev" disabled={index <= 0} onClick={() => step(-1)}>
         ‹
@@ -244,7 +246,7 @@ export function Dialog(props) {
           const name = prompt('输入新的媒体库名称', item.name)?.trim()
           if (name) run(() => api.request(path + '/rename', { name }))
         })}
-        {button('smScrapeBtn', '一键刮削', () => {
+        {button('smScrapeBtn', '更新媒体信息', () => {
           close()
           actions.job(path + '/scrape')
         })}
@@ -268,7 +270,7 @@ export function Dialog(props) {
     return (
       <Menu {...{ anchor, close }} id="folderMenu">
         {button('fmOpenBtn', '打开文件夹', () => actions.folder(item.path))}
-        {button('fmDeleteBtn', '删除文件夹内媒体…', () => actions.remove(item.items), true)}
+        {actions.remove && button('fmDeleteBtn', '删除文件夹内媒体…', () => actions.remove(item.items), true)}
       </Menu>
     )
   const watched = () => run(() => api.playback(item, 'watched'))
@@ -287,7 +289,7 @@ export function Dialog(props) {
           item.mediaKind !== 'photo' &&
           button('cmCastBtn', '投屏…', () => showCast(item))}
         {button('cmDetailsBtn', '媒体详情', () => open({ type: 'info', item }))}
-        {button('cmDeleteBtn', '删除文件…', () => actions.remove([item]), true)}
+        {actions.remove && button('cmDeleteBtn', '删除文件…', () => actions.remove([item]), true)}
       </Menu>
     )
   if (type === 'info') {
@@ -343,9 +345,11 @@ export function Dialog(props) {
             ))}
           </div>
           <div className="btn-row">
-            <button className="btn-danger-ghost" onClick={() => actions.remove([item])}>
-              删除文件
-            </button>
+            {actions.remove && (
+              <button className="btn-danger-ghost" onClick={() => actions.remove([item])}>
+                删除文件
+              </button>
+            )}
             {item.isInProgress && (
               <button className="btn-secondary" onClick={reset}>
                 移出继续观看
@@ -370,7 +374,7 @@ export function Dialog(props) {
       </div>
     )
   }
-  if (type !== 'delete' || !items.length) return null
+  if (type !== 'delete' || !actions.remove || !items.length) return null
   const local = items.every((i) => i.sourceKind === '本地')
   async function confirmDelete() {
     setBusy(true)

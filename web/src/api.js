@@ -67,7 +67,8 @@ export function useSession(token, expire) {
           return data
         } catch (e) {
           lifetime.throwIfAborted()
-          if (token && [401, 403].includes(e.status)) expire()
+          if (token && [401, 403].includes(e.status) && !(path === '/items/delete' && e.status === 403))
+            expire()
           throw e
         }
       },
@@ -75,14 +76,22 @@ export function useSession(token, expire) {
         const lifetime = api.controller.signal
         const send = async () => {
           lifetime.throwIfAborted()
-          try {
-            return await json(
-              prefix + '/items/' + item.id + '/' + action,
-              post({ fingerprint: item.fingerprint, ...fields }, headers, { keepalive }),
-            )
-          } catch (e) {
-            if (!lifetime.aborted && token && [401, 403].includes(e.status)) expire()
-            throw e
+          const retry = action === 'progress' && !keepalive && !token
+          for (let attempt = 0; ; attempt++) {
+            lifetime.throwIfAborted()
+            try {
+              return await json(
+                prefix + '/items/' + item.id + '/' + action,
+                post({ fingerprint: item.fingerprint, ...fields }, headers, {
+                  keepalive,
+                  signal: AbortSignal.timeout?.(6000),
+                }),
+              )
+            } catch (e) {
+              if (!lifetime.aborted && token && [401, 403].includes(e.status)) expire()
+              if (!retry || attempt >= 2 || (e.status && e.status < 500)) throw e
+              await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)))
+            }
           }
         }
         const result = writes.then(send)

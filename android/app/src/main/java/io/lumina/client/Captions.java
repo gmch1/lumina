@@ -18,6 +18,7 @@ final class Captions {
     private final Server server;
     private final String path;
     private Subtitle track;
+    private int delayMs;
     private java.util.List<androidx.media3.common.text.Cue> lastCues = Collections.emptyList();
     private boolean disabled;
     private int version;
@@ -125,9 +126,31 @@ final class Captions {
         }
     }
 
+    void timing() {
+        if(track==null){host.toast("请先选择 Mac 提供的外挂字幕");return;}
+        var column=host.ui.stack(true);
+        var label=host.ui.label("",16,Ui.TEXT);
+        label.setPadding(host.ui.dp(16),0,0,0);
+        var slider=new android.widget.SeekBar(host);
+        slider.setMax(120);
+        slider.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            public void onStartTrackingTouch(android.widget.SeekBar bar){}
+            public void onStopTrackingTouch(android.widget.SeekBar bar){}
+            public void onProgressChanged(android.widget.SeekBar bar,int value,boolean fromUser){
+                delayMs=(value-60)*500;
+                label.setText("偏移 "+(delayMs/1000.0)+" 秒（正值延后）");
+            }
+        });
+        slider.setProgress(delayMs/500+60);
+        column.addView(label);
+        column.addView(slider,Ui.FULL,host.ui.dp(54));
+        host.present(new AlertDialog.Builder(host).setTitle("外挂字幕时间").setView(column)
+                .setNeutralButton("重置",(d,i)->delayMs=0).setPositiveButton("完成",null).create());
+    }
+
     void update(long positionMs) {
         if (disabled || track == null) return;
-        var cues = track.getCues(positionMs * 1000);
+        var cues = track.getCues((positionMs-delayMs) * 1000);
         if (!cues.equals(lastCues)) {
             lastCues = cues;
             view.setCues(cues);

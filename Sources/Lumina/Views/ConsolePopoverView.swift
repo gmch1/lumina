@@ -170,7 +170,7 @@ struct ConsolePopoverView: View {
                 Button {
                     library.scrapeAll(forceRefresh: false)
                 } label: {
-                    Label("一键刮削", systemImage: "sparkles")
+                    Label("更新媒体信息", systemImage: "sparkles")
                         .font(.caption.weight(.medium))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)

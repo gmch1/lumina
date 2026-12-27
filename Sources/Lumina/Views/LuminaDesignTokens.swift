@@ -224,6 +224,14 @@ extension View {
 /// Unified visual design tokens for Lumina (Mac Native SwiftUI).
 /// Mirrored 1:1 with `:root` CSS custom properties in `RemoteWebUI.swift`.
 enum LuminaUI {
+    static let mint = Color(red: 0.33, green: 0.90, blue: 0.80)
+    static let lavender = Color(red: 0.72, green: 0.71, blue: 1)
+    static let canvas = Color(red: 0.035, green: 0.055, blue: 0.086)
+
+    static func accent(isPrivate: Bool) -> Color {
+        isPrivate ? lavender : mint
+    }
+
     // MARK: - Typography Scale (7 discrete sizes, no ad-hoc fractions)
     enum Font {
         static let heroTitle = SwiftUI.Font.system(size: 32, weight: .bold, design: .rounded)

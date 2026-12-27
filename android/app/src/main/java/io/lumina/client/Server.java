@@ -115,6 +115,9 @@ final class Server {
     static final class Film {
         final String id, title, kind, fingerprint, source, sourceId, details, cardInfo, thumb, keywords;
         final boolean downloading, needsFix, photo;
+        final String seriesName, seriesKey;
+        final int season, episodeNumber;
+        List<Film> episodes = Collections.emptyList();
         final long size;
         long duration, position;
         java.io.File local;
@@ -128,6 +131,10 @@ final class Server {
             fingerprint = obj.getString("fingerprint");
             source = obj.optString("sourceName");
             sourceId = obj.optString("sourceId");
+            seriesName = obj.optString("seriesName");
+            seriesKey = obj.optString("seriesKey",seriesName);
+            season = obj.optInt("seasonNumber",1);
+            episodeNumber = obj.optInt("episodeNumber",Integer.MAX_VALUE);
             String episode = obj.optString("episodeCode");
             String label = obj.optString("title");
             title = episode.isEmpty() || label.contains(episode) ? label : label + " · " + episode;
@@ -161,6 +168,17 @@ final class Server {
             var obj = all.getJSONObject(i);
             Film item = new Film(obj);
             byId.put(item.id, item);
+        }
+        // Keep editions on different shares separate, even when their show IDs match.
+        Map<String,List<Film>> shows = new HashMap<>();
+        for (Film film : byId.values()) {
+            if (!film.kind.equals("episode") || film.seriesKey.isEmpty()) continue;
+            shows.computeIfAbsent(film.sourceId + "/" + film.seriesKey,k->new ArrayList<>()).add(film);
+        }
+        for (var episodes : shows.values()) {
+            episodes.sort(Comparator.comparingInt((Film f)->f.season)
+                    .thenComparingInt(f->f.episodeNumber).thenComparing(f->f.title));
+            for (Film ep : episodes) ep.episodes = episodes;
         }
         JSONArray recent = library.optJSONArray("recentlyAddedIds");
         if (recent != null) for (int i = 0; i < recent.length(); i++) {
@@ -226,11 +244,21 @@ final class Server {
         resume.remove(film);
         if (!film.watched) resume.add(0, film);
         writes.execute(() -> {
-            try {
-                request("items/" + film.id + "/progress", new JSONObject()
-                        .put("position", ms / 1000.0).put("duration", duration / 1000.0)
-                        .put("fingerprint", film.fingerprint));
-            } catch (Exception e) { if (!revoked) failure.run(); }
+            for (int attempt = 0; ; attempt++) {
+                try {
+                    request("items/" + film.id + "/progress", new JSONObject()
+                            .put("position", ms / 1000.0).put("duration", duration / 1000.0)
+                            .put("fingerprint", film.fingerprint));
+                    return;
+                } catch (Exception e) {
+                    if (privateSpace || closed || attempt >= 2 || !(e instanceof IOException) || e instanceof Failure) {
+                        if (!revoked) failure.run();
+                        return;
+                    }
+                    try { Thread.sleep(500L << attempt); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
+                }
+            }
         });
     }
 

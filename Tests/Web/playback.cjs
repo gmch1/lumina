@@ -80,7 +80,11 @@ async function check(browser, privateSpace) {
           body: sample.subarray(from),
         })
       }
-      if (p.endsWith('/progress')) writes.push(req.postDataJSON())
+      if (p.endsWith('/progress')) {
+        writes.push(req.postDataJSON())
+        if (!privateSpace && writes.length === 1)
+          return r.fulfill({ status: 503, json: { error: 'unavailable' } })
+      }
       return r.fulfill({ json: {} })
     }
     if (p.startsWith('/assets/')) return r.fulfill({ path: path.join(root, path.basename(p)) })
@@ -154,6 +158,12 @@ async function check(browser, privateSpace) {
   )
   const sid = await video.evaluate((v) => new URL(v.src).searchParams.get('sid'))
   assert(sid && tracks.every((t) => t.searchParams.get('sid') === sid))
+  for (
+    let i = 0;
+    i < 50 && (!writes.some((w) => w.position >= 5) || (!privateSpace && writes.length < 2));
+    i++
+  )
+    await page.waitForTimeout(50)
   assert(writes.some((w) => w.fingerprint === 'v1' && w.position >= 5))
   if (privateSpace) {
     await page.keyboard.press('Control+Shift+L')
@@ -161,6 +171,8 @@ async function check(browser, privateSpace) {
   } else {
     await page.locator('#closePlayerBtn').click()
     await page.waitForURL('http://localhost/')
+    assert(writes.length >= 2)
+    assert.deepEqual(writes[0], writes[1])
     await page.locator('[data-open-source]').first().click()
     await page.locator('[data-src-mode=folders]').click()
     await page.locator('[data-play-id=one]').waitFor()

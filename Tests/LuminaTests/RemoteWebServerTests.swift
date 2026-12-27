@@ -26,7 +26,7 @@ final class RemoteWebServerTests: XCTestCase {
         XCTAssertFalse(PowerStateMonitor.shouldAllowPreventSleep(
             isServerRunning: true, userOptIn: true, isOnACPower: true, isLowPowerMode: true, isSystemSleeping: false
         ))
-        // Lid closed / entering sleep -> MUST release sleep assertion
+        // Actual system sleep releases the assertion, even if plugged in.
         XCTAssertFalse(PowerStateMonitor.shouldAllowPreventSleep(
             isServerRunning: true, userOptIn: true, isOnACPower: true, isLowPowerMode: false, isSystemSleeping: true
         ))
@@ -34,6 +34,34 @@ final class RemoteWebServerTests: XCTestCase {
         XCTAssertTrue(PowerStateMonitor.shouldAllowBackgroundWork(isOnACPower: true, isLowPowerMode: false, isSystemSleeping: false))
         XCTAssertFalse(PowerStateMonitor.shouldAllowBackgroundWork(isOnACPower: false, isLowPowerMode: false, isSystemSleeping: false))
         XCTAssertFalse(PowerStateMonitor.shouldAllowBackgroundWork(isOnACPower: true, isLowPowerMode: true, isSystemSleeping: false))
+    }
+
+    @MainActor
+    func testWebListenerRecoversAfterRapidSleepWakeAndRespectsStop() async throws {
+        let server = RemoteWebServer.shared
+        defer { server.stop() }
+        let port: UInt16 = 18097
+        server.start(port: port)
+        // Simulate docking while the initial listener is still starting.
+        server.handleSystemWillSleep()
+        XCTAssertFalse(server.isRunning)
+        server.handleSystemDidWake()
+        server.handleSystemWillSleep()
+        server.handleSystemDidWake()
+        for _ in 0..<100 {
+            if server.isRunning { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(server.isRunning)
+        XCTAssertEqual(server.activePort, port)
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/info"))
+        let (_, response) = try await URLSession.shared.data(from: url)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        server.handleSystemWillSleep()
+        server.stop()
+        server.handleSystemDidWake()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertFalse(server.isRunning)
     }
 
     func testTimelineFixHiddenFromUserQualityMenu() {
@@ -330,6 +358,13 @@ final class RemoteWebServerTests: XCTestCase {
         staleDelete.httpBody = try JSONSerialization.data(withJSONObject: [
             "itemIds": [recordID], "fingerprints": [recordID: fingerprint + "-stale"]
         ] as [String: Any])
+        let deleteKey = "lumina.remote.allowFileDeletion"
+        let priorDeletion = UserDefaults.standard.object(forKey: deleteKey)
+        defer { UserDefaults.standard.set(priorDeletion, forKey: deleteKey) }
+        UserDefaults.standard.set(false, forKey: deleteKey)
+        let (_, forbidden) = try await session.data(for: staleDelete)
+        XCTAssertEqual((forbidden as? HTTPURLResponse)?.statusCode, 403)
+        UserDefaults.standard.set(true, forKey: deleteKey)
         let (_, conflict) = try await session.data(for: staleDelete)
         XCTAssertEqual((conflict as? HTTPURLResponse)?.statusCode, 409)
 

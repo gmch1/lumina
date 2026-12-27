@@ -21,7 +21,7 @@ enum SubtitleServiceError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingAPIKeys:
-            return "尚未配置在线字幕接口（请在「偏好设置 ⌘,」→「字幕服务」填入 OpenSubtitles API Key 或 伪射手 Token）"
+            return "请在「设置 → 字幕服务」中填写 OpenSubtitles API Key 或伪射手 Token。"
         case .networkFailed(let msg):
             return "搜索字幕失败：\(msg)"
         case .downloadFailed(let msg):

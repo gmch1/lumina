@@ -78,7 +78,7 @@ struct SubtitleSearchSheet: View {
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("在偏好设置中配置 OpenSubtitles / 伪射手 Key")
+                        Text("请在「设置 → 字幕服务」中填写字幕服务密钥")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

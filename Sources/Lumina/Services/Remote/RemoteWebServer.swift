@@ -88,6 +88,10 @@ enum NetworkInterfaceHelper {
 final class RemoteWebServer: ObservableObject {
     static let shared = RemoteWebServer()
 
+    nonisolated static var allowsRemoteFileDeletion: Bool {
+        UserDefaults.standard.bool(forKey: "lumina.remote.allowFileDeletion")
+    }
+
     private static let enabledKey = "lumina.remote.enabled"
     private static let portKey = "lumina.remote.port"
     private static let preventSleepKey = "lumina.remote.preventSleep"
@@ -134,8 +138,12 @@ final class RemoteWebServer: ObservableObject {
     nonisolated private let privateSubtitleStreamRegistry = RemoteProcessRegistry()
     private var sleepAssertionID: IOPMAssertionID = 0
     private var appNapActivityToken: NSObjectProtocol?
-    private var wasRunningBeforeSleep = false
-    private var wakeResumeTask: Task<Void, Never>?
+    // A listener can be starting, waiting for a network, or temporarily down.
+    // Only an explicit stop clears the user's intent to serve this port.
+    private var requestedPort: UInt16?
+    private var pathMonitor: NWPathMonitor?
+    private var retryTask: Task<Void, Never>?
+    private var retrySeconds: UInt64 = 1
 
     /// Lock-guarded off-MainActor state store for high-concurrency LAN HTTP APIs,
     /// snapshot/JSON caching, and Private Space session tokens (never blocks Mac UI / MPV rendering!).
@@ -204,7 +212,7 @@ final class RemoteWebServer: ObservableObject {
     func refreshAddresses() {
         let addrs = NetworkInterfaceHelper.activeLANIPv4Addresses()
         lanAddresses = addrs
-        apiState.setAddresses(addrs, activePort: activePort)
+        apiState.setAddresses(addrs, activePort: isRunning ? activePort : (requestedPort ?? activePort))
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -220,17 +228,34 @@ final class RemoteWebServer: ObservableObject {
     func restartWithConfiguredPort() {
         let validPort = (1024...65535).contains(configuredPort) ? UInt16(configuredPort) : 8096
         configuredPort = Int(validPort)
-        if isRunning || isEnabledPreference {
-            stop()
+        if requestedPort != nil || isEnabledPreference {
             start(port: validPort)
         }
     }
 
     func start(port: UInt16) {
         stop()
-        lastError = nil
-        refreshAddresses()
+        requestedPort = port
+        resumeListening()
+    }
 
+    private func resumeListening() {
+        guard let port = requestedPort, listener == nil, retryTask == nil,
+              !PowerStateMonitor.shared.isSystemSleeping else { return }
+        if pathMonitor == nil {
+            let monitor = NWPathMonitor()
+            pathMonitor = monitor
+            monitor.pathUpdateHandler = { [weak self, weak monitor] _ in
+                Task { @MainActor in
+                    guard let self, let monitor, self.pathMonitor === monitor else { return }
+                    // A wildcard listener survives Wi-Fi/Ethernet changes. Do not
+                    // drop existing streams just to update the advertised IPs.
+                    self.refreshAddresses()
+                }
+            }
+            monitor.start(queue: listenerQueue)
+        }
+        refreshAddresses()
         do {
             // Strictly IPv4-only TCP listener on 0.0.0.0:<port> (no IPv6) with TCP_NODELAY for low-latency LAN headers
             let tcpOptions = NWProtocolTCP.Options()
@@ -247,11 +272,12 @@ final class RemoteWebServer: ObservableObject {
             params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.any), port: nwPort)
 
             let newListener = try NWListener(using: params)
-            newListener.stateUpdateHandler = { [weak self] state in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
+            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                Task { @MainActor in
+                    guard let self, let newListener, self.listener === newListener else { return }
                     switch state {
                     case .ready:
+                        self.retrySeconds = 1
                         self.activePort = newListener.port?.rawValue ?? port
                         self.isRunning = true
                         self.lastError = nil
@@ -259,15 +285,15 @@ final class RemoteWebServer: ObservableObject {
                         self.syncSleepAssertion()
                         print("[RemoteWeb] IPv4 server listening on 0.0.0.0:\(self.activePort)")
                         fflush(stdout)
-                    case .failed(let err):
+                    case .waiting(let error):
+                        // Network.framework retries waiting listeners itself.
                         self.isRunning = false
+                        self.lastError = "正在等待网络恢复：\(error.localizedDescription)"
                         self.syncSleepAssertion()
-                        self.lastError = "启动远程访问失败（端口 \(port) 可能已被占用）：\(err.localizedDescription)"
-                        self.listener?.cancel()
-                        self.listener = nil
+                    case .failed(let error):
+                        self.retryListening(error.localizedDescription)
                     case .cancelled:
-                        self.isRunning = false
-                        self.syncSleepAssertion()
+                        self.retryListening("监听已中断")
                     default:
                         break
                     }
@@ -278,23 +304,50 @@ final class RemoteWebServer: ObservableObject {
                 self?.handleIncomingConnection(connection)
             }
 
-            // Pre-sync requested port before starting listener so requests arriving before `.ready` MainActor hop pass Host validation
-            apiState.setAddresses(lanAddresses, activePort: port)
-            newListener.start(queue: listenerQueue)
+            newListener.service = NWListener.Service(type: "_lumina._tcp")
             self.listener = newListener
+            newListener.start(queue: listenerQueue)
         } catch {
-            self.isRunning = false
-            self.lastError = "无法绑定 IPv4 端口 \(port)：\(error.localizedDescription)"
+            retryListening(error.localizedDescription)
         }
     }
 
-    func stop() {
-        wakeResumeTask?.cancel()
-        wakeResumeTask = nil
-        wasRunningBeforeSleep = false
-        listener?.cancel()
+    private func retryListening(_ reason: String) {
+        guard let port = requestedPort, retryTask == nil,
+              !PowerStateMonitor.shared.isSystemSleeping else { return }
+        let failed = listener
         listener = nil
+        failed?.cancel()
         isRunning = false
+        syncSleepAssertion()
+        let delay = retrySeconds
+        retrySeconds = min(delay * 2, 60)
+        lastError = "端口 \(port) 暂时不可用：\(reason)，\(delay) 秒后重试"
+        retryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) }
+            catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.retryTask = nil
+            self.resumeListening()
+        }
+    }
+
+    private func pauseListening() {
+        retryTask?.cancel()
+        retryTask = nil
+        retrySeconds = 1
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        let old = listener
+        listener = nil
+        old?.cancel()
+        isRunning = false
+        lastError = nil
+    }
+
+    func stop() {
+        requestedPort = nil
+        pauseListening()
         httpSessionRegistry.cancelAll()
         syncSleepAssertion()
         revokeAllPrivateSessions()
@@ -307,46 +360,29 @@ final class RemoteWebServer: ObservableObject {
         syncSleepAssertion()
     }
 
-    /// Invoked immediately on `NSWorkspace.willSleepNotification` (MacBook lid close or system sleep).
-    /// Releases sleep assertion, stops all active transcoders, and pauses the HTTP listener cleanly so
-    /// the laptop sleeps cool with zero dark-wake battery drain.
+    /// Only actual system sleep pauses LAN services. A display change alone
+    /// (including switching to a docked external display) leaves them intact.
     func handleSystemWillSleep() {
         DLNAHost.shared.stop()
-        wakeResumeTask?.cancel()
-        wakeResumeTask = nil
-        wasRunningBeforeSleep = isRunning || isEnabledPreference
-        // Release sleep assertion first so macOS can sleep with zero resistance
+        pauseListening()
         releaseSleepAssertion()
         // Terminate all active normal & private ffmpeg transcoders immediately
         transcoderRegistry.terminateAll()
         privateTranscoderRegistry.terminateAll()
         subtitleStreamRegistry.terminateAll()
         privateSubtitleStreamRegistry.terminateAll()
-        // Close all active Keep-Alive sockets and pause listener cleanly while sleeping
+        // Close any remaining Keep-Alive sockets.
         httpSessionRegistry.cancelAll()
-        listener?.cancel()
-        listener = nil
-        isRunning = false
     }
 
-    /// Invoked on `NSWorkspace.didWakeNotification` (MacBook lid reopened / system awake).
-    /// Waits briefly for Wi-Fi to re-associate, refreshes LAN IPv4 addresses, and resumes if enabled.
     func handleSystemDidWake() {
         DLNAHost.shared.restart()
-        let shouldResume = wasRunningBeforeSleep && isEnabledPreference
-        wasRunningBeforeSleep = false
-        wakeResumeTask?.cancel()
-        wakeResumeTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard let self, !Task.isCancelled else { return }
-            self.refreshAddresses()
-            if shouldResume && !self.isRunning && self.isEnabledPreference {
-                let validPort = (1024...65535).contains(self.configuredPort) ? UInt16(self.configuredPort) : 8096
-                self.start(port: validPort)
-            } else {
-                self.syncSleepAssertion()
-            }
+        if requestedPort != nil && listener == nil && retryTask == nil {
+            // Preserve the previous wake policy: old web tokens cannot resume.
+            revokeAllPrivateSessions()
+            resumeListening()
         }
+        syncSleepAssertion()
     }
 
     func activeTranscodeCount(includePrivate: Bool) -> Int {
@@ -1241,6 +1277,7 @@ final class RemoteWebServer: ObservableObject {
                 "port": cfg.activePort,
                 "webPrivateEnabled": cfg.allowWebPrivateAccess,
                 "castEnabled": castMeta.enabled,
+                "allowFileDeletion": Self.allowsRemoteFileDeletion,
                 "castActiveTitle": castMeta.title,
                 "castActiveDevice": castMeta.device,
                 "ipv4Addresses": cfg.lanAddresses.map { ["interface": $0.interfaceName, "label": $0.displayLabel, "ip": $0.ip, "url": $0.urlString(port: cfg.activePort)] },
@@ -1889,6 +1926,10 @@ final class RemoteWebServer: ObservableObject {
         let isBatchDelete = (method == "POST" && segments.count == 2 && segments[0] == "items" && segments[1] == "delete")
         let isSingleDelete = (method == "DELETE" && segments.count == 2 && segments[0] == "items")
         if isBatchDelete || isSingleDelete {
+            guard Self.allowsRemoteFileDeletion else {
+                sendJSON(connection, status: "403 Forbidden", payload: ["error": "Mac 未开启远程删除原文件"])
+                return
+            }
             let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
             if isPriv && privateGen == nil {
                 sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私空间已锁定"])
@@ -1959,6 +2000,10 @@ final class RemoteWebServer: ObservableObject {
                 var failed: [[String: String]] = []
 
                 for item in targetItems {
+                    guard Self.allowsRemoteFileDeletion else {
+                        failed.append(["id": item.id.uuidString, "title": item.title, "error": "远程删除已关闭"])
+                        continue
+                    }
                     if isPriv && (!apiState.isCurrent(sourceSession) || (privateGen.map { !PrivateSpaceManager.shared.isSessionValid(generation: $0) } ?? true)) {
                         failed.append(["id": item.id.uuidString, "title": item.title, "error": "隐私空间已锁定"])
                         continue
@@ -2458,7 +2503,7 @@ final class RemoteWebServer: ObservableObject {
             }
             BackgroundTaskCenter.shared.registerTask(
                 id: scanTaskId, kind: forceRefresh ? .forceScrape : .scan,
-                title: "\(forceRefresh ? "重刮" : "扫描")「\(source.name)」",
+                title: "\(forceRefresh ? "重新生成媒体信息" : "扫描")「\(source.name)」",
                 isPrivate: isPriv, status: .running, detail: "正在扫描目录...",
                 onCancel: { task.cancel() }
             )
@@ -4262,7 +4307,7 @@ extension RemoteWebServer {
 
     nonisolated private func handleCast(method: String, body: Data, connection: NWConnection) async {
         guard await DLNAHost.shared.canControlFromWeb else {
-            sendJSON(connection, status: "403 Forbidden", payload: ["error": "请在 Mac「偏好设置 → 投屏」中开启局域网网页控制"])
+            sendJSON(connection, status: "403 Forbidden", payload: ["error": "请在 Mac「设置 → 投屏」中开启局域网网页控制"])
             return
         }
         do {
@@ -4296,7 +4341,7 @@ extension RemoteWebServer {
                         "subtitle": host.activeSubtitleIndex ?? -1]
             }
             guard let payload else {
-                sendJSON(connection, status: "403 Forbidden", payload: ["error": "请在 Mac「偏好设置 → 投屏」中开启局域网网页控制"])
+                sendJSON(connection, status: "403 Forbidden", payload: ["error": "请在 Mac「设置 → 投屏」中开启局域网网页控制"])
                 return
             }
             sendJSON(connection, status: "200 OK", payload: payload)

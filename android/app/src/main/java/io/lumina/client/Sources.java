@@ -39,14 +39,14 @@ final class Sources {
     private void actions(JSONObject source) {
         String name = source.optString("name");
         String path = "sources/" + source.optString("id") + "/";
-        var options = new ArrayList<>(Arrays.asList("重新扫描","刮削信息","重命名"));
+        var options = new ArrayList<>(Arrays.asList("重新扫描","更新媒体信息","重命名"));
         if (Arrays.asList(KINDS).contains(source.optString("kindRaw"))) options.add("编辑连接");
         options.add("移除媒体库");
         host.present(new AlertDialog.Builder(host).setTitle(name)
                 .setItems(options.toArray(new String[0]),(d,i) -> {
                     switch (options.get(i)) {
                         case "重新扫描" -> send(path+"scan",new JSONObject());
-                        case "刮削信息" -> send(path+"scrape",new JSONObject());
+                        case "更新媒体信息" -> send(path+"scrape",new JSONObject());
                         case "编辑连接" -> edit(source);
                         case "重命名" -> {
                             EditText input = ui.input("名称");

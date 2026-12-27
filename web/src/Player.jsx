@@ -39,6 +39,7 @@ export default function Player(props) {
   )
 }
 function Session({
+  toast,
   auto,
   setAuto,
   crop,
@@ -129,7 +130,10 @@ function Session({
     const pos = position()
     if (!Number.isFinite(pos) || pos < 2 || Math.abs(last.current - pos) < 0.2) return
     last.current = pos
-    api.playback(item, 'progress', { position: pos, duration }, keepalive).catch(() => {})
+    api.playback(item, 'progress', { position: pos, duration }, keepalive).catch(() => {
+      if (last.current === pos) last.current = -1
+      toast('观看进度未同步，请检查 Mac 连接', true)
+    })
   })
   const resume = useEvent(() => {
     const v = video.current

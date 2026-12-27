@@ -71,6 +71,7 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <key>NSBonjourServices</key>
     <array>
         <string>_smb._tcp</string>
+        <string>_lumina._tcp</string>
     </array>
     <key>NSAppTransportSecurity</key>
     <dict>

@@ -22,6 +22,7 @@ function currentRoute() {
     privatePath,
     section: kind === 'browse' && (id === 'all' || shelves.some(([key]) => key === id)) ? id : null,
     source: kind === 'library' ? id : null,
+    ...(kind === 'library' && params.has('folder') ? { folder: params.get('folder'), mode: 'folders' } : {}),
     series: kind === 'series' ? id : null,
     season: Number(params.get('s')) || 1,
     watch: kind === 'watch' ? id : null,
@@ -33,9 +34,17 @@ function remember(path, replace = false) {
   else if (location.pathname + location.search !== path) history.pushState({ lumina: true }, '', path)
 }
 
+const deadlineKey = 'lumina.privateDeadline'
+
 export default function Cinema() {
   const [token, setToken] = useState(() => {
     try {
+      const deadline = Number(sessionStorage.getItem(deadlineKey))
+      if (deadline && deadline <= Date.now()) {
+        sessionStorage.removeItem(tokenKey)
+        sessionStorage.removeItem(deadlineKey)
+        return ''
+      }
       return sessionStorage.getItem(tokenKey) || ''
     } catch {
       return ''
@@ -44,6 +53,7 @@ export default function Cinema() {
   const [target, setTarget] = useState(() => currentRoute())
   const change = useEvent((next, route = {}) => {
     try {
+      sessionStorage.removeItem(deadlineKey)
       if (next) sessionStorage.setItem(tokenKey, next)
       else sessionStorage.removeItem(tokenKey)
     } catch {}
@@ -73,7 +83,7 @@ function Space({ token, initial, unlock, lock }) {
     try {
       if (localStorage.getItem('lumina.web.viewMode') === 'folders') mode = 'folders'
     } catch {}
-    return { ...(!token && initial.privatePath ? {} : initial), mode }
+    return { mode, ...(!token && initial.privatePath ? {} : initial) }
   })
   const [search, setSearch] = useState(''),
     [drawer, setDrawer] = useState(false),
@@ -94,9 +104,18 @@ function Space({ token, initial, unlock, lock }) {
     clearTimeout(notification.current)
     notification.current = setTimeout(() => setMessage(null), err ? 3600 : 2200)
   })
+  const [idleMinutes, setIdleMinutes] = useState(() => {
+    try {
+      const stored = Number(localStorage.getItem('lumina.privateIdle'))
+      if ([1, 5, 15].includes(stored)) return stored
+    } catch {}
+    return 5
+  })
+  const [offline, setOffline] = useState(false)
   const reload = useEvent(async () => {
     pending.current?.abort()
     const c = (pending.current = new AbortController())
+    const timeout = setTimeout(() => c.abort('timeout'), 30000)
     try {
       const [config, raw] = await Promise.all([
         json('/api/info', { signal: c.signal }),
@@ -107,6 +126,7 @@ function Space({ token, initial, unlock, lock }) {
         lock()
         return
       }
+      setOffline(false)
       setInfo(config)
       setActive(config.castActiveTitle || '')
       setError('')
@@ -123,9 +143,14 @@ function Space({ token, initial, unlock, lock }) {
         }
       }
     } catch (e) {
-      if (c.signal.aborted) return
-      if (lib) toast(e.message, true)
-      else setError('无法连接 Mac 端 Lumina 服务，请确认设备未休眠且在同一局域网')
+      if (c.signal.aborted && c.signal.reason !== 'timeout') return
+      setOffline(true)
+      if (lib) {
+        if (!offline) toast(e.message, true)
+      } else setError('无法连接 Mac 端 Lumina 服务，请确认设备未休眠且在同一局域网')
+    } finally {
+      clearTimeout(timeout)
+      if (pending.current === c) pending.current = null
     }
   })
   useEffect(() => {
@@ -135,6 +160,106 @@ function Space({ token, initial, unlock, lock }) {
       clearTimeout(notification.current)
     }
   }, [reload])
+  useEffect(() => {
+    let timer,
+      delay = 2000
+    const reconnect = () => {
+      if (document.hidden) return
+      clearTimeout(timer)
+      if (!pending.current) api.afterWrites(reload)
+      if (offline) {
+        delay = Math.min(delay * 2, 30000)
+        timer = setTimeout(reconnect, delay)
+      }
+    }
+    const focus = () => {
+      clearTimeout(timer)
+      timer = setTimeout(reconnect, 200)
+    }
+    const disconnect = () => {
+      if (token) lock()
+      else setOffline(true)
+    }
+    if (offline) timer = setTimeout(reconnect, delay)
+    window.addEventListener('online', reconnect)
+    window.addEventListener('offline', disconnect)
+    window.addEventListener('focus', focus)
+    document.addEventListener('visibilitychange', focus)
+    return () => {
+      clearTimeout(timer)
+      window.removeEventListener('online', reconnect)
+      window.removeEventListener('offline', disconnect)
+      window.removeEventListener('focus', focus)
+      document.removeEventListener('visibilitychange', focus)
+    }
+  }, [api, offline, token, lock, reload])
+  useEffect(() => {
+    if (!token) return
+    let checking = false
+    const idleMs = idleMinutes * 60000
+    let deadline = Date.now() + idleMs
+    try {
+      const stored = Number(sessionStorage.getItem(deadlineKey))
+      if (stored) deadline = Math.min(deadline, stored)
+      sessionStorage.setItem(deadlineKey, deadline)
+    } catch {}
+    let deadlineTimer
+    let lastPosition = 0
+    function expired(event) {
+      const video = player.current?.video
+      const position = video?.currentTime || 0
+      const advancing = video && !video.paused && position !== lastPosition
+      lastPosition = position
+      const now = Date.now()
+      if (!advancing && now >= deadline) {
+        event?.preventDefault()
+        event?.stopImmediatePropagation()
+        lock()
+        return true
+      }
+      if (advancing || event) {
+        deadline = now + idleMs
+        try {
+          sessionStorage.setItem(deadlineKey, deadline)
+        } catch {}
+      }
+      return false
+    }
+    function schedule() {
+      if (!expired()) deadlineTimer = setTimeout(schedule, Math.max(1, deadline - Date.now()))
+    }
+    schedule()
+    async function check() {
+      if (expired()) return
+      if (checking || document.hidden) return
+      checking = true
+      const c = new AbortController()
+      const timeout = setTimeout(() => c.abort(), 8000)
+      try {
+        const status = await api.request('/status', undefined, c.signal)
+        if (status.unlocked !== true) lock()
+      } catch {
+        if (!api.controller.signal.aborted) lock()
+      } finally {
+        clearTimeout(timeout)
+        checking = false
+      }
+    }
+    const timer = setInterval(check, 15000)
+    const events = ['keydown', 'pointerdown', 'click', 'wheel', 'touchmove']
+    for (const name of events) window.addEventListener(name, expired, true)
+    window.addEventListener('focus', check)
+    window.addEventListener('pageshow', check)
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      clearInterval(timer)
+      clearTimeout(deadlineTimer)
+      for (const name of events) window.removeEventListener(name, expired, true)
+      window.removeEventListener('focus', check)
+      window.removeEventListener('pageshow', check)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [api, token, lock, idleMinutes])
   const consoleState = useConsole(api, !!lib, reload, toast)
   const close = useEvent(() => open(null))
   const navigate = useEvent((next = {}, replace = false) => {
@@ -194,7 +319,7 @@ function Space({ token, initial, unlock, lock }) {
       else if (playing?.back) setPlaying(null)
       else {
         setPlaying(null)
-        setRoute((r) => ({ ...next, mode: r.mode }))
+        setRoute((r) => ({ mode: r.mode, ...next }))
         setSearch('')
       }
     }
@@ -260,6 +385,12 @@ function Space({ token, initial, unlock, lock }) {
     open({ type, item, anchor: e.currentTarget.getBoundingClientRect() }),
   )
   const folder = useEvent((folder) => {
+    if (!token && route.source)
+      remember(
+        '/library/' +
+          encodeURIComponent(route.source) +
+          (folder ? '?folder=' + encodeURIComponent(folder) : ''),
+      )
     setRoute((r) => ({ ...r, folder }))
     open(null)
   })
@@ -281,7 +412,7 @@ function Space({ token, initial, unlock, lock }) {
   const actions = useMemo(
     () => ({
       play,
-      remove,
+      remove: info?.allowFileDeletion ? remove : null,
       add,
       menu,
       job,
@@ -292,13 +423,14 @@ function Space({ token, initial, unlock, lock }) {
       series: (show, season) =>
         navigate({ series: show.id, season: season || show.seasons?.[0] || 1 }, !!season),
       mode: (mode) => {
+        if (!token && route.source) remember('/library/' + encodeURIComponent(route.source), true)
         setRoute((r) => ({ ...r, mode, folder: '' }))
         try {
           localStorage.setItem('lumina.web.viewMode', mode)
         } catch {}
       },
     }),
-    [play, remove, add, menu, job, folder, navigate, mark],
+    [play, remove, add, menu, job, folder, navigate, mark, info?.allowFileDeletion, token, route.source],
   )
   useEffect(() => {
     if (
@@ -338,6 +470,14 @@ function Space({ token, initial, unlock, lock }) {
   }, [token, playing, title])
   const ui = {
     api,
+    idleMinutes,
+    updateIdle(minutes) {
+      setIdleMinutes(minutes)
+      try {
+        sessionStorage.removeItem(deadlineKey)
+        localStorage.setItem('lumina.privateIdle', minutes)
+      } catch {}
+    },
     lib,
     info,
     token,
@@ -364,7 +504,7 @@ function Space({ token, initial, unlock, lock }) {
   }
   return (
     <>
-      <Shell {...ui}>
+      <Shell {...ui} offline={offline}>
         <Library
           lib={lib}
           route={route}
@@ -375,7 +515,7 @@ function Space({ token, initial, unlock, lock }) {
           privateMode={!!token}
         />
       </Shell>
-      {playing && <Player {...{ api, lib, playing, back, play, canCast, showCast, player }} />}
+      {playing && <Player toast={toast} {...{ api, lib, playing, back, play, canCast, showCast, player }} />}
       <Lightbox {...ui} />
       {modal?.type === 'pin' ? (
         <Pin close={close} unlock={(t) => unlock(t, modal.target)} />

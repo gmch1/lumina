@@ -25,6 +25,7 @@ async function check(browser, width) {
   await page.route('**/*', route => {
     const url = new URL(route.request().url()).pathname;
     if (url === '/api/private/lock') locked = true;
+    if (url === '/api/private/status') return route.fulfill({json:{configured:true,unlocked:false}});
     if (url.endsWith('/watched')) {
       const id = url.split('/').at(-2);
       writes.push([id, route.request().postDataJSON().fingerprint]);
@@ -67,7 +68,15 @@ async function check(browser, width) {
   const scroll = await page.locator('#content').evaluate(el => el.scrollTop);
   assert(Math.abs(scroll - 24000) <= 1, 'scroll position changed to ' + scroll);
   assert(await page.locator('.grid .card').count() < 100);
-  await page.locator('#privateLockBtn').evaluate(el => el.click());
+  if (width === 1360) {
+    await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  }
+  else await page.evaluate(() => {
+    // The inactivity period has elapsed, but the periodic check hasn't run yet.
+    const now = Date.now();
+    Date.now = () => now + 301000;
+    document.querySelector('[data-play-id]').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+  });
   await page.waitForSelector('#retryLoadAllBtn');
   assert(locked);
   assert.equal(writes.length, 2);
@@ -78,6 +87,36 @@ async function check(browser, width) {
   assert.deepEqual(errors, []);
   await page.close();
   console.log('Passed at width', width);
+}
+
+async function checkIdleDeadline(browser) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const start = Date.now();
+  await page.clock.setFixedTime(start);
+  await page.addInitScript(() => {
+    if (!sessionStorage.initialized) {
+      sessionStorage.initialized = '1';
+      sessionStorage.setItem('lumina.web.private.token', 'test-token');
+      localStorage.setItem('lumina.privateIdle', '1');
+    }
+  });
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url()).pathname;
+    if (url.startsWith('/api/')) return route.fulfill({json:{unlocked:true}});
+    return route.fulfill({path:path.join(web,url.startsWith('/assets/') ? path.basename(url) : 'index.html')});
+  });
+  await page.goto('http://localhost/private');
+  await page.waitForSelector('#privateLockBtn');
+  await page.clock.setFixedTime(start + 40000);
+  await page.reload();
+  await page.waitForSelector('#privateLockBtn');
+  await page.clock.setFixedTime(start + 61000);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.waitForSelector('#privateKeyBtn');
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('lumina.web.private.token')), null);
+  await page.close();
+  console.log('Passed private idle deadline across reload');
 }
 
 async function checkSpaceSwitch(browser) {
@@ -155,6 +194,7 @@ async function checkSpaceSwitch(browser) {
   try {
     for (const width of [390, 1360]) await check(browser, width);
     await checkSpaceSwitch(browser);
+    await checkIdleDeadline(browser);
   } finally {
     await browser.close();
   }

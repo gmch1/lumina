@@ -464,7 +464,7 @@ struct LibrarySourceView: View {
                     Button {
                         library.scrapeSource(source, forceRefresh: false)
                     } label: {
-                        Label("一键刮削", systemImage: "sparkles")
+                        Label("更新媒体信息", systemImage: "sparkles")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
@@ -473,12 +473,12 @@ struct LibrarySourceView: View {
                     }
                     .buttonStyle(.plain)
                     .pointingHandCursor()
-                    .help("一键刮削（右键强制重刮）")
+                    .help("更新媒体信息，右键可重新生成")
                     .contextMenu {
-                        Button("增量刮削", systemImage: "sparkles") {
+                        Button("更新媒体信息", systemImage: "sparkles") {
                             library.scrapeSource(source, forceRefresh: false)
                         }
-                        Button("强制全部重刮", systemImage: "arrow.triangle.2.circlepath") {
+                        Button("重新生成全部封面和媒体信息", systemImage: "arrow.triangle.2.circlepath") {
                             library.scrapeSource(source, forceRefresh: true)
                         }
                     }

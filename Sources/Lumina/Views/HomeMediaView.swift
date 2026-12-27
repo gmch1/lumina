@@ -66,7 +66,7 @@ struct HomeMediaView: View {
                             }
                         }
                     } label: {
-                        Label("一键刮削", systemImage: "sparkles")
+                        Label("更新媒体信息", systemImage: "sparkles")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
@@ -75,7 +75,7 @@ struct HomeMediaView: View {
                     }
                     .buttonStyle(.plain)
                     .pointingHandCursor()
-                    .help("本地刮削封面与拍摄信息")
+                    .help("在本机提取封面和拍摄信息")
                 }
                 .padding(.horizontal, 28)
 

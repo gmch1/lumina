@@ -56,6 +56,17 @@ function Card({ entry, kind, actions, toggle, selected }) {
     >
       {folder && <div className="folder-tab-edge" />}
       <div className={'card-thumb' + (url ? '' : ' img-ready')}>
+        <svg
+          className="cover-placeholder"
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.4"
+        >
+          <rect x="2" y="4" width="20" height="16" rx="3" />
+          {item.mediaKind === 'photo' ? <path d="m3 17 6-6 4 4 3-3 6 6M16 8h2" /> : <path d="M10 9v6l5-3z" />}
+        </svg>
         <Cover key={url} url={url} />
         <div className="card-vignette" />
         <div className="card-top">
@@ -135,9 +146,52 @@ function SourceCard({ source: s, open }) {
     </div>
   )
 }
+function ResumeBanner({ item, actions }) {
+  const remaining = Math.ceil((item.duration - item.playbackPosition) / 60)
+  return (
+    <section className="resume-banner" aria-label="上次播放">
+      {item.thumbUrl && (
+        <img
+          key={item.thumbUrl}
+          src={item.thumbUrl}
+          alt=""
+          onError={(e) => {
+            e.currentTarget.hidden = true
+          }}
+        />
+      )}
+      <div className="resume-info">
+        <div className="resume-meta">
+          <strong>上次播放</strong>
+          {item.episodeCode && <span>{item.episodeCode}</span>}
+          {remaining > 0 && <span>还剩 {remaining} 分钟</span>}
+        </div>
+        <h2 title={item.title}>{item.title}</h2>
+        {item.progress > 0 && <progress aria-label="观看进度" value={item.progress} max="1" />}
+        <div className="btn-row">
+          <button className="btn-primary" data-play-id={item.id} onClick={() => actions.play(item)}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path d="M2 1v14l12-7z" />
+            </svg>
+            继续播放
+          </button>
+          <button
+            className="btn-secondary"
+            data-more-id={item.id}
+            aria-label="更多操作"
+            onClick={(e) => actions.menu(e, 'item', item)}
+          >
+            •••
+          </button>
+        </div>
+      </div>
+    </section>
+  )
+}
+
 export const shelves = [
-  ['sources', '我的媒体'],
   ['continueWatching', '继续观看'],
+  ['sources', '媒体库'],
   ['series', '剧集'],
   ['movies', '电影'],
   ['recentlyAdded', '最近添加'],
@@ -150,6 +204,20 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
   useLayoutEffect(() => {
     container.current.scrollTop = 0
   }, [id])
+  const resume = lib?.continueWatching.find(
+    (item) => !item.isDownloading && !item.isTempDownload && item.mediaKind !== 'photo',
+  )
+  // Keep the full lists intact for search and “查看全部”.
+  const home = useMemo(() => {
+    if (!resume) return lib
+    const omitResume = (item) => item.id !== resume.id
+    return {
+      ...lib,
+      continueWatching: lib.continueWatching.filter(omitResume),
+      recentlyAdded: lib.recentlyAdded.filter(omitResume),
+      movies: lib.movies.filter(omitResume),
+    }
+  }, [lib, resume])
   const matches = useMemo(() => {
     if (!query || !lib) return []
     const term = query.toLowerCase()
@@ -237,13 +305,15 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
                     ▶ {next.isInProgress ? '继续播放' : '立即播放'} {next.episodeCode}
                   </button>
                 )}
-                <button
-                  className="btn-danger-ghost"
-                  id="deleteSeriesBtn"
-                  onClick={() => actions.remove(show.episodes)}
-                >
-                  删除剧集
-                </button>
+                {actions.remove && (
+                  <button
+                    className="btn-danger-ghost"
+                    id="deleteSeriesBtn"
+                    onClick={() => actions.remove(show.episodes)}
+                  >
+                    删除剧集
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -320,7 +390,7 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
                 id="pageScrapeBtn"
                 onClick={() => actions.job('/sources/' + src.id + '/scrape')}
               >
-                ✦ 一键刮削
+                更新媒体信息
               </button>
             </div>
           </div>
@@ -336,32 +406,60 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
       return (
         <div className="empty">
           <p>{privateMode ? '隐私空间暂无媒体库' : '还没有添加媒体库'}</p>
+          <p className="empty-hint">选择 Mac 或 NAS 上的文件夹，添加影片和照片。</p>
           <button className="btn-primary" id="emptyAddSourceBtn" onClick={actions.add}>
             + 添加媒体库
           </button>
         </div>
       )
+    const onlySource = lib.sources.length === 1 && lib.sources[0]
+    const allMedia = (
+      <button className="scrape-pill-btn" onClick={() => actions.section('all')}>
+        全部媒体 · {lib.allItems.length}
+      </button>
+    )
     return (
       <>
-        <div className="all-link">
-          <button className="scrape-pill-btn" onClick={() => actions.section('all')}>
-            全部媒体 · {lib.allItems.length}
-          </button>
-        </div>
-        {shelves.map(([kind, label]) =>
-          lib[kind]?.length ? (
+        {resume && <ResumeBanner item={resume} actions={actions} />}
+        {onlySource ? (
+          <div className="source-strip">
+            <button data-open-source={onlySource.id} onClick={() => actions.source(onlySource.id)}>
+              <svg
+                width="22"
+                height="22"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.7"
+                aria-hidden="true"
+              >
+                <path d="M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z" />
+              </svg>
+              <span>{onlySource.name}</span>
+              <small>{onlySource.kind}</small>
+            </button>
+            {allMedia}
+          </div>
+        ) : (
+          !lib.sources.length && allMedia
+        )}
+        {shelves.map(([kind, label]) => {
+          if (kind === 'sources' && onlySource) return null
+          const rows = home[kind]
+          return rows?.length ? (
             <section className="section" key={kind}>
               <div className="section-head">
                 <h2>{label}</h2>
-                <span className="section-count">{lib[kind].length}</span>
+                <span className="section-count">{rows.length}</span>
                 <button className="see-all" data-section={kind} onClick={() => actions.section(kind)}>
                   查看全部 ›
                 </button>
+                {kind === 'sources' && allMedia}
               </div>
-              {cards(lib[kind], kind, true)}
+              {cards(rows, kind, true)}
             </section>
-          ) : null,
-        )}
+          ) : null
+        })}
       </>
     )
   }

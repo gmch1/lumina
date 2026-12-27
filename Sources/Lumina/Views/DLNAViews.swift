@@ -77,9 +77,9 @@ struct DLNASettingsView: View {
 
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("插电时阻止系统休眠")
+                            Text("插电时防止空闲睡眠")
                                 .font(.callout.weight(.medium))
-                            Text("禁用 App Nap；电池、低电量或合盖息屏时系统仍会休眠，建议开盖锁屏")
+                            Text("外接屏合盖使用时可保持服务。系统睡眠时暂停，唤醒后自动恢复。")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }

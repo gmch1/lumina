@@ -1551,7 +1551,7 @@ private struct PlayerTimelineScrubberView: View {
                     }
 
                     Capsule()
-                        .fill(.white)
+                        .fill(LuminaUI.mint)
                         .frame(width: max(0, geo.size.width * playRatio), height: barHeight)
 
                     Circle()

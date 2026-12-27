@@ -9,7 +9,7 @@ enum DLNAError: LocalizedError {
         switch self {
         case .invalid: return "设备响应异常，请重试"
         case .unavailable: return "未连接到投屏设备，请确认电视或投影仪已开启投屏接收并重新搜索"
-        case .forbidden: return "请先在「偏好设置 → 投屏」开启投屏并勾选该媒体库"
+        case .forbidden: return "请先在「设置 → 投屏」开启投屏并勾选该媒体库"
         case .busy: return "正在发送指令，请稍候"
         case .rejected(let message): return message
         }
