@@ -21,8 +21,12 @@ final class Server {
     final String api;
     final boolean privateSpace;
     final OkHttpClient http;
-    private volatile boolean closed;
+    private volatile boolean closed, revoked;
     volatile Runnable expired;
+    boolean isClosed() { return closed; }
+    OkHttpClient streamHttp() {
+        return http.newBuilder().retryOnConnectionFailure(true).readTimeout(60, TimeUnit.SECONDS).build();
+    }
     private static OkHttpClient.Builder client() {
         return new OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
             .followRedirects(false).retryOnConnectionFailure(false)
@@ -56,7 +60,9 @@ final class Server {
             var req = chain.request();
             if (!req.url().toString().startsWith(api)) throw new IOException("地址不匹配");
             if (privateSpace) {
-                if (closed && !req.url().toString().equals(api + "lock")) throw new IOException("已锁定");
+                String url = req.url().toString();
+                if (revoked || (closed && !url.endsWith("/lock") && !url.endsWith("/progress")))
+                    throw new IOException("已锁定");
                 req = req.newBuilder().header("X-Lumina-Private-Token", token).build();
             }
             var response = chain.proceed(req);
@@ -91,14 +97,21 @@ final class Server {
             long limit = path.equals("library") ? 32L << 20 : 512L << 10;
             if (body == null || body.contentLength() > limit || body.source().request(limit + 1))
                 throw new IOException("服务器响应过大");
-            JSONObject json = new JSONObject(body.string());
-            if (!res.isSuccessful()) throw new Failure(json.optString("error", "请求失败 " + res.code()));
-            return json;
+            String text = body.string();
+            if (!res.isSuccessful()) {
+                String message = "请求失败（HTTP " + res.code() + "）";
+                try {
+                    String parsed = new JSONObject(text).optString("error");
+                    if (!parsed.isEmpty()) message = parsed;
+                } catch (JSONException ignored) {}
+                throw new Failure(message);
+            }
+            return new JSONObject(text);
         }
     }
 
     static final class Film {
-        final String id, title, kind, fingerprint, source, details, thumb, keywords;
+        final String id, title, kind, fingerprint, source, sourceId, details, thumb, keywords;
         final boolean downloading, needsFix, photo;
         final long size;
         long duration, position;
@@ -112,6 +125,7 @@ final class Server {
             size = obj.optLong("fileSize");
             fingerprint = obj.getString("fingerprint");
             source = obj.optString("sourceName");
+            sourceId = obj.optString("sourceId");
             String episode = obj.optString("episodeCode");
             String label = obj.optString("title");
             title = episode.isEmpty() || label.contains(episode) ? label : label + " · " + episode;
@@ -175,7 +189,13 @@ final class Server {
     }
 
     byte[] bytes(String path, int limit) throws IOException {
-        try (var res = http.newCall(new Request.Builder().url(api + path).build()).execute()) {
+        return bytes(path, limit, null);
+    }
+
+    byte[] bytes(String path, int limit, java.util.function.Consumer<Call> onCall) throws IOException {
+        Call call = http.newCall(new Request.Builder().url(api + path).build());
+        if (onCall != null) onCall.accept(call);
+        try (var res = call.execute()) {
             var body = res.body();
             if (!res.isSuccessful() || body == null || body.contentLength() > limit ||
                     body.source().request(limit + 1L)) throw new IOException("无法读取文件或文件过大");
@@ -203,7 +223,7 @@ final class Server {
                 request("items/" + film.id + "/progress", new JSONObject()
                         .put("position", ms / 1000.0).put("duration", duration / 1000.0)
                         .put("fingerprint", film.fingerprint));
-            } catch (Exception e) { failure.run(); }
+            } catch (Exception e) { if (!revoked) failure.run(); }
         });
     }
 
@@ -217,8 +237,15 @@ final class Server {
         view.setImageResource(R.drawable.placeholder);
         if (item.thumb.isEmpty() || closed) return;
         images.execute(() -> {
+            if (closed || view.getTag() != item) return;
+            Bitmap existing = cache.get(item.id);
+            if (existing != null) {
+                view.post(() -> { if (!closed && view.getTag() == item) view.setImageBitmap(existing); });
+                return;
+            }
             try {
                 byte[] data = bytes(item.thumb, 4 << 20);
+                if (closed || view.getTag() != item) return;
                 var options = new BitmapFactory.Options();
                 options.inJustDecodeBounds = true;
                 BitmapFactory.decodeByteArray(data, 0, data.length, options);
@@ -230,7 +257,7 @@ final class Server {
                 if (image == null || images.isShutdown()) return;
                 cache.put(item.id, image);
                 view.post(() -> { if (!closed && view.getTag() == item) view.setImageBitmap(image); });
-            } catch (IOException ignored) { /* Keep the placeholder. */ }
+            } catch (IOException | OutOfMemoryError ignored) { /* Keep the placeholder. */ }
         });
     }
 
@@ -238,16 +265,22 @@ final class Server {
         if (closed) return;
         closed = true;
         expired = null;
-        if (privateSpace) {
-            http.dispatcher().cancelAll();
-            var revoke = new Request.Builder().url(api + "lock").header("Origin", base)
-                    .post(RequestBody.create("{}", MediaType.get("application/json"))).build();
-            http.newCall(revoke).enqueue(new Callback() {
-                public void onResponse(Call call, Response res) { res.close(); }
-                public void onFailure(Call call, IOException e) { /* Local session is already gone. */ }
-            });
-        }
         images.shutdownNow();
         cache.evictAll();
+        if (privateSpace) {
+            http.dispatcher().cancelAll();
+            // Queue lock revocation behind any pending final playback progress save on `writes`.
+            writes.execute(() -> {
+                revoked = true;
+                var revoke = new Request.Builder().url(api + "lock").header("Origin", base)
+                        .post(RequestBody.create("{}", MediaType.get("application/json"))).build();
+                try (Response res = http.newCall(revoke).execute()) {
+                } catch (IOException ignored) { /* Local session is already gone. */ }
+                http.connectionPool().evictAll();
+            });
+        } else {
+            http.dispatcher().cancelAll();
+            http.connectionPool().evictAll();
+        }
     }
 }

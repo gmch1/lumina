@@ -13,7 +13,7 @@ final class Privacy {
     private final MainActivity host;
     private final Handler timer = new Handler(Looper.getMainLooper());
     private Server normal;
-    private int generation;
+    private int generation, checkFailures;
     private Server pending;
 
     Privacy(MainActivity activity) { host = activity; }
@@ -116,20 +116,32 @@ final class Privacy {
         Server session = host.server;
         if (normal == null) return;
         host.io.execute(() -> {
-            boolean valid;
-            try { valid = session.request("status",null).optBoolean("unlocked"); }
-            catch (Exception e) { valid = false; }
-            boolean ok = valid;
+            int outcome; // 1 = ok, 0 = locked/unauthorized, -1 = transient network error
+            try {
+                outcome = session.request("status",null).optBoolean("unlocked") ? 1 : 0;
+            } catch (Server.Failure e) {
+                outcome = 0;
+            } catch (Exception e) {
+                outcome = -1;
+            }
+            int result = outcome;
             host.runOnUiThread(() -> {
                 if (session != host.server) return;
-                if (ok) timer.postDelayed(this::check,15000);
-                else lock();
+                if (result == 1) {
+                    checkFailures = 0;
+                    timer.postDelayed(this::check,15000);
+                } else if (result == -1 && ++checkFailures < 3) {
+                    timer.postDelayed(this::check,15000);
+                } else {
+                    lock();
+                }
             });
         });
     }
 
     void lock() {
         generation++;
+        checkFailures = 0;
         timer.removeCallbacksAndMessages(null);
         if (pending != null) {
             pending.close();

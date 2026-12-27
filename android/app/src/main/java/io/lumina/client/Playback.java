@@ -49,11 +49,19 @@ final class Playback extends Dialog implements Player.Listener {
             }
         };
         stage.addView(surface,new FrameLayout.LayoutParams(FULL,FULL, Gravity.CENTER));
-        if (captions != null) stage.addView(captions.view);
+        if (captions != null) {
+            captions.view.setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(64));
+            stage.addView(captions.view);
+        }
         controls = ui.stack(true);
         controls.setOnApplyWindowInsetsListener((v, insets) -> {
             v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),
                     insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());
+            if (captions != null) {
+                captions.view.setPadding(insets.getSystemWindowInsetLeft() + ui.dp(16), 0,
+                        insets.getSystemWindowInsetRight() + ui.dp(16),
+                        insets.getSystemWindowInsetBottom() + ui.dp(64));
+            }
             return insets;
         });
         var top = ui.stack(false);
@@ -111,7 +119,8 @@ final class Playback extends Dialog implements Player.Listener {
                     host.toast("此文件无法跳转");
                 } else if (compat || !player.isCurrentMediaItemSeekable()) {
                     compat = true;
-                    load(ms,player.getPlayWhenReady());
+                    long safeMs = film.duration > 1000 ? Math.min(ms, film.duration - 1000) : ms;
+                    load(safeMs,player.getPlayWhenReady());
                 } else player.seekTo(ms);
                 showControls();
             }
@@ -163,7 +172,8 @@ final class Playback extends Dialog implements Player.Listener {
                 : "direct/" + film.id + ".mp4";
         // Always use a progressive extractor, including for MKV and fragmented MP4.
         androidx.media3.datasource.DataSource.Factory factory = server == null
-                ? new androidx.media3.datasource.FileDataSource.Factory() : new OkHttpDataSource.Factory(server.http);
+                ? new androidx.media3.datasource.FileDataSource.Factory()
+                : new OkHttpDataSource.Factory(server.streamHttp());
         var uri = server == null ? android.net.Uri.fromFile(film.local) : android.net.Uri.parse(server.api + path);
         var source = new ProgressiveMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri(uri));
         player.setMediaSource(source, ms - offset);
@@ -173,7 +183,7 @@ final class Playback extends Dialog implements Player.Listener {
     }
 
     private void hideControls() {
-        if (player != null && player.isPlaying() && !dragging) {
+        if (player != null && !dragging) {
             controls.setVisibility(View.INVISIBLE);
             stage.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                     | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
@@ -194,12 +204,16 @@ final class Playback extends Dialog implements Player.Listener {
         }
     }
 
+    @Override public void onCues(androidx.media3.common.text.CueGroup cueGroup) {
+        if (captions != null) captions.setEmbeddedCues(cueGroup.cues);
+    }
+
     @Override public void onEvents(Player p, Player.Events events) {
         if (player == null) return;
         int state = p.getPlaybackState();
         if (state == Player.STATE_READY) {
             ready = true;
-            if (!compat && p.getDuration() > 0) film.duration = p.getDuration();
+            if (p.getDuration() > 0 && (!compat || film.duration <= 0)) film.duration = p.getDuration();
         }
         boolean failed = p.getPlayerError() != null;
         boolean ended = state == Player.STATE_ENDED;
@@ -231,12 +245,14 @@ final class Playback extends Dialog implements Player.Listener {
         if (server == null || !ready || ms < 2000 || ms == lastSaved || handedOff) return;
         lastSaved = ms;
         server.save(film,ms,() -> host.runOnUiThread(() -> {
-            if (!warned && !host.isDestroyed()) host.toast("进度同步失败，请检查网络或刷新媒体库");
+            if (!warned && !host.isDestroyed() && !server.isClosed())
+                host.toast("进度同步失败，请检查网络或刷新媒体库");
             warned = true;
         }));
     }
 
     void suspend() {
+        if (captions != null) captions.dismissPicker();
         if (player == null) return;
         checkpoint = position();
         save();
@@ -248,6 +264,7 @@ final class Playback extends Dialog implements Player.Listener {
     @Override protected void onStop() {
         suspend();
         if (captions != null) captions.close();
+        host.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(BG));
         host.root.setVisibility(View.VISIBLE);
         super.onStop();
     }

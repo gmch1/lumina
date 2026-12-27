@@ -75,7 +75,9 @@ final class Sources {
     private EditText field(LinearLayout form, String hint, String value) {
         var input = ui.input(hint);
         input.setText(value);
-        form.addView(input,Ui.FULL,Ui.WRAP);
+        var params = new LinearLayout.LayoutParams(Ui.FULL, Ui.WRAP);
+        params.topMargin = ui.dp(8);
+        form.addView(input, params);
         return input;
     }
 
@@ -98,7 +100,8 @@ final class Sources {
                 Arrays.asList(TYPES).indexOf(src.optString("contentType")));
         var name = field(form,"名称（可选）",src.optString("name"));
         var address = field(form,"主机或 IP",src.optString("host"));
-        var port = field(form,"端口（留空使用默认值）",src.optString("port"));
+        int existingPort = src.optInt("port", 0);
+        var port = field(form,"端口（留空使用默认值）",existingPort > 0 ? String.valueOf(existingPort) : "");
         port.setInputType(InputType.TYPE_CLASS_NUMBER);
         var share = field(form,"SMB 共享名 / NFS 导出路径",src.optString("share"));
         var path = field(form,"子路径",src.optString("subpath"));
@@ -110,6 +113,10 @@ final class Sources {
         tls.setText("WebDAV 使用 HTTPS");
         tls.setChecked(src.optBoolean("useTLS",true));
         form.addView(tls);
+        var insecureTls = new CheckBox(host);
+        insecureTls.setText("允许局域网自签名证书");
+        insecureTls.setChecked(src.optBoolean("allowInsecureTLS",true));
+        form.addView(insecureTls);
         var dialog = new AlertDialog.Builder(host).setTitle(edit ? "编辑连接" : "添加网络库")
                 .setView(container).setNegativeButton("取消",null).setPositiveButton("保存",null).create();
         dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
@@ -135,7 +142,7 @@ final class Sources {
             values.put("username",text(user));
             values.put("password",password.getText().toString());
             values.put("useTLS",proto.equals("ftps") || (proto.equals("webdav") && tls.isChecked()));
-            values.put("allowInsecureTLS",src.optBoolean("allowInsecureTLS",false));
+            values.put("allowInsecureTLS",insecureTls.isChecked());
             password.setText("");
             dialog.dismiss();
             send(edit ? "sources/"+src.optString("id")+"/update" : "sources",new JSONObject(values));
@@ -147,7 +154,7 @@ final class Sources {
         var waiting = new AlertDialog.Builder(host).setMessage("正在请求 Mac…")
                 .setNegativeButton("隐藏",null).create();
         host.present(waiting);
-        host.io.execute(() -> {
+        host.transfers.execute(() -> {
             try {
                 server.request(path,payload);
                 host.runOnUiThread(() -> {

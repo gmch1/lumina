@@ -16,12 +16,11 @@ final class Offline {
     Offline(MainActivity host) {
         this.host = host;
         folder = new File(host.getNoBackupFilesDir(),"videos");
-        // Process death can interrupt a transfer before the index is published.
+        // Cold launch: no download can be active yet, so prune orphaned .part/.video files immediately.
         host.io.execute(() -> {
-            File[] stale = folder.listFiles((dir,name) -> name.endsWith(".part") || name.endsWith(".video")
-                    && !new File(dir,name.replace(".video",".json")).exists());
-            if (stale != null) for (File f : stale)
-                if (System.currentTimeMillis()-f.lastModified() > 86400000L) f.delete();
+            File[] stale = folder.listFiles((dir,name) -> name.endsWith(".part") || (name.endsWith(".video")
+                    && !new File(dir,name.replace(".video",".json")).exists()));
+            if (stale != null) for (File f : stale) f.delete();
         });
     }
 
@@ -34,13 +33,32 @@ final class Offline {
         }
         var call = server.http.newCall(new Request.Builder().url(server.api + "direct/" + item.id + ".mp4").build());
         var bar = new ProgressBar(host,null,android.R.attr.progressBarStyleHorizontal);
+        bar.setKeepScreenOn(true);
         var dialog = new AlertDialog.Builder(host).setTitle("下载原画 · " + item.title)
                 .setMessage("请保持应用在前台，离线播放需要设备支持原片格式。")
                 .setView(bar).setNegativeButton("取消",(d,w) -> call.cancel()).create();
         dialog.setOnCancelListener(d -> call.cancel());
         host.present(dialog);
+        if (dialog.getWindow() != null)
+            dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         download = call;
-        host.io.execute(() -> {
+        host.transfers.execute(() -> {
+            File[] existing = folder.listFiles((d,n) -> n.endsWith(".json"));
+            if (existing != null) for (File meta : existing) {
+                try {
+                    var obj = new JSONObject(new String(Files.readAllBytes(meta.toPath()),
+                            java.nio.charset.StandardCharsets.UTF_8));
+                    if (item.id.equals(obj.optString("id")) && item.fingerprint.equals(obj.optString("fingerprint"))
+                            && new File(folder, meta.getName().replace(".json",".video")).isFile()) {
+                        host.runOnUiThread(() -> {
+                            if (download == call) download = null;
+                            if (dialog.isShowing()) dialog.dismiss();
+                            host.toast("该视频已在离线列表中");
+                        });
+                        return;
+                    }
+                } catch (Exception ignored) {}
+            }
             String key = UUID.randomUUID().toString();
             File data = new File(folder,key + ".video");
             File meta = new File(folder,key + ".json");
@@ -80,7 +98,7 @@ final class Offline {
             }
             boolean ok = finished;
             host.runOnUiThread(() -> {
-                download = null;
+                if (download == call) download = null;
                 if (!dialog.isShowing()) return;
                 dialog.dismiss();
                 host.toast(ok ? "已保存到离线视频" : "下载未完成，请检查网络和本机空间");
@@ -88,7 +106,11 @@ final class Offline {
         });
     }
 
-    void cancel() { if (download != null) download.cancel(); }
+    void cancel() {
+        okhttp3.Call current = download;
+        download = null;
+        if (current != null) current.cancel();
+    }
 
     void show() {
         if (host.server != null && host.server.privateSpace) return;

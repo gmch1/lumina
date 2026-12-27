@@ -13,6 +13,8 @@ final class Cast {
     private final AlertDialog dialog;
     private final LinearLayout list;
     private final CheckBox compat;
+    private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private int requestSeq;
 
     Cast(MainActivity host, Server.Film item, long ms, Runnable onCast) {
         this.host = host;
@@ -22,11 +24,11 @@ final class Cast {
         var scroll = new ScrollView(host);
         list = host.ui.stack(true);
         compat = new CheckBox(host);
-        compat.setText("兼容转码（从头播放）");
+        compat.setText("兼容模式（黑屏或无声时勾选，从头播放）");
         int pad = host.ui.dp(16);
         list.setPadding(pad,pad,pad,pad);
         scroll.addView(list);
-        dialog = new AlertDialog.Builder(host).setTitle("投屏到设备").setView(scroll)
+        dialog = new AlertDialog.Builder(host).setTitle("投屏").setView(scroll)
                 .setNegativeButton("关闭",null).create();
     }
 
@@ -40,31 +42,46 @@ final class Cast {
     }
 
     private void send(String action, String device, double seconds) {
-        list.removeAllViews();
-        list.addView(host.ui.label("正在连接…",15,DIM));
+        int seq = ++requestSeq;
+        handler.removeCallbacksAndMessages(null);
+        boolean silent = "list".equals(action);
+        if (!silent) {
+            list.removeAllViews();
+            list.addView(host.ui.label("refresh".equals(action) ? "正在搜索设备…" : "正在连接…",15,DIM));
+        }
         boolean transcode = compat.isChecked();
         Server server = host.server;
         host.io.execute(() -> {
             try {
-                var payload = new JSONObject().put("action",action).put("device",device)
-                        .put("mode",transcode ? "compat" : "auto").put("seconds",seconds)
-                        .put("item",item.id).put("fingerprint",item.fingerprint);
-                JSONObject result = server.request("cast",payload);
-                if ("refresh".equals(action) && result.getJSONArray("devices").length() == 0) {
-                    Thread.sleep(2200);
-                    result = server.request("cast",null);
+                JSONObject result;
+                if (silent) {
+                    result = server.request("cast", null);
+                } else {
+                    var payload = new JSONObject().put("action",action).put("device",device)
+                            .put("mode",transcode ? "compat" : "auto").put("seconds",seconds)
+                            .put("item",item.id).put("fingerprint",item.fingerprint);
+                    result = server.request("cast",payload);
                 }
                 JSONObject data = result;
                 host.runOnUiThread(() -> {
-                    if (host.server != server || host.isDestroyed()) return;
+                    if (seq != requestSeq || host.server != server || host.isDestroyed() || !dialog.isShowing()) return;
                     if ("cast".equals(action)) onCast.run();
-                    if (dialog.isShowing()) render(data);
+                    render(data);
+                    if ("refresh".equals(action) && data.optJSONArray("devices") != null
+                            && data.optJSONArray("devices").length() == 0) {
+                        handler.postDelayed(() -> {
+                            if (seq == requestSeq && dialog.isShowing()) send("list", "", 0);
+                        }, 2200);
+                    }
                 });
             } catch (Exception e) {
                 host.runOnUiThread(() -> {
-                    if (!dialog.isShowing()) return;
+                    if (seq != requestSeq || !dialog.isShowing()) return;
                     list.removeAllViews();
-                    var error = host.ui.label("投屏失败，确认 Mac 已共享该媒体库并开启网页控制。",15,TEXT);
+                    String msg = e instanceof Server.Failure && e.getMessage() != null && !e.getMessage().isEmpty()
+                            ? e.getMessage()
+                            : "投屏失败，请确认 Mac「偏好设置 → 投屏」已共享该媒体库并开启局域网网页控制";
+                    var error = host.ui.label(msg,15,TEXT);
                     error.setMaxLines(4);
                     list.addView(error);
                     refresh();
@@ -73,7 +90,13 @@ final class Cast {
         });
     }
 
-    private void refresh() { list.addView(host.ui.button("重新搜索",false,() -> send("refresh","")),FULL,WRAP); }
+    private LinearLayout.LayoutParams rowParams() {
+        var p = new LinearLayout.LayoutParams(FULL, WRAP);
+        p.topMargin = host.ui.dp(8);
+        return p;
+    }
+
+    private void refresh() { list.addView(host.ui.button("重新搜索",false,() -> send("refresh","")), rowParams()); }
     private void render(JSONObject data) {
         list.removeAllViews();
         String active = data.optString("active");
@@ -99,16 +122,31 @@ final class Cast {
             }
             boolean paused = data.optBoolean("paused");
             list.addView(host.ui.button(paused ? "继续" : "暂停",true,
-                    () -> send(paused ? "play" : "pause",active)),FULL,WRAP);
-            list.addView(host.ui.button("停止投屏",false,() -> send("stop",active)),FULL,WRAP);
+                    () -> send(paused ? "play" : "pause",active)), rowParams());
+            list.addView(host.ui.button("停止投屏",false,() -> send("stop",active)), rowParams());
         }
         list.addView(compat);
+        JSONArray sharedSources = data.optJSONArray("sources");
+        boolean unshared = false;
+        if (sharedSources != null && !item.sourceId.isEmpty()) {
+            unshared = true;
+            for (int i = 0; i < sharedSources.length(); i++) {
+                if (item.sourceId.equals(sharedSources.optString(i))) { unshared = false; break; }
+            }
+        }
         JSONArray devices = data.optJSONArray("devices");
-        if (devices == null || devices.length() == 0) list.addView(host.ui.label("暂未发现设备",15,DIM));
-        else for (int i = 0; i < devices.length(); i++) {
+        if (unshared) {
+            var hint = host.ui.label("请先在 Mac「偏好设置 → 投屏」中勾选当前媒体库",14,DIM);
+            hint.setMaxLines(3);
+            list.addView(hint, rowParams());
+        } else if (devices == null || devices.length() == 0) {
+            var empty = host.ui.label("未找到设备，请确认电视或投影仪已开启投屏接收",14,DIM);
+            empty.setMaxLines(3);
+            list.addView(empty, rowParams());
+        } else for (int i = 0; i < devices.length(); i++) {
             var device = devices.optJSONObject(i);
             if (device != null) list.addView(host.ui.button(device.optString("name"),false,
-                    () -> send("cast",device.optString("id"))),FULL,WRAP);
+                    () -> send("cast",device.optString("id"))), rowParams());
         }
         refresh();
     }

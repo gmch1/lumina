@@ -1235,17 +1235,6 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        // POST /api/scan
-        if method == "POST" && segments == ["scan"] {
-            await MainActor.run {
-                if let library, !library.isPrivateMode {
-                    library.rescanAll()
-                }
-            }
-            sendJSON(connection, status: "200 OK", payload: ["ok": true])
-            return
-        }
-
         let ctx = SpaceAPIContext(snapshot: snap, database: .shared, isPrivate: false, privateToken: nil, privateGen: nil)
         await handleSpaceMediaAPI(
             context: ctx,

@@ -14,6 +14,7 @@ final class Captions {
     private final Server server;
     private final String path;
     private Subtitle track;
+    private java.util.List<androidx.media3.common.text.Cue> lastCues = Collections.emptyList();
     private int version;
     private AlertDialog picker;
 
@@ -71,13 +72,32 @@ final class Captions {
         });
     }
 
+    void setEmbeddedCues(java.util.List<androidx.media3.common.text.Cue> cues) {
+        if (track != null) return;
+        if (!cues.equals(lastCues)) {
+            lastCues = cues;
+            view.setCues(cues);
+        }
+    }
+
     void update(long positionMs) {
-        if (track != null) view.setCues(track.getCues(positionMs * 1000));
+        if (track == null) return;
+        var cues = track.getCues(positionMs * 1000);
+        if (!cues.equals(lastCues)) {
+            lastCues = cues;
+            view.setCues(cues);
+        }
+    }
+
+    void dismissPicker() {
+        if (picker != null && picker.isShowing()) picker.dismiss();
     }
 
     void close() {
         version++;
-        if (picker != null) picker.dismiss();
+        dismissPicker();
         track = null;
+        lastCues = Collections.emptyList();
+        view.setCues(Collections.emptyList());
     }
 }

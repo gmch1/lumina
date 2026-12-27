@@ -18,6 +18,8 @@ final class PhotoViewer extends Dialog {
     private final TextView caption;
     private int index, revision;
     private Future<?> fetch;
+    private volatile okhttp3.Call activeCall;
+    private long lastScaleEndMs;
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     PhotoViewer(MainActivity activity, List<Server.Film> list, Server.Film first) {
@@ -54,6 +56,9 @@ final class PhotoViewer extends Dialog {
                 zoom(image.getScaleX()*detector.getScaleFactor());
                 return true;
             }
+            @Override public void onScaleEnd(ScaleGestureDetector detector) {
+                lastScaleEndMs = android.os.SystemClock.uptimeMillis();
+            }
         });
         var gestures = new GestureDetector(host,new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) { return true; }
@@ -66,7 +71,9 @@ final class PhotoViewer extends Dialog {
                 return true;
             }
             @Override public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
-                if (image.getScaleX() == 1 && Math.abs(vx) > Math.max(Math.abs(vy),500)) move(vx < 0 ? 1 : -1);
+                boolean recentZoom = android.os.SystemClock.uptimeMillis() - lastScaleEndMs < 350;
+                if (!recentZoom && image.getScaleX() <= 1.01f && Math.abs(vx) > Math.max(Math.abs(vy),500))
+                    move(vx < 0 ? 1 : -1);
                 return true;
             }
         });
@@ -86,7 +93,16 @@ final class PhotoViewer extends Dialog {
     }
 
     private void pan(float dx, float dy) {
-        float x = image.getWidth()*(image.getScaleX()-1)/2, y = image.getHeight()*(image.getScaleY()-1)/2;
+        float vw = image.getWidth(), vh = image.getHeight();
+        float contentW = vw, contentH = vh;
+        var d = image.getDrawable();
+        if (d != null && d.getIntrinsicWidth() > 0 && d.getIntrinsicHeight() > 0 && vw > 0 && vh > 0) {
+            float fit = Math.min(vw / d.getIntrinsicWidth(), vh / d.getIntrinsicHeight());
+            contentW = d.getIntrinsicWidth() * fit;
+            contentH = d.getIntrinsicHeight() * fit;
+        }
+        float x = Math.max(0, (contentW * image.getScaleX() - vw) / 2f);
+        float y = Math.max(0, (contentH * image.getScaleY() - vh) / 2f);
         image.setTranslationX(Math.max(-x,Math.min(x,image.getTranslationX()+dx)));
         image.setTranslationY(Math.max(-y,Math.min(y,image.getTranslationY()+dy)));
     }
@@ -97,8 +113,15 @@ final class PhotoViewer extends Dialog {
         move(0);
     }
 
-    private void move(int delta) {
+    private void cancelFetch() {
+        okhttp3.Call call = activeCall;
+        activeCall = null;
+        if (call != null) call.cancel();
         if (fetch != null) fetch.cancel(true);
+    }
+
+    private void move(int delta) {
+        cancelFetch();
         int ticket = ++revision;
         index = Math.floorMod(index + delta, photos.size());
         var film = photos.get(index);
@@ -108,13 +131,17 @@ final class PhotoViewer extends Dialog {
         String title = "  " + (index+1) + " / " + photos.size() + "   " + film.title;
         fetch = host.io.submit(() -> {
             try {
-                Bitmap bitmap = decode(server.bytes("photo/" + film.id,32 << 20));
+                byte[] raw = server.bytes("photo/" + film.id, 50 << 20, c -> activeCall = c);
+                Bitmap bitmap = decode(raw);
                 host.runOnUiThread(() -> {
-                    if (ticket != revision || server != host.server) return;
+                    if (ticket != revision || server != host.server) {
+                        bitmap.recycle();
+                        return;
+                    }
                     image.setImageBitmap(bitmap);
                     caption.setText(title);
                 });
-            } catch (IOException | RuntimeException e) {
+            } catch (IOException | RuntimeException | OutOfMemoryError e) {
                 host.runOnUiThread(() -> {
                     if (ticket == revision) caption.setText("  照片过大或无法读取");
                 });
@@ -123,6 +150,9 @@ final class PhotoViewer extends Dialog {
     }
 
     private static Bitmap decode(byte[] bytes) throws IOException {
+        var exif = new ExifInterface(new ByteArrayInputStream(bytes));
+        boolean flipped = exif.isFlipped();
+        int rotation = exif.getRotationDegrees();
         var options = new BitmapFactory.Options();
         options.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes,0,bytes.length,options);
@@ -132,16 +162,23 @@ final class PhotoViewer extends Dialog {
             options.inSampleSize *= 2;
         Bitmap original = BitmapFactory.decodeByteArray(bytes,0,bytes.length,options);
         if (original == null) throw new IOException();
-        var exif = new ExifInterface(new ByteArrayInputStream(bytes));
+        if (!flipped && rotation == 0) return original;
         Matrix matrix = new Matrix();
-        if (exif.isFlipped()) matrix.setScale(-1,1);
-        matrix.postRotate(exif.getRotationDegrees());
-        return Bitmap.createBitmap(original,0,0,original.getWidth(),original.getHeight(),matrix,true);
+        if (flipped) matrix.setScale(-1,1);
+        matrix.postRotate(rotation);
+        try {
+            Bitmap transformed = Bitmap.createBitmap(original,0,0,original.getWidth(),original.getHeight(),matrix,true);
+            if (transformed != original) original.recycle();
+            return transformed;
+        } catch (OutOfMemoryError oom) {
+            original.recycle();
+            throw oom;
+        }
     }
 
     @Override protected void onStop() {
         revision++;
-        if (fetch != null) fetch.cancel(true);
+        cancelFetch();
         image.setImageDrawable(null);
         super.onStop();
     }

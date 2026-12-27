@@ -12,7 +12,8 @@ import static io.lumina.client.Ui.*;
 import io.lumina.client.Server.Film;
 
 public final class MainActivity extends Activity {
-    final ExecutorService io = Executors.newFixedThreadPool(2);
+    final ExecutorService io = Executors.newFixedThreadPool(4);
+    final ExecutorService transfers = Executors.newCachedThreadPool();
     Ui ui;
     Server server;
     boolean started;
@@ -49,8 +50,8 @@ public final class MainActivity extends Activity {
             return insets;
         });
         root.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
-            if (server != null && windowMode() != layout) v.post(() -> {
-                if (server != null && !isDestroyed() && windowMode() != layout) render(windowMode());
+            if (server != null && playback == null && windowMode() != layout) v.post(() -> {
+                if (server != null && playback == null && !isDestroyed() && windowMode() != layout) render(windowMode());
             });
         });
         setContentView(root);
@@ -99,13 +100,19 @@ public final class MainActivity extends Activity {
             connect(address.getText().toString(), message);
         });
         card.addView(connect, FULL, WRAP);
-        card.addView(ui.button("离线视频",false,offline::show), FULL, WRAP);
+        var gapParams = new LinearLayout.LayoutParams(FULL, WRAP);
+        gapParams.topMargin = ui.dp(10);
+        card.addView(ui.button("离线视频",false,offline::show), gapParams);
         address.setImeOptions(EditorInfo.IME_ACTION_GO);
         address.setOnEditorActionListener((v,id,e) -> connect.performClick());
-        if (!saved.isEmpty()) card.addView(ui.button("忘记此地址", false, () -> {
-            getSharedPreferences("connection",MODE_PRIVATE).edit().remove("server").apply();
-            connectPage("", false);
-        }), FULL, WRAP);
+        if (!saved.isEmpty()) {
+            var forgetParams = new LinearLayout.LayoutParams(FULL, WRAP);
+            forgetParams.topMargin = ui.dp(10);
+            card.addView(ui.button("忘记此地址", false, () -> {
+                getSharedPreferences("connection",MODE_PRIVATE).edit().remove("server").apply();
+                connectPage("", false);
+            }), forgetParams);
+        }
         scroll.addView(card);
         var frame = new FrameLayout(this) {
             @Override protected void onMeasure(int w, int h) {
@@ -157,14 +164,18 @@ public final class MainActivity extends Activity {
     void toast(String text) { Toast.makeText(this,text,Toast.LENGTH_SHORT).show(); }
 
     void present(Dialog dialog) {
-        if (server != null && server.privateSpace)
+        if (isFinishing() || isDestroyed() || !started) return;
+        if (server != null && server.privateSpace && dialog.getWindow() != null)
             dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         overlays.add(dialog);
         dialog.setOnDismissListener(d -> {
             overlays.remove(dialog);
             if (playback == dialog) {
                 playback = null;
-                if (server != null && !isDestroyed()) filter(false);
+                if (server != null && !isDestroyed()) {
+                    if (windowMode() != layout) render(windowMode());
+                    else filter(false);
+                }
             }
         });
         dialog.show();
@@ -386,11 +397,18 @@ public final class MainActivity extends Activity {
             details.addView(ui.button("查看照片",true,() -> play(f)),FULL,WRAP);
             return;
         }
-        if (!server.privateSpace)
-            details.addView(ui.button("下载原画",false,() -> offline.save(f)),FULL,WRAP);
-        details.addView(ui.button(f.position > 0 ? "继续播放   " + time(f.position) : "播放",true,() -> play(f)),FULL,WRAP);
-        if (f.position > 0) details.addView(ui.button("从头播放",false,() -> play(f,0)),FULL,WRAP);
-        if (server.canCast) details.addView(ui.button("投屏",false,() -> new Cast(this,f,f.position,()->{}).show()),FULL,WRAP);
+        var primaryParams = new LinearLayout.LayoutParams(FULL, WRAP);
+        details.addView(ui.button(f.position > 0 ? "继续播放   " + time(f.position) : "播放",true,() -> play(f)), primaryParams);
+        java.util.function.BiConsumer<String, Runnable> addSecondary = (label, act) -> {
+            var p = new LinearLayout.LayoutParams(FULL, WRAP);
+            p.topMargin = ui.dp(8);
+            details.addView(ui.button(label, false, act), p);
+        };
+        if (f.position > 0) addSecondary.accept("从头播放", () -> play(f,0));
+        if (server.canCast) addSecondary.accept("投屏", () -> new Cast(this,f,f.position,()->{}).show());
+        if (!server.privateSpace) addSecondary.accept("下载原画", () -> offline.save(f));
+        addSecondary.accept(f.watched ? "标为未看" : "标为已看", () -> updateHistory(f,"watched"));
+        if (f.position > 0) addSecondary.accept("重置进度", () -> updateHistory(f,"reset-progress"));
     }
 
     private final class Covers extends BaseAdapter {
@@ -407,8 +425,17 @@ public final class MainActivity extends Activity {
             }
             Film f = getItem(i);
             ImageView image = (ImageView)cell.getChildAt(0);
-            image.getLayoutParams().width = FULL;
-            image.getLayoutParams().height = Math.max(ui.dp(78),grid.getColumnWidth()*9/16);
+            int cols = Math.max(1, grid.getNumColumns());
+            int colW = grid.getColumnWidth();
+            if (colW <= 0 && grid.getWidth() > 0) {
+                colW = (grid.getWidth() - ui.dp(12) * (cols - 1)) / cols;
+            }
+            int targetH = Math.max(ui.dp(78), colW * 9 / 16);
+            if (image.getLayoutParams().width != FULL || image.getLayoutParams().height != targetH) {
+                image.getLayoutParams().width = FULL;
+                image.getLayoutParams().height = targetH;
+                image.requestLayout();
+            }
             server.cover(f,image);
             var label = (TextView)cell.getChildAt(1);
             label.setText(f.title);
@@ -421,7 +448,7 @@ public final class MainActivity extends Activity {
 
     void play(Film f) { play(f,f.position); }
     private void play(Film f,long position) {
-        if (f.downloading) { toast("视频尚未下载完成"); return; }
+        if (f.downloading) { toast("下载尚未完成"); return; }
         if (playback != null) return;
         if (f.photo) {
             List<Film> photos = new ArrayList<>();
@@ -465,6 +492,7 @@ public final class MainActivity extends Activity {
         dismissOverlays();
         if (server != null) server.close();
         io.shutdownNow();
+        transfers.shutdownNow();
         super.onDestroy();
     }
 }
