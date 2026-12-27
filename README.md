@@ -138,6 +138,10 @@ swift test --arch arm64
 
 ---
 
+## Web 客户端
+
+[React + Next.js 前端开发说明](web/README.md) · 浏览器运行纯 SPA，Mac 直接提供静态文件，不需要部署 Node 服务。普通 Mac 打包沿用已有脚本。修改前端源码后，先在 `web/` 下运行 `npm ci && npm run build && npm test`。
+
 ## Android 手机与平板
 
 [原生客户端与构建说明](android/README.md) · 在 Mac 端开启局域网远程访问后，可在手机或平板上管理媒体库、浏览照片、加载外挂字幕、同步播放进度及切换原画和兼容转码。普通视频支持离线下载和通过 Mac 控制 DLNA 投屏。隐私空间需在 Mac 单独开启访问权限。

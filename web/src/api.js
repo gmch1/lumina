@@ -1,0 +1,106 @@
+import { useMemo, useLayoutEffect, useRef, useEffect } from 'react'
+
+export const tokenKey = 'lumina.web.private.token'
+export const tabId = () =>
+  globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
+
+export function useEvent(fn) {
+  const ref = useRef(fn)
+  useLayoutEffect(() => {
+    ref.current = fn
+  })
+  return useMemo(
+    () =>
+      (...args) =>
+        ref.current(...args),
+    [],
+  )
+}
+
+export function useKey(fn) {
+  const handler = useEvent(fn)
+  useEffect(() => {
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [handler])
+}
+
+export async function json(url, options = {}) {
+  const res = await fetch(url, options)
+  const data = await res.json().catch(() => null)
+  if (!res.ok || !data)
+    throw Object.assign(new Error(data?.error || '无法连接 Mac 服务（' + res.status + '）'), {
+      status: res.status,
+      cooldown: data?.cooldownSeconds,
+    })
+  return data
+}
+
+export function post(body, headers = {}, extra = {}) {
+  return {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    ...extra,
+  }
+}
+
+// Each space owns its reads. Teardown invalidates even a response that has already left fetch.
+export function useSession(token, expire) {
+  const session = useMemo(() => {
+    const prefix = token ? '/api/private' : '/api'
+    const headers = token ? { 'X-Lumina-Private-Token': token } : {}
+    let writes = Promise.resolve()
+    const api = {
+      prefix,
+      headers,
+      token,
+      controller: null,
+      async request(path, body, signal) {
+        const lifetime = api.controller.signal
+        lifetime.throwIfAborted()
+        try {
+          const options = body === undefined ? { headers } : post(body, headers)
+          const url = path === '/library' ? (token ? '/api/private/library' : '/api/library') : prefix + path
+          const data = await json(url, { ...options, signal: signal || lifetime, cache: 'no-store' })
+          lifetime.throwIfAborted()
+          return data
+        } catch (e) {
+          lifetime.throwIfAborted()
+          if (token && [401, 403].includes(e.status)) expire()
+          throw e
+        }
+      },
+      playback(item, action, fields = {}, keepalive = false) {
+        const lifetime = api.controller.signal
+        const send = async () => {
+          lifetime.throwIfAborted()
+          try {
+            return await json(
+              prefix + '/items/' + item.id + '/' + action,
+              post({ fingerprint: item.fingerprint, ...fields }, headers, { keepalive }),
+            )
+          } catch (e) {
+            if (!lifetime.aborted && token && [401, 403].includes(e.status)) expire()
+            throw e
+          }
+        }
+        const result = writes.then(send)
+        writes = result.catch(() => {})
+        return result
+      },
+      afterWrites(fn) {
+        const lifetime = api.controller.signal
+        writes.then(() => {
+          if (!lifetime.aborted) fn()
+        })
+      },
+    }
+    return api
+  }, [token, expire])
+  useLayoutEffect(() => {
+    const controller = (session.controller = new AbortController())
+    return () => controller.abort()
+  }, [session])
+  return session
+}

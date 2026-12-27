@@ -1,0 +1,167 @@
+// Exercise the exported client against the bundled, silent H.264 test clip.
+const assert = require('node:assert/strict')
+const path = require('node:path')
+const fs = require('node:fs')
+const { chromium } = require('playwright-core')
+const root = path.resolve(__dirname, '../../Sources/Lumina/Resources/Web')
+const sample = fs.readFileSync(path.resolve(__dirname, '../../android/app/src/androidTest/assets/test.mp4'))
+const item = {
+  id: 'one',
+  title: '测试 <电影>',
+  sourceId: 's',
+  mediaKind: 'movie',
+  duration: 12,
+  relativePath: 'A/test.mp4',
+  fingerprint: 'v1',
+  directPlayable: true,
+}
+async function check(browser, privateSpace) {
+  const page = await browser.newPage({
+    viewport: { width: privateSpace ? 390 : 1280, height: 810 },
+  })
+  page.setDefaultTimeout(5000)
+  const errors = [],
+    requests = [],
+    tracks = [],
+    writes = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  page.on('crash', () => errors.push('crash'))
+  if (privateSpace)
+    await page.addInitScript(() => sessionStorage.setItem('lumina.web.private.token', 'token'))
+  await page.route('**/*', (r) => {
+    const req = r.request(),
+      u = new URL(req.url()),
+      p = u.pathname
+    requests.push(p)
+    if (p.startsWith('/api/')) {
+      if (privateSpace && !['/api/info', '/api/library', '/api/console'].includes(p))
+        assert(p.startsWith('/api/private/'))
+      if (p.endsWith('/library'))
+        return r.fulfill({
+          json: {
+            sources: [{ id: 's', name: '电影' }],
+            allItems: [item, { ...item, id: 'two', seasonNumber: 2, sourceId: 'other' }],
+            movieIds: ['one'],
+            series: [{ id: 'show', title: '剧集', seasons: [1, 2], episodeIds: ['one', 'two'] }],
+          },
+        })
+      if (p.endsWith('/subtitles/one'))
+        return r.fulfill({
+          json: {
+            subtitles: [
+              {
+                embedded: true,
+                label: '中文',
+                language: 'zh',
+                index: 0,
+                url: p + '/0.vtt',
+              },
+            ],
+          },
+        })
+      if (p.endsWith('.vtt')) {
+        tracks.push(u)
+        return r.fulfill({
+          contentType: 'text/vtt',
+          body: 'WEBVTT\n\n00:00:00.000 --> 00:00:11.000\n字幕测试\n\n',
+        })
+      }
+      if (p.endsWith('.mp4')) {
+        if (privateSpace) assert.equal(u.searchParams.get('pt'), 'token')
+        const from = Number(req.headers().range?.match(/bytes=(\d+)/)?.[1] || 0)
+        return r.fulfill({
+          status: 206,
+          headers: {
+            'Accept-Ranges': 'bytes',
+            'Content-Range': 'bytes ' + from + '-' + (sample.length - 1) + '/' + sample.length,
+          },
+          contentType: 'video/mp4',
+          body: sample.subarray(from),
+        })
+      }
+      if (p.endsWith('/progress')) writes.push(req.postDataJSON())
+      return r.fulfill({ json: {} })
+    }
+    if (p.startsWith('/assets/')) return r.fulfill({ path: path.join(root, path.basename(p)) })
+    if (req.resourceType() === 'document') return r.fulfill({ path: path.join(root, 'index.html') })
+    return r.abort()
+  })
+  await page.goto('http://localhost/' + (privateSpace ? 'private' : ''))
+  await page.locator('[data-play-id=one]').first().click()
+  await page.waitForFunction(() => document.querySelector('video')?.currentTime > 0)
+  assert.equal(new URL(page.url()).pathname, privateSpace ? '/private' : '/watch/one')
+  const video = page.locator('video')
+  await page.waitForFunction(() =>
+    [...document.querySelector('video').textTracks].some((t) => t.mode === 'showing' && t.cues?.length),
+  )
+  const before = tracks.length
+  const newTrack = page.waitForResponse(
+    (r) => r.url().includes('.vtt') && +new URL(r.url()).searchParams.get('offset') >= 5,
+  )
+  await video.evaluate((v) => {
+    v.pause()
+    v.currentTime = 6
+  })
+  await newTrack
+  assert(tracks.length > before)
+  await page.selectOption('#subtitleSelect', '-1')
+  await page.waitForFunction(() =>
+    [...document.querySelector('video').textTracks].every((t) => t.mode === 'disabled'),
+  )
+  assert.equal(
+    await video.evaluate((v) =>
+      [...v.textTracks].reduce((n, t) => {
+        t.mode = 'hidden'
+        return n + t.cues.length
+      }, 0),
+    ),
+    0,
+  )
+  await page.selectOption('#subtitleSelect', '0')
+  await page.selectOption('#qualitySelect', '720p_3m')
+  await page.waitForFunction(
+    () =>
+      document.querySelector('video').src.includes('transcode') &&
+      document.querySelector('video').currentTime > 0,
+  )
+  const sid = await video.evaluate((v) => new URL(v.src).searchParams.get('sid'))
+  assert(sid && tracks.every((t) => t.searchParams.get('sid') === sid))
+  assert(writes.some((w) => w.fingerprint === 'v1' && w.position >= 5))
+  if (privateSpace) {
+    await page.keyboard.press('Control+Shift+L')
+    await page.waitForFunction(() => !sessionStorage.getItem('lumina.web.private.token'))
+  } else {
+    await page.locator('#closePlayerBtn').click()
+    await page.waitForURL('http://localhost/')
+    await page.locator('[data-open-source]').first().click()
+    await page.locator('[data-src-mode=folders]').click()
+    await page.locator('[data-play-id=one]').waitFor()
+    await page.goto('http://localhost/series/show?s=2')
+    await page.locator('.grid [data-play-id=two]').waitFor()
+    await page.locator('[data-season="1"]').click()
+    await page.locator('.grid [data-play-id=one]').waitFor()
+    await page.goto('http://localhost/watch/one?t=3')
+    await page.waitForFunction(() => document.querySelector('video')?.currentTime >= 3)
+    await page.locator('#closePlayerBtn').click()
+  }
+  await page.locator('video').waitFor({ state: 'detached' })
+  assert(!requests.some((x) => x.startsWith('/_next/')))
+  assert.deepEqual(errors, [])
+  console.log('Playback passed:', privateSpace ? 'private' : 'normal')
+  await page.close()
+}
+;(async () => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM_PATH,
+    args: ['--autoplay-policy=no-user-gesture-required'],
+  })
+  try {
+    await check(browser, false)
+    await check(browser, true)
+  } finally {
+    await browser.close()
+  }
+})().catch((e) => {
+  console.error(e)
+  process.exitCode = 1
+})

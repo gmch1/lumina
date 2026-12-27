@@ -1,0 +1,363 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { json, post, useKey } from './api'
+import SourceForm from './SourceForm'
+
+export function Pin({ close, unlock }) {
+  const [setup, setSetup] = useState(false),
+    [first, setFirst] = useState(''),
+    [digits, setDigits] = useState(''),
+    [busy, setBusy] = useState(true),
+    [error, setError] = useState(''),
+    [wait, setWait] = useState(0)
+  const live = useRef(false)
+  useEffect(() => {
+    live.current = true
+    const c = new AbortController()
+    json('/api/private/status', { signal: c.signal })
+      .then((s) => {
+        setSetup(!s.configured)
+        setWait(s.cooldownSeconds || 0)
+        setBusy(false)
+      })
+      .catch((e) => {
+        if (!c.signal.aborted) setError(e.message)
+      })
+    return () => {
+      live.current = false
+      c.abort()
+    }
+  }, [])
+  useEffect(() => {
+    if (!wait) return
+    const t = setTimeout(() => setWait(wait - 1), 1000)
+    return () => clearTimeout(t)
+  }, [wait])
+  async function type(digit) {
+    if (busy || wait) return
+    setError('')
+    const value = digit === 'back' ? digits.slice(0, -1) : digits + digit
+    if (value.length < 4) {
+      setDigits(value)
+      return
+    }
+    setDigits('')
+    if (setup && !first) {
+      setFirst(value)
+      return
+    }
+    if (setup && first !== value) {
+      setFirst('')
+      setError('两次密码不同，请重试')
+      return
+    }
+    setBusy(true)
+    try {
+      const d = await json('/api/private/' + (setup ? 'setup' : 'unlock'), post({ pin: value }))
+      if (!d.token) throw Error('解锁失败')
+      if (live.current) unlock(d.token)
+      else fetch('/api/private/lock', post({}, { 'X-Lumina-Private-Token': d.token })).catch(() => {})
+    } catch (e) {
+      setWait(e.cooldown || 0)
+      setFirst('')
+      setError(e.message)
+      setBusy(false)
+    }
+  }
+  useKey((e) => {
+    if (e.key === 'Escape') close()
+    else if (e.key === 'Backspace') type('back')
+    else if (/^\d$/.test(e.key)) type(e.key)
+  })
+  return (
+    <div
+      id="pinModal"
+      className="pin-modal open"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) close()
+      }}
+    >
+      <div className="pin-card">
+        <button className="pin-close" onClick={close}>
+          ✕
+        </button>
+        <div className="pin-title">{setup ? '设置隐私空间密码' : '解锁隐私空间'}</div>
+        <div className="pin-sub">{first ? '再次输入密码' : '输入 4 位数字密码'}</div>
+        <div className="pin-dots">
+          {[0, 1, 2, 3].map((i) => (
+            <div key={i} className={'pin-box' + (i < digits.length ? ' filled' : '')} />
+          ))}
+        </div>
+        <div className="pin-msg">{wait ? '请等待 ' + wait + ' 秒' : error}</div>
+        <div className="pin-pad">
+          {[1, 2, 3, 4, 5, 6, 7, 8, 9, null, 0, 'back'].map((n) =>
+            n === null ? (
+              <div key="empty" />
+            ) : (
+              <button key={n} disabled={busy || !!wait} className="pin-key" onClick={() => type(n)}>
+                {n === 'back' ? '⌫' : n}
+              </button>
+            ),
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function Lightbox({ lib, api, route, photo, setPhoto, modal, actions, toast }) {
+  const photos = photo
+    ? lib.allItems.filter((i) => i.mediaKind === 'photo' && (!route.source || route.source === i.sourceId))
+    : []
+  const index = photos.findIndex((i) => i.id === photo?.id)
+  const start = useRef()
+  function step(n) {
+    if (photos[index + n]) setPhoto(photos[index + n])
+  }
+  useKey((e) => {
+    if (!photo || modal) return
+    if (e.key === 'ArrowLeft') step(-1)
+    if (e.key === 'ArrowRight') step(1)
+  })
+  const url = photo
+    ? api.prefix + '/photo/' + photo.id + (api.token ? '?pt=' + encodeURIComponent(api.token) : '')
+    : undefined
+  return (
+    <div
+      className={'lightbox' + (photo ? ' open' : '')}
+      id="lightbox"
+      onTouchStart={(e) => (start.current = e.touches[0])}
+      onTouchEnd={(e) => {
+        const t = e.changedTouches[0],
+          s = start.current
+        if (s && Math.abs(t.clientX - s.clientX) > Math.max(48, 1.3 * Math.abs(t.clientY - s.clientY)))
+          step(t.clientX < s.clientX ? 1 : -1)
+      }}
+    >
+      <div className="lightbox-bar">
+        <button className="back-btn" onClick={() => setPhoto(null)}>
+          ← 返回
+        </button>
+        <div>
+          {photo?.title} {index + 1} / {photos.length}
+        </div>
+        <button className="back-btn danger-pill" onClick={() => actions.remove([photo])}>
+          删除
+        </button>
+      </div>
+      <button className="lightbox-nav-btn prev" disabled={index <= 0} onClick={() => step(-1)}>
+        ‹
+      </button>
+      <img id="lightboxImg" key={url} src={url} alt="" onError={() => photo && toast('照片加载失败', true)} />
+      <button className="lightbox-nav-btn next" disabled={index + 1 >= photos.length} onClick={() => step(1)}>
+        ›
+      </button>
+    </div>
+  )
+}
+
+function Menu({ anchor, close, id, children }) {
+  const node = useRef()
+  useLayoutEffect(() => {
+    const el = node.current
+    const left = Math.max(8, Math.min(innerWidth - el.offsetWidth - 8, anchor.right - el.offsetWidth))
+    const top =
+      anchor.bottom + el.offsetHeight + 8 > innerHeight
+        ? Math.max(8, anchor.top - el.offsetHeight - 6)
+        : anchor.bottom + 6
+    Object.assign(el.style, { top: top + 'px', left: left + 'px' })
+    function outside(e) {
+      if (!el.contains(e.target)) close()
+    }
+    document.addEventListener('pointerdown', outside)
+    return () => document.removeEventListener('pointerdown', outside)
+  }, [anchor, close])
+  return (
+    <div id={id} ref={node} className="card-menu open">
+      {children}
+    </div>
+  )
+}
+
+export function Dialog(props) {
+  const { api, modal, open, close, reload, actions, toast, canCast, showCast, setPhoto } = props
+  const { type, item, items, anchor } = modal
+  const [busy, setBusy] = useState(false),
+    [error, setError] = useState('')
+  useKey((e) => {
+    if (e.key === 'Escape' && !busy) close()
+  })
+  if (type === 'sourceForm') return <SourceForm {...props} busy={busy} setBusy={setBusy} />
+  const button = (id, label, act, danger = false) => (
+    <button id={id} className={'card-menu-item' + (danger ? ' danger' : '')} onClick={act}>
+      {label}
+    </button>
+  )
+  const run = async (fn) => {
+    close()
+    try {
+      await fn()
+      reload()
+    } catch (e) {
+      toast(e.message, true)
+    }
+  }
+  if (type === 'source') {
+    const path = '/sources/' + item.id
+    return (
+      <Menu {...{ anchor, close }} id="sourceMenu">
+        {item.kindRaw !== 'local' &&
+          button('smEditBtn', '编辑媒体库…', () => open({ type: 'sourceForm', item }))}
+        {button('smRenameBtn', '快速重命名', () => {
+          const name = prompt('输入新的媒体库名称', item.name)?.trim()
+          if (name) run(() => api.request(path + '/rename', { name }))
+        })}
+        {button('smScrapeBtn', '一键刮削', () => {
+          close()
+          actions.job(path + '/scrape')
+        })}
+        {button('smRescanBtn', '刷新扫描', () => {
+          close()
+          actions.job(path + '/scan')
+        })}
+        {button(
+          'smDeleteBtn',
+          '移除媒体库',
+          () => {
+            if (confirm('移除「' + item.name + '」及观看记录？保留原文件。'))
+              run(() => api.request(path + '/delete', {}))
+          },
+          true,
+        )}
+      </Menu>
+    )
+  }
+  if (type === 'folder')
+    return (
+      <Menu {...{ anchor, close }} id="folderMenu">
+        {button('fmOpenBtn', '打开文件夹', () => actions.folder(item.path))}
+        {button('fmDeleteBtn', '删除文件夹内媒体…', () => actions.remove(item.items), true)}
+      </Menu>
+    )
+  const watched = () => run(() => api.playback(item, 'watched'))
+  const reset = () => run(() => api.playback(item, 'reset-progress'))
+  const label = item?.isWatched ? '标为未看' : '标为已看'
+  if (type === 'item')
+    return (
+      <Menu {...{ anchor, close }} id="cardMenu">
+        {button('cmPlayStartBtn', item.mediaKind === 'photo' ? '查看照片' : '从头播放', () =>
+          actions.play(item, true),
+        )}
+        {item.isInProgress && button('cmResetProgressBtn', '移出继续观看', reset)}
+        {item.mediaKind !== 'photo' && button('cmToggleWatchedBtn', label, watched)}
+        {canCast &&
+          !item.isDownloading &&
+          item.mediaKind !== 'photo' &&
+          button('cmCastBtn', '投屏…', () => showCast(item))}
+        {button('cmDetailsBtn', '媒体详情', () => open({ type: 'info', item }))}
+        {button('cmDeleteBtn', '删除文件…', () => actions.remove([item]), true)}
+      </Menu>
+    )
+  if (type === 'info') {
+    const rows = [
+      ['路径', item.relativePath],
+      ['来源', item.sourceName],
+      ['分辨率', item.width && item.width + ' × ' + item.height],
+      ['编码', item.videoCodec],
+      ['音频', item.audioCodec],
+      ['动态范围', item.hdrType],
+      ['时长', item.formattedDuration],
+      ['大小', item.formattedFileSize],
+      ['帧率', item.frameRate],
+      ['观看状态', item.isWatched ? '已看' : item.isInProgress ? '观看中' : '未看'],
+    ]
+    return (
+      <div className="info-modal open" id="infoModal">
+        <div className="info-card">
+          <div className="info-head">
+            <div className="info-title">{item.title}</div>
+            <button className="btn-secondary" onClick={close}>
+              ✕
+            </button>
+          </div>
+          <div className="info-grid">
+            {rows.map(([k, v]) => (
+              <div key={k}>
+                <div className="info-kv-k">{k}</div>
+                <div className="info-kv-v">{v || '—'}</div>
+              </div>
+            ))}
+          </div>
+          <div className="btn-row">
+            <button className="btn-danger-ghost" onClick={() => actions.remove([item])}>
+              删除文件
+            </button>
+            {item.isInProgress && (
+              <button className="btn-secondary" onClick={reset}>
+                移出继续观看
+              </button>
+            )}
+            <button className="btn-secondary" onClick={watched}>
+              {label}
+            </button>
+            <button className="btn-primary" onClick={() => actions.play(item)}>
+              立即播放
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+  if (type !== 'delete' || !items.length) return null
+  const local = items.every((i) => i.sourceKind === '本地')
+  async function confirmDelete() {
+    setBusy(true)
+    try {
+      const data = await api.request('/items/delete', { itemIds: items.map((i) => i.id) })
+      if (data.deletedIds?.length) {
+        setPhoto(null)
+        reload()
+      }
+      if (data.failed?.length) setError(data.failed.map((f) => f.title + ' ' + f.error).join(' · '))
+      else {
+        toast('已删除 ' + data.deletedIds?.length + ' 项')
+        close()
+      }
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div id="deleteMediaModal" className="info-modal open">
+      <div className="info-card">
+        <div className="info-title">删除 {items.length} 个媒体文件？</div>
+        <div className="info-sub">
+          {local ? '本地文件将移至 Mac 废纸篓。' : 'NAS 文件将被永久删除，无法恢复。本地文件移至废纸篓。'}
+        </div>
+        <div className="del-list">
+          {items.map((i) => (
+            <div className="del-row" key={i.id}>
+              <span className="del-badge">{i.sourceKind}</span>
+              <span className="del-path">
+                {i.sourceName} / {i.relativePath || i.title}
+              </span>
+              <span className="del-size">{i.formattedFileSize}</span>
+            </div>
+          ))}
+        </div>
+        {error && <div className="del-err">{error}</div>}
+        <div className="btn-row">
+          <button className="btn-secondary" disabled={busy} onClick={close}>
+            取消
+          </button>
+          {!error && (
+            <button id="delConfirmBtn" className="btn-danger" disabled={busy} onClick={confirmDelete}>
+              {local ? '移至废纸篓' : '永久删除'}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

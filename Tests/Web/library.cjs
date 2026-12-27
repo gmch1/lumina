@@ -25,7 +25,11 @@ async function check(browser, width) {
   await page.route('**/*', route => {
     const url = new URL(route.request().url()).pathname;
     if (url === '/api/private/lock') locked = true;
-    if (url.endsWith('/watched')) writes.push([url.split('/').at(-2), route.request().postDataJSON().fingerprint]);
+    if (url.endsWith('/watched')) {
+      const id = url.split('/').at(-2);
+      writes.push([id, route.request().postDataJSON().fingerprint]);
+      items.find(item => item.id === id).isWatched = true;
+    }
     if (url === '/api/library') return route.fulfill({ status: 503, json: {} });
     if (url === '/api/private/library') return route.fulfill({ json: library });
     if (url.startsWith('/api/')) return route.fulfill({ json: {} });
@@ -35,7 +39,7 @@ async function check(browser, width) {
   });
 
   async function markWatched() {
-    const previous = await page.locator('.windowed').first().elementHandle();
+    const refreshed = page.waitForResponse(r => r.url().endsWith('/api/private/library'));
     await page.evaluate(() => {
       const button = [...document.querySelectorAll('[data-more-id]')].find(el => {
         const r = el.getBoundingClientRect();
@@ -44,7 +48,9 @@ async function check(browser, width) {
       button.click();
     });
     await page.locator('#cmToggleWatchedBtn').click();
-    await previous.waitForElementState('hidden');
+    await refreshed;
+    const [id] = writes.at(-1);
+    await page.locator(`[data-play-id="${id}"] .watched-badge`).first().waitFor({state:'attached'});
   }
 
   await page.goto('http://localhost/private');

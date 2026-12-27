@@ -55,7 +55,7 @@ async function check(browser, width, privateSpace) {
     await page.locator('[data-transport=pause]').click();
     await page.locator('[data-transport=play]').click();
     await page.locator('#castSeek').fill('72');
-    await page.locator('#castSeek').dispatchEvent('change');
+    // Playwright fill on a range input already dispatches change.
     await page.locator('[data-transport=stop]').click();
     await page.locator('#castControls').waitFor({state:'hidden'});
     assert(!await page.locator('#webCastPill').isVisible());
@@ -72,15 +72,16 @@ async function check(browser, width, privateSpace) {
     await page.locator('#castRefresh').click();
     await page.keyboard.press('Escape');
     await page.locator('#castDialog').waitFor({state:'hidden'});
+    delayRefresh = false;
+    await page.locator('[data-more-id="movie"]').evaluate(el => el.click());
+    await page.locator('#cmCastBtn').click();
+    await device.waitFor();
     assert(!await page.locator('#castRefresh').isDisabled());
     assert(!await page.locator('#castPlayPauseBtn').isDisabled());
-    delayRefresh = false;
     assert(heldRefresh);
     await heldRefresh.fulfill({json: {}});
     if (width === 1360) {
-      await page.locator('[data-more-id="movie"]').evaluate(el => el.click());
       const silent = page.waitForRequest(r => r.url().endsWith('/api/cast') && r.method() === 'GET');
-      await page.locator('#cmCastBtn').click();
       await silent;
       assert(!await page.locator('#castRefresh').isDisabled());
       assert.equal(await page.locator('#castMessage').textContent(), '');

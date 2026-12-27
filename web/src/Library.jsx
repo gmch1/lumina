@@ -1,0 +1,340 @@
+import { memo, useLayoutEffect, useRef, useMemo } from 'react'
+import { buildFolderListing } from './catalog'
+import Windowed from './Windowed'
+
+function Cover({ url }) {
+  const ready = (e) => e.currentTarget.parentNode.classList.add('img-ready')
+  return (
+    url && (
+      <img
+        loading="lazy"
+        decoding="async"
+        alt=""
+        src={url}
+        onLoad={(e) => {
+          e.currentTarget.classList.add('loaded')
+          ready(e)
+        }}
+        onError={ready}
+      />
+    )
+  )
+}
+
+function Card({ entry, kind, actions }) {
+  const folder = kind === 'folders' ? entry : null
+  const series = kind === 'series'
+  const item = folder?.singleItem || entry
+  const directory = folder && !folder.singleItem
+  const url = entry.coverUrl || item.thumbUrl
+  const title = item.title || entry.name
+  const more = directory ? { 'data-folder-more': entry.path } : { 'data-more-id': item.id }
+  const run = () =>
+    directory ? actions.folder(entry.path) : series ? actions.series(item) : actions.play(item)
+  const data = directory
+    ? { 'data-folder-path': entry.path }
+    : series
+      ? { 'data-series-id': item.id }
+      : { 'data-play-id': item.id, 'data-kind': item.mediaKind }
+  const subtitle = directory
+    ? entry.itemCount + ' 个文件'
+    : item.isDownloading
+      ? '下载未完成'
+      : [item.year, item.secondaryTitle || item.videoCodec || (series ? '剧集' : '')]
+          .filter(Boolean)
+          .join(' · ') || item.formattedFileSize
+  return (
+    <div
+      className="card"
+      {...data}
+      onClick={run}
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && e.target === e.currentTarget) run()
+      }}
+    >
+      {folder && <div className="folder-tab-edge" />}
+      <div className={'card-thumb' + (url ? '' : ' img-ready')}>
+        <Cover key={url} url={url} />
+        <div className="card-vignette" />
+        <div className="card-top">
+          <div className="chips">
+            {folder && <span className="folder-badge">文件夹</span>}
+            {(item.isDownloading || !!entry.downloadingCount) && (
+              <span className="pill downloading">下载中</span>
+            )}
+            {item.resolutionBadge && (
+              <span className={item.resolutionBadge === '4K' ? 'pill accent' : 'pill'}>
+                {item.resolutionBadge}
+              </span>
+            )}
+            {item.hdrType && <span className="pill accent">{item.hdrType}</span>}
+            {item.isWatched && <span className="watched-badge">已看</span>}
+          </div>
+          {series ? (
+            <span className="dur-pill">{item.episodeCountText}</span>
+          ) : (
+            <button
+              className="card-more-btn"
+              {...more}
+              aria-label="更多操作"
+              onClick={(e) => {
+                e.stopPropagation()
+                actions.menu(e, directory ? 'folder' : 'item', item)
+              }}
+            >
+              •••
+            </button>
+          )}
+        </div>
+        {!directory && !series && !item.isDownloading && (
+          <div className="play-hover">
+            <div className="play-circle">▶</div>
+          </div>
+        )}
+        <div className="card-bottom" style={{ bottom: item.isInProgress ? 12 : 9 }}>
+          {item.episodeCode ? <span className="dur-pill">{item.episodeCode}</span> : <span />}
+          {(directory || item.formattedDuration) && (
+            <span className="dur-pill">{directory ? entry.itemCount + ' 项' : item.formattedDuration}</span>
+          )}
+        </div>
+        {item.isInProgress && (
+          <div className="progress-track">
+            <div
+              className="progress-fill"
+              style={{ width: Math.max(4, Math.min(100, item.progress * 100)) + '%' }}
+            />
+          </div>
+        )}
+      </div>
+      <div className="card-title">{title}</div>
+      <div className="card-sub">{subtitle}</div>
+    </div>
+  )
+}
+function SourceCard({ source: s, open }) {
+  return (
+    <div className="lib-card" data-open-source={s.id} onClick={() => open(s.id)}>
+      <Cover url={s.thumbUrl} />
+      <div className="lib-card-grad" />
+      <div className="lib-card-inner">
+        <div className="lib-card-top">
+          <span className={'lib-cat-pill ' + s.contentType}>{s.contentTypeLabel || '媒体库'}</span>
+          <span className="dur-pill">{s.kind}</span>
+        </div>
+        <div>
+          <div className="lib-card-title">{s.name}</div>
+          <div className="lib-card-sub">{s.itemCount || 0} 项内容</div>
+        </div>
+      </div>
+    </div>
+  )
+}
+const shelves = [
+  ['sources', '我的媒体'],
+  ['continueWatching', '继续观看'],
+  ['series', '剧集'],
+  ['movies', '电影'],
+  ['recentlyAdded', '最近添加'],
+  ['homeMedia', '家庭视频与照片'],
+]
+export const Library = memo(function Library({ lib, route, query, actions, privateMode, error, retry }) {
+  const container = useRef()
+  const { source, series, season, folder = '', mode } = route
+  const id = JSON.stringify([source, series, season, folder, mode, query])
+  useLayoutEffect(() => {
+    container.current.scrollTop = 0
+  }, [id])
+  const matches = useMemo(() => {
+    if (!query || !lib) return []
+    const term = query.toLowerCase()
+    return lib.allItems.filter((item) =>
+      [item.title, item.secondaryTitle, item.seriesName, item.relativePath].some((value) =>
+        value?.toLowerCase().includes(term),
+      ),
+    )
+  }, [query, lib])
+  function cards(items, kind, horizontal = false) {
+    return (
+      <Windowed items={items} horizontal={horizontal}>
+        {(entry) =>
+          kind === 'sources' ? (
+            <SourceCard key={entry.id} source={entry} open={actions.source} />
+          ) : (
+            <Card key={entry.id || entry.path} entry={entry} kind={kind} actions={actions} />
+          )
+        }
+      </Windowed>
+    )
+  }
+  function page() {
+    if (error)
+      return (
+        <div className="empty">
+          {error}
+          <p>
+            <button className="btn-primary" id="retryLoadAllBtn" onClick={retry}>
+              重新连接
+            </button>
+          </p>
+        </div>
+      )
+    if (!lib) return <div className="empty">正在加载媒体库…</div>
+    if (query)
+      return matches.length ? (
+        <>
+          <h2>搜索结果 ({matches.length})</h2>
+          {cards(matches)}
+        </>
+      ) : (
+        <div className="empty">未找到匹配「{query}」的内容</div>
+      )
+    const show = lib.series.find((s) => s.id === series)
+    if (show) {
+      const seasons = show.seasons || [],
+        sn = seasons.includes(season) ? season : seasons[0] || 1
+      const eps = show.episodes.filter((e) => (e.seasonNumber || 1) === sn)
+      const next =
+        show.episodes.find((e) => e.id === show.nextUpId && !e.isDownloading) ||
+        show.episodes.find((e) => !e.isDownloading) ||
+        eps[0]
+      return (
+        <>
+          <div className="hero" style={{ height: 290 }}>
+            {show.thumbUrl && <img src={show.thumbUrl} alt="" />}
+            <div className="hero-grad" />
+            <div className="hero-body">
+              <div className="badges">
+                <span className="pill accent">剧集</span>
+                <span className="pill">{show.episodeCountText}</span>
+              </div>
+              <div className="hero-title">{show.title}</div>
+              <div className="hero-sub">{show.secondaryTitle}</div>
+              <div className="btn-row">
+                {next && (
+                  <button className="btn-primary" data-play-id={next.id} onClick={() => actions.play(next)}>
+                    ▶ {next.isInProgress ? '继续播放' : '立即播放'} {next.episodeCode}
+                  </button>
+                )}
+                <button
+                  className="btn-danger-ghost"
+                  id="deleteSeriesBtn"
+                  onClick={() => actions.remove(show.episodes)}
+                >
+                  删除剧集
+                </button>
+              </div>
+            </div>
+          </div>
+          {seasons.length > 1 && (
+            <div className="season-tabs">
+              {seasons.map((n) => (
+                <button
+                  key={n}
+                  data-season={n}
+                  className={'season-tab' + (sn === n ? ' active' : '')}
+                  onClick={() => actions.series(show, n)}
+                >
+                  第 {n} 季
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="section">
+            <div className="section-head">
+              <h2>第 {sn} 季</h2>
+              <span className="section-count">共 {eps.length} 集</span>
+            </div>
+            {cards(eps)}
+          </div>
+        </>
+      )
+    }
+    const src = lib.sources?.find((s) => s.id === source)
+    if (src) {
+      const all = lib.bySource.get(source) || []
+      const folders = mode === 'folders'
+      const listing = folders ? buildFolderListing(all, folder) : { folders: [], files: all }
+      const parts = folder.split('/').filter(Boolean)
+      return (
+        <>
+          <div className="sub-toolbar">
+            <div className="breadcrumbs">
+              {folders && folder ? (
+                [src.name, ...parts].map((name, i) => {
+                  const path = parts.slice(0, i).join('/')
+                  return (
+                    <button
+                      key={path}
+                      className="crumb-btn"
+                      data-crumb-path={path}
+                      onClick={() => actions.folder(path)}
+                    >
+                      {i ? '› ' : ''}
+                      {name}
+                    </button>
+                  )
+                })
+              ) : (
+                <span>
+                  {src.contentTypeLabel} · {src.kind} · 共 {all.length} 项
+                </span>
+              )}
+            </div>
+            <div className="chips">
+              <div className="view-seg">
+                {['flat', 'folders'].map((m) => (
+                  <button
+                    key={m}
+                    className={'view-seg-btn' + (mode === m ? ' active' : '')}
+                    data-src-mode={m}
+                    onClick={() => actions.mode(m)}
+                  >
+                    {m === 'flat' ? '平铺' : '文件夹'}
+                  </button>
+                ))}
+              </div>
+              <button
+                className="scrape-pill-btn"
+                id="pageScrapeBtn"
+                onClick={() => actions.job('/sources/' + src.id + '/scrape')}
+              >
+                ✦ 一键刮削
+              </button>
+            </div>
+          </div>
+          {!!listing.folders.length && (
+            <div style={{ marginBottom: 24 }}>{cards(listing.folders, 'folders')}</div>
+          )}
+          {!!listing.files.length && cards(listing.files)}
+          {!listing.folders.length && !listing.files.length && <div className="empty">该目录为空</div>}
+        </>
+      )
+    }
+    if (!shelves.some(([k]) => lib[k]?.length))
+      return (
+        <div className="empty">
+          <p>{privateMode ? '隐私空间暂无媒体库' : '还没有添加媒体库'}</p>
+          <button className="btn-primary" id="emptyAddSourceBtn" onClick={actions.add}>
+            + 添加媒体库
+          </button>
+        </div>
+      )
+    return shelves.map(([kind, label]) =>
+      lib[kind]?.length ? (
+        <section className="section" key={kind}>
+          <div className="section-head">
+            <h2>{label}</h2>
+            <span className="section-count">{lib[kind].length}</span>
+          </div>
+          {cards(lib[kind], kind, true)}
+        </section>
+      ) : null,
+    )
+  }
+  return (
+    <div className="content" id="content" ref={container}>
+      <div key={id}>{page()}</div>
+    </div>
+  )
+})

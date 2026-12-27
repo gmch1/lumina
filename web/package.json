@@ -1,0 +1,19 @@
+{
+  "name": "lumina-web",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --webpack",
+    "build": "next build --webpack && node scripts/package.mjs",
+    "test": "node scripts/test.mjs"
+  },
+  "dependencies": {
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "playwright-core": "1.61.1",
+    "parse5": "7.3.0",
+    "prettier": "3.6.2"
+  }
+}
