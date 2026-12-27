@@ -83,7 +83,16 @@ final class DLNATests: XCTestCase {
         let device = try DLNARenderer.parse(Data(xml.utf8), location: url, peer: peer, localIP: "192.168.1.10")
         XCTAssertEqual(device.name, "投影仪 & 客厅")
         XCTAssertEqual(device.transport.url.absoluteString, "http://192.168.1.34:8200/play")
-        for invalid in ["file:///tmp/info", "http://localhost/", "http://192.168.1.35/", "//127.0.0.1/",
+        let colonControlXML = """
+        <root xmlns="urn:schemas-upnp-org:device-1-0"><device><deviceType>\(UPnP.renderer)</deviceType>
+        <friendlyName>客厅设备</friendlyName><UDN>uuid:5678</UDN>
+        <serviceList><service><serviceType>\(UPnP.transport)</serviceType>
+        <controlURL>_urn:schemas-upnp-org:service:AVTransport_control</controlURL></service></serviceList>
+        </device><URLBase>http://\(peer):49152</URLBase></root>
+        """
+        let colonDevice = try DLNARenderer.parse(Data(colonControlXML.utf8), location: url, peer: peer, localIP: "192.168.1.10")
+        XCTAssertEqual(colonDevice.transport.url.absoluteString, "http://\(peer):49152/_urn:schemas-upnp-org:service:AVTransport_control")
+        for invalid in ["file:///tmp/info", "file:/tmp/info", "http://localhost/", "http://192.168.1.35/", "//127.0.0.1/",
                         "http://user@192.168.1.34/"] {
             XCTAssertNil(DLNARenderer.pinnedURL(invalid, peer: peer, relativeTo: url))
         }

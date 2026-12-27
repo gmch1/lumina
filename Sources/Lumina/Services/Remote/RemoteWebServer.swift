@@ -2993,7 +2993,7 @@ final class RemoteWebServer: ObservableObject {
         if isHTTPInput {
             args += ["-multiple_requests", "0"]
         }
-        args += ["-i", inputArg, "-map", "0:v:0", "-map", "0:a:0?"]
+        args += ["-i", inputArg, "-map", "0:v:0", "-map", "0:a:0?", "-map_chapters", "-1"]
 
         if remuxVideoCopy {
             // Lossless video remux (-c:v copy): 100% original picture quality, <1% CPU!

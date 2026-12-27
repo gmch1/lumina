@@ -18,8 +18,23 @@ struct DLNARenderer: Identifiable, Sendable {
     // SSDP is unauthenticated. Never follow an advertised address to a different
     // host, accept credentials, use a proxy, or follow redirects.
     static func pinnedURL(_ raw: String, peer: String, relativeTo base: URL? = nil) -> URL? {
-        guard raw.count <= 2048, !raw.contains("\\"), DLNALink.number(peer) != nil,
-              let url = URL(string: raw, relativeTo: base)?.absoluteURL,
+        guard raw.count <= 2048, !raw.contains("\\"), DLNALink.number(peer) != nil else { return nil }
+        let candidate: String
+        if let base, !raw.hasPrefix("/"), !raw.hasPrefix("//"), !raw.contains("://"),
+           let colon = raw.firstIndex(of: ":"),
+           (raw.firstIndex(of: "/").map { colon < $0 } ?? true) {
+            // Many UPnP renderers (e.g. CyberLink/Cling/Android TV/Xiaomi/Redmi) emit relative controlURLs
+            // like `_urn:schemas-upnp-org:service:AVTransport_control` without a leading slash.
+            // Without `./` or `/`, RFC 3986 URL(string:relativeTo:) mistakes the colon prefix for a URI scheme.
+            let prefix = raw[..<colon].lowercased()
+            if ["file", "http", "https", "ftp", "ftps", "data", "javascript", "ws", "wss"].contains(prefix) {
+                return nil
+            }
+            candidate = base.path.isEmpty ? "/" + raw : "./" + raw
+        } else {
+            candidate = raw
+        }
+        guard let url = URL(string: candidate, relativeTo: base)?.absoluteURL,
               url.scheme?.lowercased() == "http", url.host == peer, url.user == nil,
               url.password == nil, url.fragment == nil, (1...65535).contains(url.port ?? 80) else { return nil }
         return url
