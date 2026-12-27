@@ -33,7 +33,7 @@ final class Cast {
     }
 
     void show() {
-        host.present(dialog);
+        if (!host.present(dialog)) return;
         send("refresh","");
     }
 

@@ -163,8 +163,8 @@ public final class MainActivity extends Activity {
 
     void toast(String text) { Toast.makeText(this,text,Toast.LENGTH_SHORT).show(); }
 
-    void present(Dialog dialog) {
-        if (isFinishing() || isDestroyed() || !started) return;
+    boolean present(Dialog dialog) {
+        if (isFinishing() || isDestroyed() || !started) return false;
         if (server != null && server.privateSpace && dialog.getWindow() != null)
             dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         overlays.add(dialog);
@@ -179,6 +179,7 @@ public final class MainActivity extends Activity {
             }
         });
         dialog.show();
+        return true;
     }
 
     void dismissOverlays() {
@@ -456,9 +457,14 @@ public final class MainActivity extends Activity {
             if (photos.contains(f)) present(new PhotoViewer(this,photos,f));
             return;
         }
+        if (isFinishing() || isDestroyed() || !started) return;
         attempt++;
-        playback = new Playback(this,f,position);
-        present(playback);
+        Playback next = new Playback(this,f,position);
+        if (!present(next)) {
+            getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(BG));
+            return;
+        }
+        playback = next;
     }
 
     private void back() {

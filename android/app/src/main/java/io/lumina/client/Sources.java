@@ -120,7 +120,7 @@ final class Sources {
         var dialog = new AlertDialog.Builder(host).setTitle(edit ? "编辑连接" : "添加网络库")
                 .setView(container).setNegativeButton("取消",null).setPositiveButton("保存",null).create();
         dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        host.present(dialog);
+        if (!host.present(dialog)) return;
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String proto = KINDS[kind.getSelectedItemPosition()];
             if (text(address).isEmpty() || ((proto.equals("smb") || proto.equals("nfs")) && text(share).isEmpty())) {

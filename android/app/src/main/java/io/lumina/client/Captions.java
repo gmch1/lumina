@@ -15,6 +15,7 @@ final class Captions {
     private final String path;
     private Subtitle track;
     private java.util.List<androidx.media3.common.text.Cue> lastCues = Collections.emptyList();
+    private boolean disabled;
     private int version;
     private AlertDialog picker;
 
@@ -44,6 +45,8 @@ final class Captions {
                     picker = new AlertDialog.Builder(host).setTitle(ids.isEmpty() ? "未找到外挂字幕" : "外挂字幕")
                             .setItems(labels.toArray(new String[0]),(d,i) -> {
                                 track = null;
+                                disabled = (i == 0);
+                                lastCues = Collections.emptyList();
                                 view.setCues(Collections.emptyList());
                                 if (i > 0) select(ids.get(i-1));
                             }).create();
@@ -60,7 +63,11 @@ final class Captions {
                 byte[] bytes = server.bytes(path + "/" + index + ".vtt",4 << 20);
                 Subtitle parsed = new WebvttParser().parseToLegacySubtitle(bytes,0,bytes.length);
                 host.runOnUiThread(() -> {
-                    if (ticket == version && server == host.server) track = parsed;
+                    if (ticket == version && server == host.server) {
+                        disabled = false;
+                        lastCues = Collections.emptyList();
+                        track = parsed;
+                    }
                 });
             } catch (Exception e) { fail(ticket); }
         });
@@ -73,7 +80,7 @@ final class Captions {
     }
 
     void setEmbeddedCues(java.util.List<androidx.media3.common.text.Cue> cues) {
-        if (track != null) return;
+        if (disabled || track != null) return;
         if (!cues.equals(lastCues)) {
             lastCues = cues;
             view.setCues(cues);
@@ -81,7 +88,7 @@ final class Captions {
     }
 
     void update(long positionMs) {
-        if (track == null) return;
+        if (disabled || track == null) return;
         var cues = track.getCues(positionMs * 1000);
         if (!cues.equals(lastCues)) {
             lastCues = cues;
@@ -96,6 +103,7 @@ final class Captions {
     void close() {
         version++;
         dismissPicker();
+        disabled = false;
         track = null;
         lastCues = Collections.emptyList();
         view.setCues(Collections.emptyList());

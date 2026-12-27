@@ -61,7 +61,9 @@ final class Server {
             if (!req.url().toString().startsWith(api)) throw new IOException("地址不匹配");
             if (privateSpace) {
                 String url = req.url().toString();
-                if (revoked || (closed && !url.endsWith("/lock") && !url.endsWith("/progress")))
+                boolean isLock = url.equals(api + "lock");
+                boolean isProgress = url.endsWith("/progress");
+                if (!isLock && (revoked || (closed && !isProgress)))
                     throw new IOException("已锁定");
                 req = req.newBuilder().header("X-Lumina-Private-Token", token).build();
             }
@@ -261,14 +263,25 @@ final class Server {
         });
     }
 
+    private void cancelNonWriteCalls() {
+        for (Call c : http.dispatcher().queuedCalls()) {
+            String url = c.request().url().toString();
+            if (!url.endsWith("/progress") && !url.endsWith("/lock")) c.cancel();
+        }
+        for (Call c : http.dispatcher().runningCalls()) {
+            String url = c.request().url().toString();
+            if (!url.endsWith("/progress") && !url.endsWith("/lock")) c.cancel();
+        }
+    }
+
     void close() {
         if (closed) return;
         closed = true;
         expired = null;
         images.shutdownNow();
         cache.evictAll();
+        cancelNonWriteCalls();
         if (privateSpace) {
-            http.dispatcher().cancelAll();
             // Queue lock revocation behind any pending final playback progress save on `writes`.
             writes.execute(() -> {
                 revoked = true;
@@ -279,8 +292,7 @@ final class Server {
                 http.connectionPool().evictAll();
             });
         } else {
-            http.dispatcher().cancelAll();
-            http.connectionPool().evictAll();
+            writes.execute(() -> http.connectionPool().evictAll());
         }
     }
 }

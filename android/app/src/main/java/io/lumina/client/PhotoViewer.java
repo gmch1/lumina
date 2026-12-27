@@ -16,7 +16,8 @@ final class PhotoViewer extends Dialog {
     private final List<Server.Film> photos;
     private final ImageView image;
     private final TextView caption;
-    private int index, revision;
+    private int index;
+    private volatile int revision;
     private Future<?> fetch;
     private volatile okhttp3.Call activeCall;
     private long lastScaleEndMs;
@@ -131,7 +132,13 @@ final class PhotoViewer extends Dialog {
         String title = "  " + (index+1) + " / " + photos.size() + "   " + film.title;
         fetch = host.io.submit(() -> {
             try {
-                byte[] raw = server.bytes("photo/" + film.id, 50 << 20, c -> activeCall = c);
+                if (ticket != revision) return;
+                byte[] raw = server.bytes("photo/" + film.id, 50 << 20, c -> {
+                    if (ticket != revision) { c.cancel(); return; }
+                    activeCall = c;
+                    if (ticket != revision) c.cancel();
+                });
+                if (ticket != revision) return;
                 Bitmap bitmap = decode(raw);
                 host.runOnUiThread(() -> {
                     if (ticket != revision || server != host.server) {

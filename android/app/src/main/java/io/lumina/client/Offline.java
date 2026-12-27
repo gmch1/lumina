@@ -12,15 +12,21 @@ final class Offline {
     private final MainActivity host;
     private final File folder;
     private okhttp3.Call download;
+    private volatile String activeKey;
 
     Offline(MainActivity host) {
         this.host = host;
         folder = new File(host.getNoBackupFilesDir(),"videos");
-        // Cold launch: no download can be active yet, so prune orphaned .part/.video files immediately.
+        // Cold launch: prune orphaned .part/.video files not belonging to an active download.
         host.io.execute(() -> {
+            long cutoff = System.currentTimeMillis() - 60000L;
             File[] stale = folder.listFiles((dir,name) -> name.endsWith(".part") || (name.endsWith(".video")
                     && !new File(dir,name.replace(".video",".json")).exists()));
-            if (stale != null) for (File f : stale) f.delete();
+            if (stale != null) for (File f : stale) {
+                String key = activeKey;
+                if (key != null && f.getName().startsWith(key)) continue;
+                if (f.lastModified() < cutoff || key == null) f.delete();
+            }
         });
     }
 
@@ -38,10 +44,12 @@ final class Offline {
                 .setMessage("请保持应用在前台，离线播放需要设备支持原片格式。")
                 .setView(bar).setNegativeButton("取消",(d,w) -> call.cancel()).create();
         dialog.setOnCancelListener(d -> call.cancel());
-        host.present(dialog);
+        if (!host.present(dialog)) return;
         if (dialog.getWindow() != null)
             dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         download = call;
+        String key = UUID.randomUUID().toString();
+        activeKey = key;
         host.transfers.execute(() -> {
             File[] existing = folder.listFiles((d,n) -> n.endsWith(".json"));
             if (existing != null) for (File meta : existing) {
@@ -50,6 +58,7 @@ final class Offline {
                             java.nio.charset.StandardCharsets.UTF_8));
                     if (item.id.equals(obj.optString("id")) && item.fingerprint.equals(obj.optString("fingerprint"))
                             && new File(folder, meta.getName().replace(".json",".video")).isFile()) {
+                        if (key.equals(activeKey)) activeKey = null;
                         host.runOnUiThread(() -> {
                             if (download == call) download = null;
                             if (dialog.isShowing()) dialog.dismiss();
@@ -59,7 +68,6 @@ final class Offline {
                     }
                 } catch (Exception ignored) {}
             }
-            String key = UUID.randomUUID().toString();
             File data = new File(folder,key + ".video");
             File meta = new File(folder,key + ".json");
             File pending = new File(folder,key + ".part");
@@ -95,6 +103,8 @@ final class Offline {
                 data.delete();
                 pending.delete();
                 meta.delete();
+            } finally {
+                if (key.equals(activeKey)) activeKey = null;
             }
             boolean ok = finished;
             host.runOnUiThread(() -> {

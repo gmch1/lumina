@@ -59,7 +59,7 @@ final class Privacy {
                 .setView(fields).setPositiveButton(setup ? "设置并进入" : "解锁",null)
                 .setNegativeButton("取消",null).create();
         dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        host.present(dialog);
+        if (!host.present(dialog)) return;
         var submit = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
         submit.setOnClickListener(v -> {
             String value = pin.getText().toString();
