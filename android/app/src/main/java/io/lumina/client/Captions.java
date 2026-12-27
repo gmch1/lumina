@@ -1,6 +1,10 @@
 package io.lumina.client;
 
 import android.app.AlertDialog;
+import android.widget.ArrayAdapter;
+import androidx.media3.common.C;
+import androidx.media3.common.Player;
+import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.extractor.text.Subtitle;
 import androidx.media3.extractor.text.webvtt.WebvttParser;
 import androidx.media3.ui.SubtitleView;
@@ -21,39 +25,73 @@ final class Captions {
 
     Captions(MainActivity host, Server.Film item) {
         this.host = host;
-        server = host.server;
+        server = item.local == null ? host.server : null;
         path = "subtitles/" + item.id;
         view = new SubtitleView(host);
         view.setFixedTextSize(android.util.TypedValue.COMPLEX_UNIT_SP,19);
     }
 
-    void choose() {
+    void choose(Player player) {
+        if (player == null) return;
         int ticket = ++version;
+        var labels = new ArrayAdapter<String>(host, android.R.layout.simple_list_item_1);
+        var actions = new ArrayList<Runnable>();
+        labels.add("关闭字幕");
+        actions.add(() -> {
+            disabled = true;
+            track = null;
+            clearCues();
+        });
+        int number = 0;
+        for (var group : player.getCurrentTracks().getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_TEXT) continue;
+            for (int i = 0; i < group.length; i++) {
+                if (!group.isTrackSupported(i)) continue;
+                var format = group.getTrackFormat(i);
+                String name = format.label != null ? format.label : format.language;
+                labels.add("内嵌字幕 " + (++number) + (name == null ? "" : " · " + name));
+                var override = new TrackSelectionOverride(group.getMediaTrackGroup(), i);
+                actions.add(() -> {
+                    disabled = false;
+                    track = null;
+                    clearCues();
+                    player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                            .setOverrideForType(override).build());
+                    setEmbeddedCues(player.getCurrentCues().cues);
+                });
+            }
+        }
+        picker = new AlertDialog.Builder(host).setTitle(server == null ? "字幕" : "字幕 · 正在查找外挂字幕…")
+                .setAdapter(labels,(d,i) -> actions.get(i).run()).create();
+        if (!host.present(picker) || server == null) return;
         host.io.execute(() -> {
             try {
                 var subtitles = server.request(path,null).getJSONArray("subtitles");
-                var labels = new ArrayList<String>();
+                var names = new ArrayList<String>();
                 var ids = new ArrayList<Integer>();
-                labels.add("关闭字幕");
                 for (int i = 0; i < subtitles.length(); i++) {
                     var sub = subtitles.getJSONObject(i);
-                    labels.add(sub.getString("label"));
+                    names.add(sub.getString("label"));
                     ids.add(sub.getInt("index"));
                 }
                 host.runOnUiThread(() -> {
-                    if (ticket != version || server != host.server) return;
-                    picker = new AlertDialog.Builder(host).setTitle(ids.isEmpty() ? "未找到外挂字幕" : "外挂字幕")
-                            .setItems(labels.toArray(new String[0]),(d,i) -> {
-                                track = null;
-                                disabled = (i == 0);
-                                lastCues = Collections.emptyList();
-                                view.setCues(Collections.emptyList());
-                                if (i > 0) select(ids.get(i-1));
-                            }).create();
-                    host.present(picker);
+                    if (ticket != version || server != host.server || !picker.isShowing()) return;
+                    for (int id : ids) actions.add(() -> select(id));
+                    labels.addAll(names);
+                    picker.setTitle(ids.isEmpty() ? "未找到外挂字幕" : "字幕");
                 });
-            } catch (Exception e) { fail(ticket); }
+            } catch (Exception e) {
+                host.runOnUiThread(() -> {
+                    if (ticket == version && picker.isShowing()) picker.setTitle("外挂字幕列表加载失败");
+                });
+            }
         });
+    }
+
+    private void clearCues() {
+        lastCues = Collections.emptyList();
+        view.setCues(lastCues);
     }
 
     private void select(int index) {
@@ -65,7 +103,7 @@ final class Captions {
                 host.runOnUiThread(() -> {
                     if (ticket == version && server == host.server) {
                         disabled = false;
-                        lastCues = Collections.emptyList();
+                        clearCues();
                         track = parsed;
                     }
                 });
@@ -105,7 +143,6 @@ final class Captions {
         dismissPicker();
         disabled = false;
         track = null;
-        lastCues = Collections.emptyList();
-        view.setCues(Collections.emptyList());
+        clearCues();
     }
 }

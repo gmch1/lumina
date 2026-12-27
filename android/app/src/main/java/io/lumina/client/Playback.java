@@ -35,7 +35,7 @@ final class Playback extends Dialog implements Player.Listener {
         host.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xff000000));
         film = item;
         server = item.local == null ? host.server : null;
-        captions = server == null ? null : new Captions(host,item);
+        captions = new Captions(host,item);
         checkpoint = start;
         compat = server != null && film.needsFix;
         Ui ui = host.ui;
@@ -49,19 +49,15 @@ final class Playback extends Dialog implements Player.Listener {
             }
         };
         stage.addView(surface,new FrameLayout.LayoutParams(FULL,FULL, Gravity.CENTER));
-        if (captions != null) {
-            captions.view.setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(64));
-            stage.addView(captions.view);
-        }
+        captions.view.setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(64));
+        stage.addView(captions.view);
         controls = ui.stack(true);
         controls.setOnApplyWindowInsetsListener((v, insets) -> {
             v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),
                     insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());
-            if (captions != null) {
-                captions.view.setPadding(insets.getSystemWindowInsetLeft() + ui.dp(16), 0,
-                        insets.getSystemWindowInsetRight() + ui.dp(16),
-                        insets.getSystemWindowInsetBottom() + ui.dp(64));
-            }
+            captions.view.setPadding(insets.getSystemWindowInsetLeft() + ui.dp(16), 0,
+                    insets.getSystemWindowInsetRight() + ui.dp(16),
+                    insets.getSystemWindowInsetBottom() + ui.dp(64));
             return insets;
         });
         var top = ui.stack(false);
@@ -69,11 +65,13 @@ final class Playback extends Dialog implements Player.Listener {
         top.addView(ui.button("返回",false,this::dismiss));
         var title = ui.label("  " + film.title,16,TEXT);
         top.addView(title,flex());
-        if (captions != null) top.addView(ui.button("字幕",false,captions::choose));
+        top.addView(ui.button("字幕",false,() -> captions.choose(player)));
         if (server != null && server.canCast) top.addView(ui.button("投屏",false,() -> {
+            ExoPlayer original = player;
             new Cast(host,film,position(),() -> {
+                if (!isShowing() || player == null || player != original) return;
                 handedOff = true;
-                if (player != null) player.pause();
+                player.pause();
             }).show();
         }));
         controls.addView(top,FULL,WRAP);
@@ -205,7 +203,7 @@ final class Playback extends Dialog implements Player.Listener {
     }
 
     @Override public void onCues(androidx.media3.common.text.CueGroup cueGroup) {
-        if (captions != null) captions.setEmbeddedCues(cueGroup.cues);
+        captions.setEmbeddedCues(cueGroup.cues);
     }
 
     @Override public void onEvents(Player p, Player.Events events) {
@@ -229,7 +227,7 @@ final class Playback extends Dialog implements Player.Listener {
         public void run() {
             if (player == null) return;
             long ms = position();
-            if (captions != null) captions.update(ms);
+            captions.update(ms);
             if (!dragging) {
                 seek.setEnabled(film.duration > 0 && ready);
                 seek.setProgress(film.duration > 0 ? (int)(ms * 10000 / film.duration) : 0);
@@ -252,7 +250,7 @@ final class Playback extends Dialog implements Player.Listener {
     }
 
     void suspend() {
-        if (captions != null) captions.dismissPicker();
+        captions.dismissPicker();
         if (player == null) return;
         checkpoint = position();
         save();
@@ -263,7 +261,7 @@ final class Playback extends Dialog implements Player.Listener {
     }
     @Override protected void onStop() {
         suspend();
-        if (captions != null) captions.close();
+        captions.close();
         host.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(BG));
         host.root.setVisibility(View.VISIBLE);
         super.onStop();

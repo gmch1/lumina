@@ -1,0 +1,4 @@
+<resources>
+    <string name="webdav_https">WebDAV 使用 HTTPS</string>
+    <string name="skip_tls_verification">跳过 TLS 证书验证（有冒充服务器的风险）</string>
+</resources>

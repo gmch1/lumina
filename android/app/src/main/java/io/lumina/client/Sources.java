@@ -110,12 +110,12 @@ final class Sources {
         password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         password.setSaveEnabled(false);
         var tls = new CheckBox(host);
-        tls.setText("WebDAV 使用 HTTPS");
+        tls.setText(R.string.webdav_https);
         tls.setChecked(src.optBoolean("useTLS",true));
         form.addView(tls);
         var insecureTls = new CheckBox(host);
-        insecureTls.setText("允许局域网自签名证书");
-        insecureTls.setChecked(src.optBoolean("allowInsecureTLS",true));
+        insecureTls.setText(R.string.skip_tls_verification);
+        insecureTls.setChecked(src.optBoolean("allowInsecureTLS",false));
         form.addView(insecureTls);
         var dialog = new AlertDialog.Builder(host).setTitle(edit ? "编辑连接" : "添加网络库")
                 .setView(container).setNegativeButton("取消",null).setPositiveButton("保存",null).create();
@@ -153,7 +153,7 @@ final class Sources {
         if (host.server != server) return;
         var waiting = new AlertDialog.Builder(host).setMessage("正在请求 Mac…")
                 .setNegativeButton("隐藏",null).create();
-        host.present(waiting);
+        if (!host.present(waiting)) return;
         host.transfers.execute(() -> {
             try {
                 server.request(path,payload);

@@ -12,22 +12,27 @@ final class Offline {
     private final MainActivity host;
     private final File folder;
     private okhttp3.Call download;
-    private volatile String activeKey;
+    private static final Set<String> active = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     Offline(MainActivity host) {
         this.host = host;
         folder = new File(host.getNoBackupFilesDir(),"videos");
-        // Cold launch: prune orphaned .part/.video files not belonging to an active download.
-        host.io.execute(() -> {
-            long cutoff = System.currentTimeMillis() - 60000L;
-            File[] stale = folder.listFiles((dir,name) -> name.endsWith(".part") || (name.endsWith(".video")
-                    && !new File(dir,name.replace(".video",".json")).exists()));
-            if (stale != null) for (File f : stale) {
-                String key = activeKey;
-                if (key != null && f.getName().startsWith(key)) continue;
-                if (f.lastModified() < cutoff || key == null) f.delete();
-            }
-        });
+        host.io.execute(() -> prune(folder,System.currentTimeMillis()));
+    }
+
+    static void prune(File folder, long now) {
+        File[] files = folder.listFiles((dir,name) -> name.endsWith(".part") || name.endsWith(".video"));
+        if (files == null) return;
+        for (File file : files) {
+            if (file.lastModified() >= now - 60000L) continue;
+            String name = file.getName();
+            String key = name.substring(0,name.lastIndexOf('.'));
+            if (active.contains(key)) continue;
+            // A download can finish between listing and pruning. Its index is
+            // published before the process-wide active marker is removed.
+            if (name.endsWith(".video") && new File(folder,key + ".json").exists()) continue;
+            file.delete();
+        }
     }
 
     void save(Server.Film item) {
@@ -49,7 +54,6 @@ final class Offline {
             dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         download = call;
         String key = UUID.randomUUID().toString();
-        activeKey = key;
         host.transfers.execute(() -> {
             File[] existing = folder.listFiles((d,n) -> n.endsWith(".json"));
             if (existing != null) for (File meta : existing) {
@@ -58,7 +62,6 @@ final class Offline {
                             java.nio.charset.StandardCharsets.UTF_8));
                     if (item.id.equals(obj.optString("id")) && item.fingerprint.equals(obj.optString("fingerprint"))
                             && new File(folder, meta.getName().replace(".json",".video")).isFile()) {
-                        if (key.equals(activeKey)) activeKey = null;
                         host.runOnUiThread(() -> {
                             if (download == call) download = null;
                             if (dialog.isShowing()) dialog.dismiss();
@@ -71,6 +74,7 @@ final class Offline {
             File data = new File(folder,key + ".video");
             File meta = new File(folder,key + ".json");
             File pending = new File(folder,key + ".part");
+            active.add(key);
             boolean finished = false;
             try (var response = call.execute()) {
                 if (!response.isSuccessful() || response.body() == null || response.body().contentLength() != item.size)
@@ -104,7 +108,7 @@ final class Offline {
                 pending.delete();
                 meta.delete();
             } finally {
-                if (key.equals(activeKey)) activeKey = null;
+                active.remove(key);
             }
             boolean ok = finished;
             host.runOnUiThread(() -> {

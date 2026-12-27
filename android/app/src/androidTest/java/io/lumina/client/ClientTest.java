@@ -114,6 +114,12 @@ public class ClientTest {
                 SystemClock.sleep(400);
                 onView(withText("简体中文")).perform(click());
                 assertTrue(subtitles.await(5,TimeUnit.SECONDS));
+                onView(withText("字幕")).perform(click());
+                onView(withText(org.hamcrest.Matchers.startsWith("内嵌字幕 1"))).perform(click());
+                onView(withText("字幕")).perform(click());
+                onView(withText("关闭字幕")).perform(click());
+                onView(withText("字幕")).perform(click());
+                onView(withText(org.hamcrest.Matchers.startsWith("内嵌字幕 1"))).perform(click());
                 onView(withText("原画")).perform(click());
                 var stream = transcodes.poll(6,TimeUnit.SECONDS);
                 assertNotNull(stream);

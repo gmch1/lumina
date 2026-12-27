@@ -19,7 +19,7 @@ final class PhotoViewer extends Dialog {
     private int index;
     private volatile int revision;
     private Future<?> fetch;
-    private volatile okhttp3.Call activeCall;
+    private okhttp3.Call activeCall;
     private long lastScaleEndMs;
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
@@ -122,22 +122,22 @@ final class PhotoViewer extends Dialog {
     }
 
     private void move(int delta) {
-        cancelFetch();
         int ticket = ++revision;
+        cancelFetch();
         index = Math.floorMod(index + delta, photos.size());
         var film = photos.get(index);
         zoom(1);
         image.setImageDrawable(null);
         caption.setText("  加载中…");
         String title = "  " + (index+1) + " / " + photos.size() + "   " + film.title;
+        // Register on the UI thread before starting the worker so a stale task
+        // cannot replace the next photo's cancellation handle.
+        var call = server.readCall("photo/" + film.id);
+        activeCall = call;
         fetch = host.io.submit(() -> {
             try {
                 if (ticket != revision) return;
-                byte[] raw = server.bytes("photo/" + film.id, 50 << 20, c -> {
-                    if (ticket != revision) { c.cancel(); return; }
-                    activeCall = c;
-                    if (ticket != revision) c.cancel();
-                });
+                byte[] raw = server.bytes(call, 50 << 20);
                 if (ticket != revision) return;
                 Bitmap bitmap = decode(raw);
                 host.runOnUiThread(() -> {

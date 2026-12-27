@@ -13,7 +13,7 @@ import io.lumina.client.Server.Film;
 
 public final class MainActivity extends Activity {
     final ExecutorService io = Executors.newFixedThreadPool(4);
-    final ExecutorService transfers = Executors.newCachedThreadPool();
+    final ExecutorService transfers = Executors.newFixedThreadPool(2);
     Ui ui;
     Server server;
     boolean started;

@@ -64,8 +64,9 @@ final class Cast {
                 }
                 JSONObject data = result;
                 host.runOnUiThread(() -> {
-                    if (seq != requestSeq || host.server != server || host.isDestroyed() || !dialog.isShowing()) return;
+                    if (seq != requestSeq || host.server != server || host.isDestroyed()) return;
                     if ("cast".equals(action)) onCast.run();
+                    if (!dialog.isShowing()) return;
                     render(data);
                     if ("refresh".equals(action) && data.optJSONArray("devices") != null
                             && data.optJSONArray("devices").length() == 0) {

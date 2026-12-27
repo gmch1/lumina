@@ -35,7 +35,7 @@ final class Server {
     private static final Pattern ADDRESS = Pattern.compile(
             "(?:http://)?(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})(?::(\\d{1,5}))?/?");
     private static final Pattern ID = Pattern.compile("[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}");
-    private static final ExecutorService writes = Executors.newSingleThreadExecutor();
+    private final ExecutorService writes = Executors.newSingleThreadExecutor();
     private final ThreadPoolExecutor images = new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(64), new ThreadPoolExecutor.DiscardOldestPolicy());
     private final LruCache<String, Bitmap> cache = new LruCache<>(16 * 1024 * 1024) {
@@ -191,12 +191,14 @@ final class Server {
     }
 
     byte[] bytes(String path, int limit) throws IOException {
-        return bytes(path, limit, null);
+        return bytes(readCall(path), limit);
     }
 
-    byte[] bytes(String path, int limit, java.util.function.Consumer<Call> onCall) throws IOException {
-        Call call = http.newCall(new Request.Builder().url(api + path).build());
-        if (onCall != null) onCall.accept(call);
+    Call readCall(String path) {
+        return http.newCall(new Request.Builder().url(api + path).build());
+    }
+
+    byte[] bytes(Call call, int limit) throws IOException {
         try (var res = call.execute()) {
             var body = res.body();
             if (!res.isSuccessful() || body == null || body.contentLength() > limit ||
@@ -205,7 +207,8 @@ final class Server {
         }
     }
 
-    void updateHistory(Film film,String action, java.util.function.Consumer<Boolean> done) {
+    synchronized void updateHistory(Film film,String action, java.util.function.Consumer<Boolean> done) {
+        if (closed) { done.accept(false); return; }
         writes.execute(() -> {
             try {
                 request("items/" + film.id + "/" + action, new JSONObject().put("fingerprint",film.fingerprint));
@@ -214,7 +217,8 @@ final class Server {
         });
     }
 
-    void save(Film film, long ms, Runnable failure) {
+    synchronized void save(Film film, long ms, Runnable failure) {
+        if (closed) return;
         long duration = film.duration;
         film.watched = duration > 10000 && ms >= duration * .94;
         film.position = film.watched ? 0 : ms;
@@ -229,8 +233,14 @@ final class Server {
         });
     }
 
+    private static final class CoverRequest {
+        volatile boolean cancelled;
+    }
+
     void cover(Film item, ImageView view) {
-        view.setTag(item);
+        if (view.getTag() instanceof CoverRequest previous) previous.cancelled = true;
+        CoverRequest request = new CoverRequest();
+        view.setTag(request);
         Bitmap cached = cache.get(item.id);
         if (cached != null) {
             view.setImageBitmap(cached);
@@ -239,15 +249,15 @@ final class Server {
         view.setImageResource(R.drawable.placeholder);
         if (item.thumb.isEmpty() || closed) return;
         images.execute(() -> {
-            if (closed || view.getTag() != item) return;
+            if (closed || request.cancelled) return;
             Bitmap existing = cache.get(item.id);
             if (existing != null) {
-                view.post(() -> { if (!closed && view.getTag() == item) view.setImageBitmap(existing); });
+                view.post(() -> { if (!closed && !request.cancelled) view.setImageBitmap(existing); });
                 return;
             }
             try {
                 byte[] data = bytes(item.thumb, 4 << 20);
-                if (closed || view.getTag() != item) return;
+                if (closed || request.cancelled) return;
                 var options = new BitmapFactory.Options();
                 options.inJustDecodeBounds = true;
                 BitmapFactory.decodeByteArray(data, 0, data.length, options);
@@ -258,7 +268,7 @@ final class Server {
                 Bitmap image = BitmapFactory.decodeByteArray(data, 0, data.length, options);
                 if (image == null || images.isShutdown()) return;
                 cache.put(item.id, image);
-                view.post(() -> { if (!closed && view.getTag() == item) view.setImageBitmap(image); });
+                view.post(() -> { if (!closed && !request.cancelled) view.setImageBitmap(image); });
             } catch (IOException | OutOfMemoryError ignored) { /* Keep the placeholder. */ }
         });
     }
@@ -274,25 +284,34 @@ final class Server {
         }
     }
 
-    void close() {
+    synchronized void close() {
         if (closed) return;
         closed = true;
         expired = null;
         images.shutdownNow();
         cache.evictAll();
         cancelNonWriteCalls();
-        if (privateSpace) {
-            // Queue lock revocation behind any pending final playback progress save on `writes`.
-            writes.execute(() -> {
-                revoked = true;
-                var revoke = new Request.Builder().url(api + "lock").header("Origin", base)
-                        .post(RequestBody.create("{}", MediaType.get("application/json"))).build();
-                try (Response res = http.newCall(revoke).execute()) {
-                } catch (IOException ignored) { /* Local session is already gone. */ }
-                http.connectionPool().evictAll();
-            });
-        } else {
-            writes.execute(() -> http.connectionPool().evictAll());
-        }
+        if (!privateSpace) writes.execute(() -> http.connectionPool().evictAll());
+        writes.shutdown();
+        if (!privateSpace) return;
+
+        // Bound the entire flush, including any already blocked heartbeat.
+        http.dispatcher().executorService().execute(() -> {
+            try {
+                writes.awaitTermination(2, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            revoked = true;
+            if (!writes.isTerminated()) {
+                writes.shutdownNow();
+                http.dispatcher().cancelAll();
+            }
+            var revoke = new Request.Builder().url(api + "lock").header("Origin", base)
+                    .post(RequestBody.create("{}", MediaType.get("application/json"))).build();
+            try (Response res = http.newCall(revoke).execute()) {
+            } catch (IOException ignored) { /* Local session is already gone. */ }
+            http.connectionPool().evictAll();
+        });
     }
 }

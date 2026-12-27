@@ -31,6 +31,8 @@ public class SpaceTest {
     private final AtomicBoolean leaked = new AtomicBoolean();
     private volatile boolean slow, disconnect;
     private final CountDownLatch requested = new CountDownLatch(1);
+    private final CountDownLatch writing = new CountDownLatch(1), unblock = new CountDownLatch(1);
+    private final CountDownLatch casting = new CountDownLatch(1);
     private final Buffer video = new Buffer();
     private ActivityScenario<MainActivity> scene;
     private boolean wide;
@@ -61,6 +63,18 @@ public class SpaceTest {
                     if (disconnect) res.setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY);
                     return res;
                 }
+                if (path.endsWith("/progress") || path.equals("/api/cast")) {
+                    if (path.equals("/api/cast")) {
+                        if (!r.getBody().readUtf8().contains("\"action\":\"cast\""))
+                            return res.setBody("{\"devices\":[{\"id\":\"tv\",\"name\":\"测试投影\"}]}");
+                        casting.countDown();
+                    } else {
+                        writing.countDown();
+                    }
+                    try { unblock.await(10,TimeUnit.SECONDS); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    return res.setBody("{\"ok\":true,\"active\":\"tv\"}");
+                }
                 if (path.equals("/api/private/status")) return res.setBody("{\"configured\":true,\"unlocked\":true}");
                 if (path.equals("/api/private/unlock") && r.getBody().readUtf8().contains("1234"))
                     return res.setBody("{\"token\":\"secret-test\"}");
@@ -83,6 +97,7 @@ public class SpaceTest {
     }
 
     @After public void finish() throws Exception {
+        unblock.countDown();
         if (scene != null) scene.close();
         prefs.edit().putString("server",previous).commit();
         mac.shutdown();
@@ -104,6 +119,91 @@ public class SpaceTest {
             SystemClock.sleep(100);
         }
         fail("Space switch timeout");
+    }
+
+    @Test public void newSourceUsesCertificateVerification() {
+        onView(withText("更多")).perform(click());
+        onView(withText("媒体库管理")).perform(click());
+        onView(withText("添加网络库")).perform(click());
+        onView(withText(R.string.skip_tls_verification)).inRoot(isDialog()).check(matches(isNotChecked()));
+        onView(withText("取消")).inRoot(isDialog()).perform(click());
+    }
+
+    @Test public void lockWaitsForBriefFinalProgress() throws Exception {
+        var normal = new Server(prefs.getString("server",""));
+        var session = normal.unlock("1234",false);
+        try {
+            var item = new Server.Film(new org.json.JSONObject().put("id",id)
+                    .put("mediaKind","movie").put("fingerprint","a"));
+            session.save(item,5000,()->{});
+            session.close();
+            assertTrue(writing.await(2,TimeUnit.SECONDS));
+            assertFalse(revoked.await(200,TimeUnit.MILLISECONDS));
+            unblock.countDown();
+            assertTrue(revoked.await(1,TimeUnit.SECONDS));
+        } finally {
+            unblock.countDown();
+            session.close();
+            normal.close();
+        }
+    }
+
+    @Test public void lockDoesNotQueueBehindAnotherSession() throws Exception {
+        checkLockDeadline(false);
+    }
+
+    @Test public void stalledFinalProgressCannotBlockLock() throws Exception {
+        checkLockDeadline(true);
+    }
+
+    private void checkLockDeadline(boolean stallPrivate) throws Exception {
+        var normal = new Server(prefs.getString("server",""));
+        var session = normal.unlock("1234",false);
+        try {
+            var item = new Server.Film(new org.json.JSONObject().put("id",id)
+                    .put("mediaKind","movie").put("fingerprint","a"));
+            (stallPrivate ? session : normal).save(item,5000,()->{});
+            assertTrue(writing.await(4,TimeUnit.SECONDS));
+            session.close();
+            assertTrue(revoked.await(stallPrivate ? 4 : 1,TimeUnit.SECONDS));
+        } finally {
+            unblock.countDown();
+            session.close();
+            normal.close();
+        }
+    }
+
+    @Test public void castSuccessAfterDismissStillHandsOff() throws Exception {
+        CountDownLatch handedOff = new CountDownLatch(1);
+        scene.onActivity(a -> new Cast(a,a.server.films.get(0),0,handedOff::countDown).show());
+        SystemClock.sleep(500);
+        onView(withText("测试投影")).inRoot(isDialog()).perform(click());
+        assertTrue(casting.await(4,TimeUnit.SECONDS));
+        onView(withText("关闭")).inRoot(isDialog()).perform(click());
+        unblock.countDown();
+        assertTrue(handedOff.await(3,TimeUnit.SECONDS));
+    }
+
+    @Test public void pruneOnlyOldUnindexedFiles() throws Exception {
+        var folder = java.nio.file.Files.createTempDirectory(inst.getTargetContext().getCacheDir().toPath(),"prune").toFile();
+        try {
+            var old = new File(folder,"stale.video");
+            var partial = new File(folder,"stale.part");
+            var complete = new File(folder,"complete.video");
+            var index = new File(folder,"complete.json");
+            var recent = new File(folder,"recent.video");
+            long now = System.currentTimeMillis();
+            for (File f : new File[]{old,partial,complete,index,recent}) {
+                assertTrue(f.createNewFile());
+                if (f != recent) assertTrue(f.setLastModified(now-120000));
+            }
+            Offline.prune(folder,now);
+            assertTrue(complete.exists() && index.exists() && recent.exists());
+            assertFalse(old.exists() || partial.exists());
+        } finally {
+            for (File file : folder.listFiles()) file.delete();
+            folder.delete();
+        }
     }
 
     @Test public void unlockPhotoAndBackgroundLock() throws Exception {
