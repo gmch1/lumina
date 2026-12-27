@@ -8,8 +8,8 @@ import android.view.*;
 import android.widget.*;
 
 class Ui {
-    static final int BG = 0xff0c111b, PANEL = 0xff182333, TEXT = 0xfff5f7fc,
-            DIM = 0xffa0b3c9, ACCENT = 0xff5fe1ca;
+    static final int BG = 0xff090e16, PANEL = 0xff17212e, TEXT = 0xfff5f7fc,
+            DIM = 0xff9aabc0, ACCENT = 0xff55e6cb;
     static final int FULL = -1, WRAP = -2;
     final Context context;
     Ui(Context context) { this.context = context; }
@@ -42,7 +42,7 @@ class Ui {
     }
 
     TextView button(String title, boolean primary, Runnable action) {
-        var button = label(title, 14, primary ? BG : ACCENT);
+        var button = label(title, 14, primary ? BG : TEXT);
         button.setTypeface(Typeface.DEFAULT_BOLD);
         button.setGravity(Gravity.CENTER);
         button.setPadding(dp(12), 0, dp(12), 0);
@@ -55,6 +55,32 @@ class Ui {
         button.setForeground(typed.getDrawable(0));
         typed.recycle();
         return button;
+    }
+
+    ImageButton icon(int resource, String description, Runnable action) {
+        var button = new ImageButton(context);
+        button.setImageResource(resource);
+        button.setContentDescription(description);
+        button.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        button.setMinimumWidth(dp(48));
+        button.setMinimumHeight(dp(48));
+        int pad = dp(12);
+        button.setPadding(pad,pad,pad,pad);
+        button.setBackground(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x48ffffff), null, box(TEXT,32)));
+        button.setOnClickListener(v -> action.run());
+        return button;
+    }
+
+    ImageView brand() {
+        var mark = new ImageView(context);
+        mark.setImageResource(R.drawable.ic_mark);
+        mark.setColorFilter(ACCENT);
+        return mark;
+    }
+
+    GradientDrawable fade(GradientDrawable.Orientation direction, int from, int to) {
+        return new GradientDrawable(direction, new int[]{from,to});
     }
 
     EditText input(String hint) {

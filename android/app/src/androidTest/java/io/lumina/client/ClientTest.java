@@ -53,7 +53,8 @@ public class ClientTest {
                     String path = r.getPath();
                     var res = new MockResponse();
                     if (path.equals("/api/info")) return res.setBody("{\"name\":\"Lumina\",\"hostName\":\"Studio\",\"castEnabled\":true}");
-                    if (path.equals("/api/library")) return res.setBody("{\"allItems\":[{\"id\":\"" + id +
+                    if (path.equals("/api/library")) return res.setBody("{\"sources\":[{\"id\":\"s1\",\"name\":\"客厅\"},{\"id\":\"s2\",\"name\":\"书房\"}]," +
+                        "\"allItems\":[{\"sourceId\":\"s1\",\"id\":\"" + id +
                         "\",\"fingerprint\":\"v1\",\"title\":\"旅程\",\"duration\":12,\"mediaKind\":\"movie\"}]}");
                     if (path.equals("/api/direct/" + id + ".mp4")) {
                         streamed.countDown();
@@ -89,11 +90,19 @@ public class ClientTest {
                     if (loaded[0]) break;
                     SystemClock.sleep(100);
                 }
+                onView(withText("媒体库 ▾")).perform(click());
+                onView(withText("书房")).perform(click());
+                onView(withText("书房   /   暂无匹配的视频")).check(matches(isDisplayed()));
+                onView(withText("媒体库 ▾")).perform(click());
+                onView(withText("全部媒体库")).perform(click());
+                onView(withText("最近添加  ▾")).perform(click());
+                onView(withText("未看优先")).perform(click());
                 onView(withText("电影")).perform(click());
                 onView(isAssignableFrom(EditText.class)).perform(replaceText("missing"),closeSoftKeyboard());
                 onView(withText("Studio   /   暂无匹配的视频")).check(matches(isDisplayed()));
                 onView(isAssignableFrom(EditText.class)).perform(replaceText("旅"),closeSoftKeyboard());
-                onView(isAssignableFrom(GridView.class)).perform(clickOnFirst());
+                androidx.test.espresso.Espresso.onData(org.hamcrest.Matchers.anything())
+                        .inAdapterView(isAssignableFrom(GridView.class)).atPosition(0).perform(click());
                 boolean[] wide = {false};
                 scene.onActivity(a -> wide[0] = a.root.getWidth() >= a.ui.dp(960));
                 if (wide[0]) {
@@ -103,33 +112,46 @@ public class ClientTest {
                 assertTrue(streamed.await(6,TimeUnit.SECONDS));
                 SystemClock.sleep(5000);
                 onView(isAssignableFrom(android.view.TextureView.class)).perform(click());
-                onView(withText("暂停")).perform(click());
+                SystemClock.sleep(android.view.ViewConfiguration.getDoubleTapTimeout()+150);
+                onView(withContentDescription("暂停")).perform(click());
+                onView(withContentDescription("全屏")).perform(click());
+                SystemClock.sleep(900);
+                scene.onActivity(a -> assertEquals(android.content.res.Configuration.ORIENTATION_LANDSCAPE,
+                        a.getResources().getConfiguration().orientation));
+                onView(withContentDescription("铺满画面")).perform(click());
+                SystemClock.sleep(500);
+                onView(withContentDescription("适应画面")).perform(click());
+                onView(withText("1×")).perform(click());
+                onView(withText("1.5×")).perform(click());
+                onView(withContentDescription("退出全屏")).perform(click());
+                SystemClock.sleep(900);
+                onView(withContentDescription("播放")).check(matches(isDisplayed()));
                 var progress = saves.poll(6,TimeUnit.SECONDS);
                 assertNotNull(progress);
                 assertEquals(endpoint,progress.getHeader("Origin"));
                 var body = new JSONObject(progress.getBody().readUtf8());
                 assertEquals("v1",body.getString("fingerprint"));
                 assertTrue(body.getDouble("position") >= 2);
-                onView(withText("字幕")).perform(click());
+                onView(withContentDescription("字幕")).perform(click());
                 SystemClock.sleep(400);
                 onView(withText("简体中文")).perform(click());
                 assertTrue(subtitles.await(5,TimeUnit.SECONDS));
-                onView(withText("字幕")).perform(click());
+                onView(withContentDescription("字幕")).perform(click());
                 onView(withText(org.hamcrest.Matchers.startsWith("内嵌字幕 1"))).perform(click());
-                onView(withText("字幕")).perform(click());
+                onView(withContentDescription("字幕")).perform(click());
                 onView(withText("关闭字幕")).perform(click());
-                onView(withText("字幕")).perform(click());
+                onView(withContentDescription("字幕")).perform(click());
                 onView(withText(org.hamcrest.Matchers.startsWith("内嵌字幕 1"))).perform(click());
                 onView(withText("原画")).perform(click());
                 var stream = transcodes.poll(6,TimeUnit.SECONDS);
                 assertNotNull(stream);
                 assertTrue(Double.parseDouble(stream.getRequestUrl().queryParameter("ss")) >= 2);
                 assertNotNull(stream.getRequestUrl().queryParameter("sid"));
-                onView(withText("投屏")).perform(click());
+                onView(withContentDescription("投屏")).perform(click());
                 SystemClock.sleep(500);
                 onView(withText("客厅投影")).check(matches(isDisplayed()));
                 onView(withText("关闭")).perform(click());
-                onView(withText("返回")).perform(click());
+                onView(withContentDescription("返回")).perform(click());
                 onView(withText("继续观看")).perform(click());
                 onView(withText("Studio   /   1 部视频")).check(matches(isDisplayed()));
             }

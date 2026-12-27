@@ -122,7 +122,7 @@ public class SpaceTest {
     }
 
     @Test public void newSourceUsesCertificateVerification() {
-        onView(withText("更多")).perform(click());
+        onView(withContentDescription("更多")).perform(click());
         onView(withText("媒体库管理")).perform(click());
         onView(withText("添加网络库")).perform(click());
         onView(withText(R.string.skip_tls_verification)).inRoot(isDialog()).check(matches(isNotChecked()));
@@ -207,7 +207,7 @@ public class SpaceTest {
     }
 
     @Test public void unlockPhotoAndBackgroundLock() throws Exception {
-        onView(withText("更多")).perform(click());
+        onView(withContentDescription("更多")).perform(click());
         onView(withText("隐私空间")).perform(click());
         SystemClock.sleep(500);
         onView(withHint("4 位数字密码")).perform(replaceText("1234"),closeSoftKeyboard());
@@ -249,7 +249,7 @@ public class SpaceTest {
     }
 
     @Test public void scanAndOffline() throws Exception {
-        onView(withText("更多")).perform(click());
+        onView(withContentDescription("更多")).perform(click());
         onView(withText("媒体库管理")).perform(click());
         onView(withText("家庭 · SMB")).perform(click());
         onView(withText("重新扫描")).perform(click());
@@ -264,14 +264,14 @@ public class SpaceTest {
             assertNotNull(files);
             assertEquals(1,files.length);
             assertEquals(video.size(),files[0].length());
-            onView(withText("更多")).perform(click());
+            onView(withContentDescription("更多")).perform(click());
             onView(withText("离线视频")).perform(click());
             SystemClock.sleep(350);
             onView(withText("普通影片  ·  0 MB")).inRoot(isDialog()).perform(click());
             onView(withText("离线播放")).perform(click());
             SystemClock.sleep(1650);
             onView(withText(org.hamcrest.Matchers.anyOf(org.hamcrest.Matchers.startsWith("0:00:01 /"),org.hamcrest.Matchers.startsWith("0:00:02 /")))).check(matches(isDisplayed()));
-            onView(withText("返回")).perform(click());
+            onView(withContentDescription("返回")).perform(click());
         } finally {
             if (folder.isDirectory()) for (File f : folder.listFiles()) if (!old.contains(f)) f.delete();
         }

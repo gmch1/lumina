@@ -30,6 +30,10 @@ public final class MainActivity extends Activity {
     private LinearLayout details;
     private LinearLayout nav;
     private TextView count;
+    private LinearLayout resumeSlot;
+    private int sort;
+    private String sourceId = "";
+    private static final String[] SORTS = {"最近添加","名称","时长","未看优先"};
     private Playback playback;
     private int layout = -1;
 
@@ -44,6 +48,7 @@ public final class MainActivity extends Activity {
         offline = new Offline(this);
         root = new FrameLayout(this);
         root.setBackgroundColor(BG);
+        getWindow().setNavigationBarColor(BG);
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
                     insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
@@ -70,9 +75,12 @@ public final class MainActivity extends Activity {
         layout = -1;
         category = 0;
         query = "";
+        sourceId = "";
         grid = null;
         details = null;
         nav = null;
+        resumeSlot = null;
+        count = null;
         root.removeAllViews();
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -80,13 +88,18 @@ public final class MainActivity extends Activity {
         card.setGravity(Gravity.CENTER_VERTICAL);
         int pad = ui.dp(24);
         card.setPadding(pad,pad,pad,pad);
-        card.addView(ui.label("L U M I N A    /    局域网", 14, ACCENT));
-        card.addView(ui.label("连接你的 Mac", 30, TEXT), FULL, ui.dp(72));
+        scroll.setBackground(ui.fade(android.graphics.drawable.GradientDrawable.Orientation.TL_BR,0xff123338,BG));
+        var brand = ui.stack(false);
+        brand.addView(ui.brand(),ui.dp(38),ui.dp(38));
+        brand.addView(ui.label("  Lumina",24,TEXT));
+        card.addView(brand,FULL,ui.dp(92));
+        card.addView(ui.label("连接你的 Mac", 31, TEXT), FULL, ui.dp(66));
         TextView help = ui.label("在 Mac 的 Lumina 中开启「局域网远程访问」，连接同一个 Wi-Fi，输入显示的地址。", 15, DIM);
         help.setMaxLines(5);
         help.setPadding(0,0,0,pad);
         card.addView(help);
-        EditText address = ui.input("Mac 的 IPv4 地址或完整 HTTP 地址");
+        EditText address = ui.input("例如 192.168.1.10:8096");
+
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         address.setText(saved);
         address.setSelectAllOnFocus(true);
@@ -167,6 +180,12 @@ public final class MainActivity extends Activity {
         if (isFinishing() || isDestroyed() || !started) return false;
         if (server != null && server.privateSpace && dialog.getWindow() != null)
             dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        if (dialog instanceof AlertDialog && dialog.getWindow() != null) {
+            var panel = ui.box(0xff131e2b,22);
+            panel.setStroke(ui.dp(1),0xff263547);
+            dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.InsetDrawable(panel,ui.dp(12)));
+            dialog.getWindow().setDimAmount(.68f);
+        }
         overlays.add(dialog);
         dialog.setOnDismissListener(d -> {
             overlays.remove(dialog);
@@ -193,6 +212,7 @@ public final class MainActivity extends Activity {
         attempt++;
         server = next;
         query = "";
+        sourceId = "";
         selected = null;
         category = 0;
         grid = null;
@@ -241,23 +261,32 @@ public final class MainActivity extends Activity {
         LinearLayout body = ui.stack(true);
         if (mode > 0) {
             ScrollView rail = new ScrollView(this);
+            rail.setBackgroundColor(0xff101822);
             rail.addView(nav);
             row.addView(rail, ui.dp(144), FULL);
         }
         row.addView(body, new LinearLayout.LayoutParams(0,FULL,1));
-        int margin = ui.dp(14);
+        int margin = ui.dp(mode==0 ? 16 : 20);
         body.setPadding(margin,0,margin,0);
         LinearLayout header = ui.stack(false);
-        header.addView(ui.label(server.privateSpace ? "隐私空间" : "Lumina", 21, TEXT), flex());
+        header.addView(ui.brand(),ui.dp(28),ui.dp(28));
+        header.addView(ui.label(server.privateSpace ? "  隐私空间" : "  Lumina", 23, TEXT), flex());
+        if (!server.privateSpace) header.addView(ui.icon(R.drawable.ic_download,"离线视频",offline::show));
         if (server.privateSpace) header.addView(ui.button("锁定",true,privacy::lock));
-        header.addView(ui.button("刷新",false,() -> {
+        header.addView(ui.icon(R.drawable.ic_refresh,"刷新",() -> {
             toast("正在刷新媒体库");
             refresh();
         }));
-        header.addView(ui.button("更多",false,this::menu));
+        header.addView(ui.icon(R.drawable.ic_more,"更多",this::menu));
         body.addView(header,FULL,ui.dp(66));
         EditText search = ui.input("搜索标题、剧集或媒体库");
-        if (server.privateSpace) search.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        var glass = getDrawable(R.drawable.ic_search).mutate();
+        glass.setTint(DIM);
+        glass.setBounds(0,0,ui.dp(20),ui.dp(20));
+        search.setCompoundDrawables(glass,null,null,null);
+        search.setCompoundDrawablePadding(ui.dp(10));
+        search.setImeOptions(EditorInfo.IME_ACTION_SEARCH |
+                (server.privateSpace ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0));
         search.setText(query);
         search.setSelection(query.length());
         search.addTextChangedListener(new TextWatcher() {
@@ -272,8 +301,29 @@ public final class MainActivity extends Activity {
             tabs.addView(nav);
             body.addView(tabs,FULL,WRAP);
         }
+        resumeSlot = ui.stack(true);
+        body.addView(resumeSlot,FULL,WRAP);
+        var summary = ui.stack(false);
         count = ui.label("",13,DIM);
-        body.addView(count,FULL,ui.dp(38));
+        summary.addView(count,flex());
+        if (server.sources.length() > 1) {
+            var selectSource = ui.button("媒体库 ▾",false,this::selectSource);
+            selectSource.setBackgroundColor(0);
+            summary.addView(selectSource);
+        }
+        var order = ui.button(SORTS[sort] + "  ▾",false,() -> {
+            present(new AlertDialog.Builder(this).setTitle("排序方式").setSingleChoiceItems(SORTS,sort,(d,index) -> {
+                sort = index;
+                d.dismiss();
+                render(windowMode());
+                grid.setSelection(0);
+            }).create());
+        });
+        order.setPadding(ui.dp(10),0,0,0);
+        order.setBackgroundColor(0);
+        order.setTextColor(ACCENT);
+        summary.addView(order);
+        body.addView(summary,FULL,ui.dp(48));
         details = null;
         if (mode == 2) {
             ScrollView side = new ScrollView(this);
@@ -295,7 +345,10 @@ public final class MainActivity extends Activity {
             }
         };
         grid.setHorizontalSpacing(ui.dp(12));
-        grid.setVerticalSpacing(ui.dp(12));
+        grid.setVerticalSpacing(ui.dp(17));
+        grid.setVerticalScrollBarEnabled(false);
+        grid.setPadding(0,0,0,ui.dp(24));
+        grid.setClipToPadding(false);
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         grid.setAdapter(new Covers());
         grid.setOnItemClickListener((parent,v,i,id) -> {
@@ -304,30 +357,33 @@ public final class MainActivity extends Activity {
             else { showSelection(); ((Covers)grid.getAdapter()).notifyDataSetChanged(); }
         });
         grid.setOnItemLongClickListener((parent,v,i,id) -> {
-            Film film = visible.get(i);
-            if (film.downloading) { toast("下载尚未完成"); return true; }
-            if (film.photo) { play(film); return true; }
-            List<String> options = new ArrayList<>(Arrays.asList("播放","从头播放"));
-            if (server.canCast) options.add("投屏");
-            if (!server.privateSpace) options.add("下载原画");
-            options.add(film.watched ? "标为未看" : "标为已看");
-            if (film.position > 0) options.add("重置进度");
-            present(new AlertDialog.Builder(this).setTitle(film.title)
-                    .setItems(options.toArray(new String[0]),(d,which) -> {
-                        switch (options.get(which)) {
-                            case "投屏" -> new Cast(this,film,film.position,()->{}).show();
-                            case "下载原画" -> offline.save(film);
-                            case "标为已看","标为未看" -> updateHistory(film,"watched");
-                            case "重置进度" -> updateHistory(film,"reset-progress");
-                            default -> play(film, which == 1 ? 0 : film.position);
-                        }
-                    }).create());
+            actions(visible.get(i));
             return true;
         });
         body.addView(grid,fill());
         tabs();
         filter(false);
         grid.setSelection(first);
+    }
+
+    private void actions(Film film) {
+        if (film.downloading) { toast("下载尚未完成"); return; }
+        if (film.photo) { play(film); return; }
+        List<String> options = new ArrayList<>(Arrays.asList("播放","从头播放"));
+        if (server.canCast) options.add("投屏");
+        if (!server.privateSpace) options.add("下载原画");
+        options.add(film.watched ? "标为未看" : "标为已看");
+        if (film.position > 0) options.add("重置进度");
+        present(new AlertDialog.Builder(this).setTitle(film.title)
+                .setItems(options.toArray(new String[0]),(d,which) -> {
+                    switch (options.get(which)) {
+                        case "投屏" -> new Cast(this,film,film.position,()->{}).show();
+                        case "下载原画" -> offline.save(film);
+                        case "标为已看","标为未看" -> updateHistory(film,"watched");
+                        case "重置进度" -> updateHistory(film,"reset-progress");
+                        default -> play(film, which == 1 ? 0 : film.position);
+                    }
+                }).create());
     }
 
     private void updateHistory(Film film,String action) {
@@ -342,24 +398,62 @@ public final class MainActivity extends Activity {
     private void tabs() {
         nav.removeAllViews();
         int pad = ui.dp(8);
-        nav.setPadding(0,pad,0,0);
+        nav.setPadding(layout>0 ? pad : 0,layout>0 ? ui.dp(32) : ui.dp(10),0,0);
         String[] titles = {"全部","继续观看","电影","剧集","家庭视频","照片"};
         for (int i = 0; i < titles.length; i++) {
             int index = i;
             var params = new LinearLayout.LayoutParams(layout > 0 ? FULL : WRAP, WRAP);
             params.setMargins(0,0,pad,layout > 0 ? pad : 0);
-            nav.addView(ui.button(titles[i], category == i, () -> {
+            var tab = ui.button(titles[i],false,() -> {
                 category = index;
                 tabs();
                 filter(true);
-            }),params);
+            });
+            tab.setMinHeight(ui.dp(layout > 0 ? 48 : 40));
+            tab.setTextColor(category == i ? ACCENT : DIM);
+            tab.setBackground(ui.box(category == i ? 0xff153833 : 0,18));
+            tab.setSelected(category == i);
+            if (layout > 0) tab.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            nav.addView(tab,params);
         }
     }
 
+    private void selectSource() {
+        List<String> names = new ArrayList<>(), ids = new ArrayList<>();
+        names.add("全部媒体库");
+        ids.add("");
+        for (int i=0; i<server.sources.length(); i++) {
+            var source = server.sources.optJSONObject(i);
+            if (source == null || source.optString("id").isEmpty()) continue;
+            names.add(source.optString("name"));
+            ids.add(source.optString("id"));
+        }
+        present(new AlertDialog.Builder(this).setTitle("筛选媒体库")
+                .setSingleChoiceItems(names.toArray(new String[0]),ids.indexOf(sourceId),(dialog,i) -> {
+                    sourceId = ids.get(i);
+                    dialog.dismiss();
+                    filter(true);
+                }).create());
+    }
+
     private void filter(boolean reset) {
+        String location = server.name;
+        if (!sourceId.isEmpty()) {
+            boolean found = false;
+            for (int i=0; i<server.sources.length(); i++) {
+                var source = server.sources.optJSONObject(i);
+                if (source != null && sourceId.equals(source.optString("id"))) {
+                    location = source.optString("name");
+                    found = true;
+                    break;
+                }
+            }
+            if (!found || server.sources.length() < 2) { sourceId = ""; location = server.name; }
+        }
         String key = query.trim().toLowerCase(Locale.ROOT);
         visible.clear();
         for (Film f : category == 1 ? server.resume : server.films) {
+            if (!sourceId.isEmpty() && !sourceId.equals(f.sourceId)) continue;
             boolean include = switch (category) {
                 case 2 -> f.kind.equals("movie");
                 case 3 -> f.kind.equals("episode");
@@ -369,11 +463,41 @@ public final class MainActivity extends Activity {
             };
             if (include && f.keywords.contains(key)) visible.add(f);
         }
+        switch (sort) {
+            case 1 -> visible.sort(Comparator.comparing(f -> f.title,String.CASE_INSENSITIVE_ORDER));
+            case 2 -> visible.sort(Comparator.comparingLong((Film f) -> f.duration).reversed());
+            case 3 -> visible.sort(Comparator.comparing(f -> f.watched));
+        }
+        resumeSlot.removeAllViews();
+        if (layout != 2 && sourceId.isEmpty() && key.isEmpty() && category == 0 && !server.resume.isEmpty()
+                && root.getHeight() >= ui.dp(660)) {
+            var film = server.resume.get(0);
+            var card = ui.stack(false);
+            card.setPadding(ui.dp(12),ui.dp(12),ui.dp(10),ui.dp(12));
+            var fade = ui.fade(android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,0xff1c363e,0xff12232d);
+            fade.setCornerRadius(ui.dp(18));
+            card.setBackground(fade);
+            var image = ui.image();
+            server.cover(film,image);
+            card.addView(image,ui.dp(100),ui.dp(68));
+            var info = ui.stack(true);
+            info.setPadding(ui.dp(12),0,0,0);
+            info.addView(ui.label("继续观看  ·  "+time(film.position),12,ACCENT));
+            info.addView(ui.label(film.title,16,TEXT),FULL,ui.dp(32));
+            card.addView(info,flex());
+            var arrow = ui.icon(R.drawable.ic_play,"继续播放",() -> play(film));
+            arrow.setColorFilter(ACCENT);
+            card.addView(arrow);
+            card.setOnClickListener(v -> play(film));
+            var params = new LinearLayout.LayoutParams(FULL,WRAP);
+            params.topMargin = ui.dp(12);
+            resumeSlot.addView(card,params);
+        }
         if (!visible.contains(selected)) selected = visible.isEmpty() ? null : visible.get(0);
         boolean photos = category == 5 || visible.stream().anyMatch(f -> f.photo);
         String summary = visible.isEmpty() ? (photos ? "暂无匹配的照片" : "暂无匹配的视频")
                 : visible.size() + (photos ? " 项媒体" : " 部视频");
-        count.setText(server.name + "   /   " + summary);
+        count.setText(location + "   /   " + summary);
         ((Covers)grid.getAdapter()).notifyDataSetChanged();
         if (reset) grid.setSelection(0);
         showSelection();
@@ -417,33 +541,74 @@ public final class MainActivity extends Activity {
         public Film getItem(int i) { return visible.get(i); }
         public long getItemId(int i) { return i; }
         public View getView(int i, View recycled, ViewGroup parent) {
-            LinearLayout cell = (LinearLayout)recycled;
-            if (cell == null) {
-                cell = ui.stack(true);
-                cell.addView(ui.image());
-                cell.addView(ui.label("",15,TEXT),FULL,ui.dp(30));
-                cell.addView(ui.label("",12,DIM),FULL,ui.dp(20));
-            }
-            Film f = getItem(i);
-            ImageView image = (ImageView)cell.getChildAt(0);
-            int cols = Math.max(1, grid.getNumColumns());
-            int colW = grid.getColumnWidth();
-            if (colW <= 0 && grid.getWidth() > 0) {
-                colW = (grid.getWidth() - ui.dp(12) * (cols - 1)) / cols;
-            }
-            int targetH = Math.max(ui.dp(78), colW * 9 / 16);
-            if (image.getLayoutParams().width != FULL || image.getLayoutParams().height != targetH) {
-                image.getLayoutParams().width = FULL;
-                image.getLayoutParams().height = targetH;
-                image.requestLayout();
+            Tile tile = recycled == null ? new Tile() : (Tile)recycled;
+            tile.bind(getItem(i),grid.getColumnWidth());
+            return tile;
+        }
+    }
+
+    private final class Tile extends LinearLayout {
+        final FrameLayout poster = new FrameLayout(MainActivity.this);
+        final ImageView image = ui.image();
+        final TextView badge = ui.label("",11,TEXT);
+        final TextView title = ui.label("",15,TEXT);
+        final TextView meta = ui.label("",12,DIM);
+        final ProgressBar progress = new ProgressBar(MainActivity.this,null,android.R.attr.progressBarStyleHorizontal);
+        final ImageButton more;
+        Film film;
+
+        Tile() {
+            super(MainActivity.this);
+            setOrientation(VERTICAL);
+            poster.setBackground(ui.box(PANEL,12));
+            poster.setClipToOutline(true);
+            poster.addView(image);
+            badge.setBackground(ui.box(0xcc080c12,6));
+            badge.setPadding(ui.dp(6),ui.dp(2),ui.dp(6),ui.dp(2));
+            var badgeParams = new FrameLayout.LayoutParams(WRAP,WRAP,Gravity.END|Gravity.BOTTOM);
+            badgeParams.setMargins(0,0,ui.dp(7),ui.dp(7));
+            poster.addView(badge,badgeParams);
+            progress.setProgressTintList(android.content.res.ColorStateList.valueOf(ACCENT));
+            progress.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x77ffffff));
+            poster.addView(progress,new FrameLayout.LayoutParams(FULL,ui.dp(4),Gravity.BOTTOM));
+            addView(poster,FULL,ui.dp(90));
+            var line = ui.stack(false);
+            var text = ui.stack(true);
+            text.addView(title,FULL,ui.dp(28));
+            text.addView(meta,FULL,ui.dp(18));
+            line.addView(text,flex());
+            more = ui.icon(R.drawable.ic_more,"影片操作",() -> actions(film));
+            more.setFocusable(false);
+            more.setColorFilter(DIM);
+            more.setPadding(ui.dp(8),ui.dp(8),0,ui.dp(8));
+            line.addView(more,ui.dp(32),ui.dp(46));
+            addView(line,FULL,WRAP);
+        }
+
+        void bind(Film f,int width) {
+            film = f;
+            int h = Math.max(ui.dp(78),width*9/16);
+            if (poster.getLayoutParams().height != h) {
+                poster.getLayoutParams().height = h;
+                poster.requestLayout();
             }
             server.cover(f,image);
-            var label = (TextView)cell.getChildAt(1);
-            label.setText(f.title);
-            label.setTextColor(details != null && selected == f ? ACCENT : TEXT);
-            String badge = f.downloading ? "下载中" : f.watched ? "已看" : f.position > 0 ? time(f.position) : "";
-            ((TextView)cell.getChildAt(2)).setText(badge.isEmpty() ? f.details : badge + "   " + f.details);
-            return cell;
+            boolean chosen = details != null && selected == f;
+            title.setText(f.title);
+            title.setTextColor(chosen ? ACCENT : TEXT);
+            if (chosen) {
+                var border = ui.box(0,12);
+                border.setStroke(ui.dp(2),ACCENT);
+                poster.setForeground(border);
+            } else poster.setForeground(null);
+            String tag = f.downloading ? "下载中" : f.watched ? "已看" :
+                    f.duration > 0 ? time(f.duration) : "";
+            badge.setText(tag);
+            badge.setVisibility(tag.isEmpty() ? GONE : VISIBLE);
+            progress.setVisibility(f.duration > 0 && f.position > 0 ? VISIBLE : GONE);
+            progress.setProgress(f.duration > 0 ? (int)(100.0*f.position/f.duration) : 0);
+            more.setVisibility(f.photo ? GONE : VISIBLE);
+            meta.setText(f.cardInfo.isEmpty() ? f.source : f.cardInfo);
         }
     }
 
@@ -468,8 +633,9 @@ public final class MainActivity extends Activity {
     }
 
     private void back() {
-        if (server != null && (!query.isEmpty() || category != 0)) {
+        if (server != null && (!query.isEmpty() || !sourceId.isEmpty() || category != 0)) {
             query = "";
+            sourceId = "";
             category = 0;
             render(layout);
             grid.setSelection(0);

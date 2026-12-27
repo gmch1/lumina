@@ -113,7 +113,7 @@ final class Server {
     }
 
     static final class Film {
-        final String id, title, kind, fingerprint, source, sourceId, details, thumb, keywords;
+        final String id, title, kind, fingerprint, source, sourceId, details, cardInfo, thumb, keywords;
         final boolean downloading, needsFix, photo;
         final long size;
         long duration, position;
@@ -132,8 +132,9 @@ final class Server {
             String label = obj.optString("title");
             title = episode.isEmpty() || label.contains(episode) ? label : label + " · " + episode;
             keywords = (title + " " + obj.optString("seriesName") + " " + source).toLowerCase(Locale.ROOT);
-            details = photo ? obj.optString("formattedFileSize") : String.join("  ", obj.optString("resolutionBadge"), obj.optString("videoCodec"),
-                    obj.optString("formattedDuration")).trim();
+            cardInfo = photo ? obj.optString("formattedFileSize") :
+                    String.join("  ",obj.optString("resolutionBadge"),obj.optString("videoCodec")).trim();
+            details = photo ? cardInfo : (cardInfo + "  " + obj.optString("formattedDuration")).trim();
             duration = (long)(obj.optDouble("duration", 0) * 1000);
             position = obj.optBoolean("isInProgress") ? (long)(obj.optDouble("playbackPosition", 0) * 1000) : 0;
             watched = obj.optBoolean("isWatched");
