@@ -275,7 +275,7 @@ struct SettingsSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("插电时阻止系统休眠")
                             .font(.callout.weight(.medium))
-                        Text("电池、低电量或合盖时自动停止并恢复休眠")
+                        Text("禁用 App Nap；电池、低电量或合盖息屏时系统仍会休眠，建议开盖锁屏")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

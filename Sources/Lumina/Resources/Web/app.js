@@ -1038,7 +1038,8 @@
 
   // The browser sends only an advertised device ID and an indexed media ID.
   // The Mac resolves both endpoints and enforces the sharing policy.
-  let castItem = null, castDevice = '', castTimer = null, castRequest = 0, castDragging = false;
+  let castItem = null, castDevice = '', castTimer = null, castTickTimer = null, castRequest = 0;
+  let castDragging = false, castPaused = false, castDuration = 0, castPosition = 0, castSettleUntil = 0;
   function canCast(item) {
     return state.info?.castEnabled && !state.isPrivate && item && item.mediaKind !== 'photo'
       && !item.isDownloading && !item.isTempDownload;
@@ -1055,17 +1056,43 @@
     }
   }
 
+  function stopCastTicker() {
+    if (castTickTimer) { clearInterval(castTickTimer); castTickTimer = null; }
+  }
+
+  function startCastTicker() {
+    stopCastTicker();
+    castTickTimer = setInterval(() => {
+      if (!$('castDialog').open || !castDevice || castPaused || castDragging || castDuration <= 1) return;
+      if (castPosition < castDuration) {
+        castPosition = Math.min(castDuration, castPosition + 1);
+        $('castSeek').value = Math.floor(castPosition);
+        $('castTimeCur').textContent = fmtTime(Math.floor(castPosition));
+      }
+    }, 1000);
+  }
+
   function clearCastState() {
     castRequest++;
     clearTimeout(castTimer);
+    stopCastTicker();
     castItem = null;
     castDevice = '';
     castDragging = false;
-    $('castDialog').querySelectorAll('button').forEach(b => { b.disabled = false; });
+    castPaused = false;
+    castDuration = 0;
+    castPosition = 0;
+    castSettleUntil = 0;
+    $('castDialog').querySelectorAll('button, select').forEach(b => { b.disabled = false; });
     for (const id of ['castTitle', 'castDevices', 'castMessage', 'castPlaying']) $(id).replaceChildren();
     $('castPickSection').hidden = false;
     $('castControls').hidden = true;
     $('castSeekRow').hidden = true;
+    if ($('castSubtitle')) {
+      $('castSubtitle').hidden = true;
+      $('castSubtitle').innerHTML = '<option value="-1">字幕：关闭</option>';
+    }
+    if ($('castActiveSubRow')) $('castActiveSubRow').hidden = true;
   }
   function closeCastDialog() {
     if ($('castDialog').open) $('castDialog').close();
@@ -1075,8 +1102,17 @@
   $('castDialog').onclose = () => { if (!$('castDialog').open) clearCastState(); };
   $('castClose').onclick = closeCastDialog;
 
+  function populateSubtitleSelect(el, list, selectedIdx, prefix = '字幕') {
+    if (!el) return;
+    el.innerHTML = `<option value="-1">${prefix}：关闭</option>` +
+      (list || []).map(s => `<option value="${s.index}">${esc(s.label)}</option>`).join('');
+    const valid = (list || []).some(s => s.index === selectedIdx);
+    el.value = valid ? String(selectedIdx) : '-1';
+  }
+
   function showCastDevices(data) {
     castDevice = data.active || '';
+    castPaused = !!data.paused;
     updateWebCastPill(castDevice ? data.title : '', castDevice ? data.activeDeviceName : '');
     if (castItem) {
       const shared = data.sources?.includes(castItem.sourceId);
@@ -1124,16 +1160,37 @@
       toggleBtn.textContent = data.paused ? '继续播放' : '暂停';
     }
     const maxSec = Math.floor(data.duration || 0);
-    const showSeek = !!castDevice && !data.compatible && maxSec > 1;
+    castDuration = maxSec;
+    const showSeek = !!castDevice && maxSec > 1;
     $('castSeekRow').hidden = !showSeek;
     if (showSeek) {
       const seekInput = $('castSeek');
       seekInput.max = maxSec;
       $('castTimeDur').textContent = fmtTime(maxSec);
+      const serverPos = Math.min(Math.max(0, Math.floor(data.position || 0)), maxSec);
+      const inSettle = Date.now() < castSettleUntil;
       if (!castDragging) {
-        const pos = Math.min(Math.max(0, Math.floor(data.position || 0)), maxSec);
-        seekInput.value = pos;
-        $('castTimeCur').textContent = fmtTime(pos);
+        if (!inSettle || Math.abs(serverPos - castPosition) <= 4) {
+          if (inSettle) castSettleUntil = 0;
+          castPosition = serverPos;
+          seekInput.value = serverPos;
+          $('castTimeCur').textContent = fmtTime(serverPos);
+        }
+      }
+      startCastTicker();
+    } else {
+      stopCastTicker();
+    }
+
+    const activeSubRow = $('castActiveSubRow');
+    const activeSubSel = $('castActiveSubtitle');
+    if (activeSubRow && activeSubSel) {
+      const activeSubs = Array.isArray(data.subtitles) ? data.subtitles : [];
+      if (castDevice && activeSubs.length > 0) {
+        activeSubRow.hidden = false;
+        populateSubtitleSelect(activeSubSel, activeSubs, typeof data.subtitle === 'number' ? data.subtitle : -1, '投屏字幕');
+      } else {
+        activeSubRow.hidden = true;
       }
     }
   }
@@ -1148,13 +1205,25 @@
     const seconds = action === 'seek' ? Number($('castSeek').value)
       : player ? effectiveCurrentTime() : (item?.isInProgress ? item.playbackPosition : 0);
     const silent = action === 'list';
-    const buttons = $('castDialog').querySelectorAll('button:not(#castClose)');
+    const buttons = $('castDialog').querySelectorAll('button:not(#castClose), select');
+    if (action === 'seek') {
+      castPosition = seconds;
+      castSettleUntil = Date.now() + 4500;
+      $('castSeek').value = Math.floor(seconds);
+      $('castTimeCur').textContent = fmtTime(Math.floor(seconds));
+    }
     if (!silent) {
       buttons.forEach(b => { b.disabled = true; });
-      $('castMessage').textContent = action === 'refresh' ? '正在搜索…' : '正在连接…';
+      $('castMessage').textContent = action === 'refresh' ? '正在搜索…' : (action === 'seek' ? '正在跳转…' : '正在连接…');
     }
     try {
       const bodyPayload = { action, device, seconds: seconds || 0, mode: $('castMode').value };
+      if (action === 'cast' && $('castSubtitle') && !$('castSubtitle').hidden) {
+        const subVal = Number($('castSubtitle').value);
+        if (Number.isFinite(subVal) && subVal >= 0) bodyPayload.subtitle = subVal;
+      } else if (action === 'subtitle' && $('castActiveSubtitle')) {
+        bodyPayload.subtitle = Number($('castActiveSubtitle').value);
+      }
       if (item) {
         bodyPayload.item = item.id;
         bodyPayload.fingerprint = item.fingerprint;
@@ -1169,7 +1238,7 @@
       if (action === 'cast' && player && state.playingItem === item) videoEl.pause();
       showCastDevices(data);
       if (action === 'refresh' || castDevice) {
-        castTimer = setTimeout(() => castAction('list'), action === 'refresh' ? 2500 : 5000);
+        castTimer = setTimeout(() => castAction('list'), 2000);
       }
     } catch (error) {
       if (seq === castRequest) $('castMessage').textContent = error.message || '无法连接投屏服务';
@@ -1210,19 +1279,38 @@
     $('castTimeCur').textContent = '0:00';
     $('castTimeDur').textContent = '0:00';
     $('castDialog').showModal();
+    if (item && $('castSubtitle')) {
+      fetch(`/api/subtitles/${item.id}`, { headers: apiHeaders() }).then(r => r.json()).then(d => {
+        if (castItem !== item || !$('castDialog').open) return;
+        const list = (Array.isArray(d.subtitles) ? d.subtitles : []).filter(s => s.dlnaSupported !== false);
+        if (list.length > 0) {
+          const preferred = list.find(s => s.language === 'zh') || list[0];
+          populateSubtitleSelect($('castSubtitle'), list, preferred.index, '字幕');
+          $('castSubtitle').hidden = false;
+        }
+      }).catch(() => {});
+    }
     castAction(item ? 'refresh' : 'list');
   }
   $('castRefresh').onclick = () => castAction('refresh');
+  if ($('castActiveSubtitle')) {
+    $('castActiveSubtitle').onchange = () => castAction('subtitle');
+  }
   $('castSeek').onpointerdown = () => { castDragging = true; };
   $('castSeek').onpointercancel = () => { castDragging = false; };
   $('castSeek').onblur = () => { castDragging = false; };
   $('castSeek').oninput = () => {
     castDragging = true;
-    $('castTimeCur').textContent = fmtTime(Number($('castSeek').value));
+    const v = Number($('castSeek').value);
+    castPosition = v;
+    $('castTimeCur').textContent = fmtTime(v);
   };
   $('castSeek').onchange = () => {
     castDragging = false;
-    $('castTimeCur').textContent = fmtTime(Number($('castSeek').value));
+    const v = Number($('castSeek').value);
+    castPosition = v;
+    castSettleUntil = Date.now() + 4500;
+    $('castTimeCur').textContent = fmtTime(v);
     castAction('seek');
   };
   $('castControls').querySelectorAll('[data-transport]').forEach(button => {
@@ -2242,6 +2330,18 @@
   const WEB_PREF_VOL = 'lumina.web.volume';
   const WEB_PREF_MUTED = 'lumina.web.muted';
   const WEB_PREF_SPEED = 'lumina.web.speed';
+  const WEB_PREF_SUB_OFF = 'lumina.web.subOff';
+  const WEB_PREF_SUB_SIZE = 'lumina.web.subSize';
+  const SUB_SIZE_LABELS = { sm: '小', md: '中', lg: '大' };
+
+  function applyWebSubSize(size) {
+    const valid = ['sm', 'md', 'lg'].includes(size) ? size : 'md';
+    videoEl.classList.remove('sub-sm', 'sub-md', 'sub-lg');
+    videoEl.classList.add('sub-' + valid);
+    if ($('subSizeSelect')) $('subSizeSelect').value = valid;
+    if ($('wpmSubSizeBtn')) $('wpmSubSizeBtn').textContent = `字幕大小：${SUB_SIZE_LABELS[valid]}`;
+    try { localStorage.setItem(WEB_PREF_SUB_SIZE, valid); } catch {}
+  }
 
   function loadWebPlayerPrefs() {
     try {
@@ -2258,7 +2358,10 @@
         $('speedSelect').value = spd;
         videoEl.playbackRate = Number(spd) || 1;
       }
-    } catch {}
+      applyWebSubSize(localStorage.getItem(WEB_PREF_SUB_SIZE) || 'md');
+    } catch {
+      applyWebSubSize('md');
+    }
   }
 
   function saveWebAudioPrefs() {
@@ -2274,21 +2377,132 @@
     } catch {}
   }
 
-  function applySelectedSubtitleTrack() {
+  let liveSubAbort = null;
+  let liveSubSeq = 0;
+
+  function stopLiveSubtitleStream() {
+    liveSubSeq++;
+    if (liveSubAbort) {
+      try { liveSubAbort.abort(); } catch {}
+      liveSubAbort = null;
+    }
+  }
+
+  function parseVTTTimestampSec(token) {
+    const clean = String(token || '').trim().replace(',', '.');
+    const parts = clean.split(':');
+    if (parts.length === 3) {
+      const h = Number(parts[0]), m = Number(parts[1]), s = Number(parts[2]);
+      return (Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(s)) ? (h * 3600 + m * 60 + s) : null;
+    }
+    if (parts.length === 2) {
+      const m = Number(parts[0]), s = Number(parts[1]);
+      return (Number.isFinite(m) && Number.isFinite(s)) ? (m * 60 + s) : null;
+    }
+    return null;
+  }
+
+  function appendVTTCueBlock(textTrack, rawBlock) {
+    const trimmed = rawBlock.trim();
+    if (!trimmed || trimmed.startsWith('WEBVTT') || trimmed.startsWith('NOTE') || trimmed.startsWith('STYLE') || trimmed.startsWith('REGION')) return;
+    const lines = trimmed.split('\n');
+    const arrowIdx = lines.findIndex(l => l.includes('-->'));
+    if (arrowIdx < 0) return;
+    const parts = lines[arrowIdx].split('-->');
+    if (parts.length !== 2) return;
+    const start = parseVTTTimestampSec(parts[0]);
+    const endToken = parts[1].trim().split(/\s+/)[0];
+    const end = parseVTTTimestampSec(endToken);
+    if (start === null || end === null || end <= start) return;
+    const body = lines.slice(arrowIdx + 1).join('\n').trim();
+    if (!body) return;
+    try {
+      const CueCtor = window.VTTCue || window.TextTrackCue;
+      if (CueCtor) textTrack.addCue(new CueCtor(start, end, body));
+    } catch {}
+  }
+
+  function clearAllVideoSubtitles() {
+    stopLiveSubtitleStream();
+    for (let i = 0; i < videoEl.textTracks.length; i++) {
+      const tt = videoEl.textTracks[i];
+      tt.mode = 'disabled';
+      if (tt.cues) {
+        while (tt.cues.length > 0) {
+          try { tt.removeCue(tt.cues[0]); } catch { break; }
+        }
+      }
+    }
     videoEl.querySelectorAll('track').forEach(t => t.remove());
+  }
+
+  function applySelectedSubtitleTrack() {
+    clearAllVideoSubtitles();
     const idx = Number($('subtitleSelect').value);
-    if (!Number.isFinite(idx) || idx < 0) return;
+    const hasSub = Number.isFinite(idx) && idx >= 0;
+    if ($('subSizeSelect')) $('subSizeSelect').style.display = hasSub ? '' : 'none';
+    if (!hasSub) return;
     const sub = (state.currentSubtitles || []).find(s => s.index === idx);
     if (!sub) return;
-    const offset = (state.isTranscoded && state.streamOffset > 0.1) ? state.streamOffset.toFixed(2) : '';
+
     const sep = sub.url.includes('?') ? '&' : '?';
+    if (sub.embedded && typeof videoEl.addTextTrack === 'function') {
+      const seq = ++liveSubSeq;
+      const ctrl = new AbortController();
+      liveSubAbort = ctrl;
+      const startAt = state.isTranscoded ? Math.max(0, state.streamOffset || 0) : Math.max(0, videoEl.currentTime || 0);
+      const params = new URLSearchParams();
+      params.set('live', '1');
+      if (typeof webClientSessionId === 'string' && webClientSessionId) params.set('sid', webClientSessionId);
+      if (startAt > 0.5) params.set('offset', startAt.toFixed(2));
+      if (!state.isTranscoded) params.set('copyts', '1');
+      const liveUrl = `${sub.url}${sep}${params.toString()}`;
+      const textTrack = videoEl.addTextTrack('subtitles', sub.label, sub.language || 'zh');
+      textTrack.mode = 'showing';
+      fetch(liveUrl, { headers: apiHeaders(), signal: ctrl.signal }).then(async res => {
+        if (!res.ok || !res.body || seq !== liveSubSeq) return;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buf = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (seq !== liveSubSeq) { try { reader.cancel(); } catch {} return; }
+          if (value) {
+            buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+            let splitAt;
+            while ((splitAt = buf.indexOf('\n\n')) >= 0) {
+              const block = buf.slice(0, splitAt);
+              buf = buf.slice(splitAt + 2);
+              appendVTTCueBlock(textTrack, block);
+            }
+          }
+          if (done) {
+            buf += decoder.decode();
+            if (buf.trim()) appendVTTCueBlock(textTrack, buf);
+            break;
+          }
+        }
+      }).catch(() => {});
+      return;
+    }
+
+    const offset = (state.isTranscoded && state.streamOffset > 0.1) ? state.streamOffset.toFixed(2) : '';
     const track = document.createElement('track');
     track.kind = 'subtitles';
     track.label = sub.label;
+    track.srclang = sub.language || 'zh';
     track.src = offset ? `${sub.url}${sep}offset=${encodeURIComponent(offset)}` : sub.url;
     track.default = true;
+    const activate = () => {
+      if (!track.isConnected) return;
+      for (let i = 0; i < videoEl.textTracks.length; i++) {
+        videoEl.textTracks[i].mode = (videoEl.textTracks[i] === track.track) ? 'showing' : 'disabled';
+      }
+      if (track.track) track.track.mode = 'showing';
+    };
+    track.addEventListener('load', activate, { once: true });
     videoEl.appendChild(track);
-    if (videoEl.textTracks[0]) videoEl.textTracks[0].mode = 'showing';
+    activate();
   }
 
   function findNextEpisode(item) {
@@ -2342,8 +2556,9 @@
       ? Math.max(0, Math.floor(opts.explicitStartSec))
       : ((!fromZero && item.isInProgress) ? Math.floor(item.playbackPosition) : 0);
 
-    // Fetch available subtitles asynchronously
+    // Fetch available subtitles asynchronously (sidecar + embedded MKV/MP4 text tracks)
     $('subtitleSelect').innerHTML = '<option value="-1">字幕：关闭</option>';
+    if ($('subSizeSelect')) $('subSizeSelect').style.display = 'none';
     state.currentSubtitles = [];
     const subListUrl = state.isPrivate ? `/api/private/subtitles/${item.id}` : `/api/subtitles/${item.id}`;
     fetch(subListUrl, { headers: apiHeaders() }).then(r => r.json()).then(d => {
@@ -2352,6 +2567,13 @@
       if (state.currentSubtitles.length) {
         $('subtitleSelect').innerHTML = '<option value="-1">字幕：关闭</option>' +
           state.currentSubtitles.map(s => `<option value="${s.index}">${esc(s.label)}</option>`).join('');
+        let subOff = false;
+        try { subOff = localStorage.getItem(WEB_PREF_SUB_OFF) === '1'; } catch {}
+        if (!subOff) {
+          const preferred = state.currentSubtitles.find(s => s.language === 'zh') || state.currentSubtitles[0];
+          $('subtitleSelect').value = String(preferred.index);
+          applySelectedSubtitleTrack();
+        }
       }
     }).catch(() => {});
 
@@ -2575,6 +2797,16 @@
     showWebOSD(forceH264Fallback ? '已切至 H.264 兼容转码' : '已恢复自动画质策略');
     startStreamAt(effectiveCurrentTime());
   };
+  if ($('wpmSubSizeBtn')) {
+    $('wpmSubSizeBtn').onclick = () => {
+      closeWebPlayerMenu();
+      const order = ['sm', 'md', 'lg'];
+      const cur = ($('subSizeSelect')?.value) || 'md';
+      const next = order[(order.indexOf(cur) + 1) % order.length];
+      applyWebSubSize(next);
+      showWebOSD(`字幕大小：${SUB_SIZE_LABELS[next]}`);
+    };
+  }
   $('wpmMuteBtn').onclick = () => { closeWebPlayerMenu(); $('muteBtn').click(); };
   $('wpmFsBtn').onclick = () => { closeWebPlayerMenu(); $('fsBtn').click(); };
   $('playerStage').addEventListener('contextmenu', (e) => {
@@ -2685,6 +2917,7 @@
     const reloadLibrary = opts.reloadLibrary !== false;
     const closedItem = state.playingItem;
     reportProgress(true);
+    clearAllVideoSubtitles();
     lastReportedPos = -1;
     lastReportedAt = 0;
     clearInterval(state.progressTimer);
@@ -3255,9 +3488,18 @@
   };
   $('subtitleSelect').onchange = (e) => {
     e.target.blur();
+    const v = Number(e.target.value);
+    try { localStorage.setItem(WEB_PREF_SUB_OFF, v < 0 ? '1' : '0'); } catch {}
     applySelectedSubtitleTrack();
     revealHUD();
   };
+  if ($('subSizeSelect')) {
+    $('subSizeSelect').onchange = (e) => {
+      e.target.blur();
+      applyWebSubSize(e.target.value);
+      revealHUD();
+    };
+  }
   $('fsBtn').onclick = () => {
     if (document.fullscreenElement || document.webkitFullscreenElement) {
       (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);

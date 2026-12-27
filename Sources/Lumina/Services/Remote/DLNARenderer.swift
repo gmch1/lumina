@@ -123,26 +123,50 @@ struct DLNARenderer: Identifiable, Sendable {
             && !types.contains(normalized(mime))
     }
 
+    static func parseTime(_ raw: String?) -> Double? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.uppercased().contains("NOT_IMPLEMENTED") else { return nil }
+        let parts = trimmed.split(separator: ":")
+        guard parts.count == 3,
+              let h = Double(parts[0]), let m = Double(parts[1]), let s = Double(parts[2]),
+              h.isFinite, m.isFinite, s.isFinite, h >= 0, m >= 0, s >= 0 else { return nil }
+        return h * 3600 + m * 60 + s
+    }
+
     func transportState() async throws -> String {
         try await call("GetTransportInfo")["CurrentTransportState"]?.value.uppercased() ?? ""
     }
 
-    func position() async throws -> (uri: String, seconds: Double?) {
+    func position() async throws -> (uri: String, seconds: Double?, duration: Double?) {
         let reply = try await call("GetPositionInfo")
-        let parts = reply["RelTime"]?.value.split(separator: ":").compactMap { Double($0) } ?? []
-        let time = parts.count == 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : nil
-        return (reply["TrackURI"]?.value ?? "", time)
+        let time = Self.parseTime(reply["RelTime"]?.value)
+        let duration = Self.parseTime(reply["TrackDuration"]?.value)
+        return (reply["TrackURI"]?.value ?? "", time, duration)
     }
 
-    func resumePlayback(at seconds: Double) async throws {
-        // Wait through TRANSITIONING. Receivers without state support still get a delayed seek.
-        for _ in 0..<6 {
-            try await Task.sleep(nanoseconds: 300_000_000)
+    func resumePlayback(at seconds: Double) async throws -> Bool {
+        // Wait through TRANSITIONING (Lebo Cast & Android TV renderers often buffer 2–5s before accepting Seek).
+        for _ in 0..<15 {
+            try await Task.sleep(nanoseconds: 400_000_000)
             guard let state = try? await transportState(), !state.isEmpty else { break }
             if state == "PLAYING" || state == "PAUSED_PLAYBACK" { break }
         }
         try Task.checkCancellation()
-        try await command("seek", seconds: seconds)
+        do {
+            try await command("seek", seconds: seconds)
+            return true
+        } catch {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: 800_000_000)
+            try Task.checkCancellation()
+            do {
+                try await command("seek", seconds: seconds)
+                return true
+            } catch {
+                return false
+            }
+        }
     }
 
     func load(uri: String, metadata: String) async throws {

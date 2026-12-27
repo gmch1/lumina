@@ -66,7 +66,7 @@ async function check(browser, width, privateSpace) {
     await page.locator('#castMode').selectOption('compat');
     await device.click();
     await page.locator('#castControls').waitFor();
-    assert(!await page.locator('#castSeekRow').isVisible());
+    assert(await page.locator('#castSeekRow').isVisible());
     assert(await page.locator('#castDialog').evaluate(el => el.scrollWidth <= el.clientWidth));
     delayRefresh = true;
     await page.locator('#castRefresh').click();

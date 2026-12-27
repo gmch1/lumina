@@ -125,11 +125,29 @@ enum SubtitleService {
     private static let subtitleSubdirs = ["Subs", "Subtitles", "subs", "subtitles", "字幕"]
 
     /// In-memory subtitle track & UTF-8 content cache (5-minute TTL) to avoid redundant NAS listings
-    /// and repeated SSD writes when opening a video or serving WebVTT tracks (0 SSD writes for Web & Private!).
+    /// and repeated SSD writes when opening a video or serving WebVTT/DLNA SRT tracks (0 SSD writes!).
     struct CachedMemorySubtitle: Sendable {
         let fileName: String
         let ext: String
         let utf8Data: Data
+        let embeddedStreamIndex: Int?
+        let language: String?
+        let isEmbedded: Bool
+
+        init(
+            fileName: String,
+            ext: String,
+            utf8Data: Data,
+            embeddedStreamIndex: Int? = nil,
+            language: String? = nil
+        ) {
+            self.fileName = fileName
+            self.ext = ext
+            self.utf8Data = utf8Data
+            self.embeddedStreamIndex = embeddedStreamIndex
+            self.language = language
+            self.isEmbedded = embeddedStreamIndex != nil
+        }
     }
 
     private struct DiskSubtitleCacheEntry {
@@ -139,18 +157,26 @@ enum SubtitleService {
 
     private struct MemorySubtitleCacheEntry {
         let tracks: [CachedMemorySubtitle]
+        let probedEmbedded: Bool
+        let expiresAt: Date
+    }
+
+    private struct EmbeddedPayloadCacheEntry {
+        let data: Data
         let expiresAt: Date
     }
 
     private static let cacheLock = NSLock()
     private static var diskSubtitleCache: [String: DiskSubtitleCacheEntry] = [:]
     private static var memorySubtitleCache: [String: MemorySubtitleCacheEntry] = [:]
+    private static var embeddedPayloadCache: [String: EmbeddedPayloadCacheEntry] = [:]
     private static let subtitleCacheTTL: TimeInterval = 300
 
     static func purgePrivateCache() {
         cacheLock.lock()
         diskSubtitleCache = diskSubtitleCache.filter { !$0.key.hasPrefix("prv:") }
         memorySubtitleCache = memorySubtitleCache.filter { !$0.key.hasPrefix("prv:") }
+        embeddedPayloadCache = embeddedPayloadCache.filter { !$0.key.hasPrefix("prv:") }
         cacheLock.unlock()
     }
 
@@ -166,6 +192,8 @@ enum SubtitleService {
                 let key = prefix + id.uuidString
                 diskSubtitleCache.removeValue(forKey: key)
                 memorySubtitleCache.removeValue(forKey: key)
+                let embPrefix = key + ":s"
+                embeddedPayloadCache = embeddedPayloadCache.filter { !$0.key.hasPrefix(embPrefix) }
             }
         }
     }
@@ -196,20 +224,24 @@ enum SubtitleService {
         return candidates.sorted(by: { $0.score > $1.score }).prefix(6).map(\.entry)
     }
 
-    /// Pure RAM subtitle discovery & UTF-8 caching for Web Player (0 SSD writes, safe for Private Space).
+    /// Pure RAM subtitle discovery & UTF-8 caching for Web Player & DLNA (0 SSD writes, safe for Private Space).
+    /// When `inputSource` is provided for a video item, also probes embedded MKV/MP4 text subtitle tracks via ffprobe.
     static func discoverSubtitlesInMemory(
         item: MediaItem,
         access: RemoteSourceAccess?,
         database: DatabaseManager = .shared,
-        isPrivate: Bool = false
+        isPrivate: Bool = false,
+        inputSource: String? = nil
     ) -> [CachedMemorySubtitle] {
         let privateGen: UInt64? = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
         if isPrivate && privateGen == nil { return [] }
 
+        let wantsEmbedded = inputSource != nil && item.mediaKind != .photo
         let key = (isPrivate ? "prv:" : "pub:") + item.id.uuidString
         let now = Date()
         cacheLock.lock()
-        if let hit = memorySubtitleCache[key], hit.expiresAt > now {
+        if let hit = memorySubtitleCache[key], hit.expiresAt > now,
+           (!wantsEmbedded || hit.probedEmbedded) {
             cacheLock.unlock()
             if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
                 return []
@@ -227,7 +259,12 @@ enum SubtitleService {
             let url = URL(fileURLWithPath: saved.localPath)
             if let raw = try? Data(contentsOf: url) {
                 let utf8 = normalizeToUTF8(raw)
-                tracks.append(CachedMemorySubtitle(fileName: url.lastPathComponent, ext: url.pathExtension.lowercased(), utf8Data: utf8))
+                tracks.append(CachedMemorySubtitle(
+                    fileName: url.lastPathComponent,
+                    ext: url.pathExtension.lowercased(),
+                    utf8Data: utf8,
+                    language: saved.language.isEmpty ? inferLanguageHint(from: url.lastPathComponent) : saved.language
+                ))
                 seenNames.insert(url.lastPathComponent.lowercased())
             }
         }
@@ -240,10 +277,22 @@ enum SubtitleService {
                 if let raw = try? access.readSmallFile(relativePath: entry.relativePath, isPrivate: isPrivate) {
                     let utf8 = normalizeToUTF8(raw)
                     let ext = URL(fileURLWithPath: entry.name).pathExtension.lowercased()
-                    tracks.append(CachedMemorySubtitle(fileName: entry.name, ext: ext, utf8Data: utf8))
+                    tracks.append(CachedMemorySubtitle(
+                        fileName: entry.name,
+                        ext: ext,
+                        utf8Data: utf8,
+                        language: inferLanguageHint(from: entry.name)
+                    ))
                     seenNames.insert(entry.name.lowercased())
                 }
             }
+        }
+
+        // 3. Embedded MKV/MP4 text subtitle tracks (probed via ffprobe, extracted lazily on demand into RAM)
+        if let inputSource, item.mediaKind != .photo {
+            if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { return [] }
+            let embedded = probeEmbeddedTextSubtitles(inputSource: inputSource)
+            tracks.append(contentsOf: embedded)
         }
 
         if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
@@ -255,7 +304,11 @@ enum SubtitleService {
         if memorySubtitleCache.count > 64 {
             memorySubtitleCache = memorySubtitleCache.filter { $0.value.expiresAt > now }
         }
-        memorySubtitleCache[key] = MemorySubtitleCacheEntry(tracks: tracks, expiresAt: now.addingTimeInterval(subtitleCacheTTL))
+        memorySubtitleCache[key] = MemorySubtitleCacheEntry(
+            tracks: tracks,
+            probedEmbedded: wantsEmbedded,
+            expiresAt: now.addingTimeInterval(subtitleCacheTTL)
+        )
         cacheLock.unlock()
 
         if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
@@ -263,6 +316,337 @@ enum SubtitleService {
             return []
         }
         return tracks
+    }
+
+    /// Loads UTF-8 text for a discovered subtitle track strictly in RAM (zero SSD writes).
+    /// Sidecar/saved tracks return immediately; embedded MKV/MP4 text tracks are extracted once via ffmpeg pipe and cached in RAM.
+    static func loadSubtitleTextInMemory(
+        itemId: UUID,
+        track: CachedMemorySubtitle,
+        inputSource: String?,
+        isPrivate: Bool = false,
+        privateGen: UInt64? = nil
+    ) -> (text: String, ext: String)? {
+        if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            return nil
+        }
+        if !track.utf8Data.isEmpty {
+            let text = String(data: track.utf8Data, encoding: .utf8) ?? ""
+            return text.isEmpty ? nil : (text, track.ext)
+        }
+        guard let streamIdx = track.embeddedStreamIndex, let inputSource else { return nil }
+        let cacheKey = "\(isPrivate ? "prv" : "pub"):\(itemId.uuidString):s\(streamIdx)"
+        let now = Date()
+        cacheLock.lock()
+        if let hit = embeddedPayloadCache[cacheKey], hit.expiresAt > now {
+            cacheLock.unlock()
+            if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) { return nil }
+            let text = String(data: hit.data, encoding: .utf8) ?? ""
+            return text.isEmpty ? nil : (text, "srt")
+        }
+        cacheLock.unlock()
+
+        var args: [String] = [
+            "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-probesize", "1000000", "-analyzeduration", "1000000"
+        ]
+        if inputSource.hasPrefix("http://") {
+            args += ["-multiple_requests", "0"]
+        }
+        args += ["-i", inputSource, "-vn", "-an", "-dn", "-map", "0:s:\(streamIdx)", "-f", "srt", "pipe:1"]
+
+        guard let raw = runBoundedProcess(
+            executable: FFmpegLocator.ffmpegPath,
+            arguments: args,
+            timeout: 25.0,
+            maxBytes: 4 * 1024 * 1024
+        ), !raw.isEmpty else {
+            return nil
+        }
+
+        if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            return nil
+        }
+        let utf8 = normalizeToUTF8(raw)
+        cacheLock.lock()
+        if embeddedPayloadCache.count > 48 {
+            embeddedPayloadCache = embeddedPayloadCache.filter { $0.value.expiresAt > now }
+        }
+        embeddedPayloadCache[cacheKey] = EmbeddedPayloadCacheEntry(data: utf8, expiresAt: now.addingTimeInterval(subtitleCacheTTL))
+        cacheLock.unlock()
+
+        if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            purgePrivateCache()
+            return nil
+        }
+        let text = String(data: utf8, encoding: .utf8) ?? ""
+        return text.isEmpty ? nil : (text, "srt")
+    }
+
+    private static let supportedEmbeddedTextCodecs: Set<String> = [
+        "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "utf8"
+    ]
+
+    private static func probeEmbeddedTextSubtitles(inputSource: String) -> [CachedMemorySubtitle] {
+        var args: [String] = [
+            "-v", "error",
+            "-probesize", "1000000",
+            "-analyzeduration", "1000000",
+            "-select_streams", "s",
+            "-show_entries", "stream=index,codec_name:stream_tags=language,title",
+            "-of", "json"
+        ]
+        if inputSource.hasPrefix("http://") {
+            args += ["-multiple_requests", "0"]
+        }
+        args.append(inputSource)
+
+        guard let data = runBoundedProcess(
+            executable: FFmpegLocator.ffprobePath,
+            arguments: args,
+            timeout: 5.0,
+            maxBytes: 512 * 1024
+        ),
+        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let streams = obj["streams"] as? [[String: Any]] else {
+            return []
+        }
+
+        var indexed: [(priority: Int, order: Int, track: CachedMemorySubtitle)] = []
+        for (subOrder, stream) in streams.enumerated() {
+            let codec = (stream["codec_name"] as? String)?.lowercased() ?? ""
+            guard supportedEmbeddedTextCodecs.contains(codec) else { continue }
+            let tags = stream["tags"] as? [String: Any]
+            let rawLang = (tags?["language"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawTitle = (tags?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let label = formatEmbeddedSubtitleLabel(language: rawLang, title: rawTitle, order: subOrder)
+            let langHint = normalizeLangHint(language: rawLang, title: rawTitle)
+            let priority = (langHint == "zh") ? 0 : (langHint == "en" ? 1 : 2)
+            let track = CachedMemorySubtitle(
+                fileName: label,
+                ext: "srt",
+                utf8Data: Data(),
+                embeddedStreamIndex: subOrder,
+                language: langHint
+            )
+            indexed.append((priority, subOrder, track))
+        }
+        return indexed
+            .sorted { $0.priority != $1.priority ? $0.priority < $1.priority : $0.order < $1.order }
+            .prefix(8)
+            .map(\.track)
+    }
+
+    private static func normalizeLangHint(language: String, title: String) -> String? {
+        let joined = (language + " " + title).lowercased()
+        if joined.contains("chi") || joined.contains("zho") || joined.contains("zh")
+            || joined.contains("chs") || joined.contains("cht") || joined.contains("简")
+            || joined.contains("繁") || joined.contains("中") || joined.contains("chinese") {
+            return "zh"
+        }
+        if joined.contains("eng") || language.lowercased() == "en" || joined.contains("english") || joined.contains("英") {
+            return "en"
+        }
+        if joined.contains("jpn") || language.lowercased() == "ja" || joined.contains("日") {
+            return "ja"
+        }
+        if joined.contains("kor") || language.lowercased() == "ko" || joined.contains("韩") {
+            return "ko"
+        }
+        return language.isEmpty ? nil : language.lowercased()
+    }
+
+    private static func inferLanguageHint(from fileName: String) -> String? {
+        normalizeLangHint(language: "", title: fileName)
+    }
+
+    private static func formatEmbeddedSubtitleLabel(language: String, title: String, order: Int) -> String {
+        let lowerLang = language.lowercased()
+        let langName: String
+        switch lowerLang {
+        case "chs", "zh-cn", "zh-hans", "sc": langName = "简体中文"
+        case "cht", "zh-tw", "zh-hk", "zh-hant", "tc": langName = "繁体中文"
+        case "chi", "zho", "zh": langName = "中文"
+        case "eng", "en": langName = "英文"
+        case "jpn", "ja": langName = "日语"
+        case "kor", "ko": langName = "韩语"
+        case "fre", "fra", "fr": langName = "法语"
+        case "ger", "deu", "de": langName = "德语"
+        case "spa", "es": langName = "西班牙语"
+        case "und", "": langName = ""
+        default: langName = language.uppercased()
+        }
+
+        let cleanTitle = String(title.prefix(36))
+        if !cleanTitle.isEmpty {
+            if !langName.isEmpty && !cleanTitle.localizedCaseInsensitiveContains(langName) &&
+                !(langName == "中文" && (cleanTitle.contains("简") || cleanTitle.contains("繁") || cleanTitle.contains("中"))) {
+                return "内封 · \(langName) (\(cleanTitle))"
+            }
+            return "内封 · \(cleanTitle)"
+        }
+        if !langName.isEmpty {
+            return "内封 · \(langName)"
+        }
+        return "内封字幕 #\(order + 1)"
+    }
+
+    /// Converts SRT / WebVTT / ASS / SSA text into clean UTF-8 SRT for DLNA receivers (e.g. Lebo Cast).
+    static func convertToSRT(_ text: String, ext: String) -> String {
+        var normalized = text
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lowerExt = ext.lowercased()
+        let trimmedHead = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if lowerExt == "ass" || lowerExt == "ssa" {
+            var cues: [String] = []
+            var seq = 1
+            for line in normalized.components(separatedBy: "\n") where line.hasPrefix("Dialogue:") {
+                let payload = String(line.dropFirst("Dialogue:".count))
+                let fields = payload.split(separator: ",", maxSplits: 9, omittingEmptySubsequences: false).map(String.init)
+                guard fields.count == 10 else { continue }
+                let start = normalizeASSTimeToSRT(fields[1].trimmingCharacters(in: .whitespaces))
+                let end = normalizeASSTimeToSRT(fields[2].trimmingCharacters(in: .whitespaces))
+                let body = fields[9]
+                    .replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
+                    .replacingOccurrences(of: "\\N", with: "\n")
+                    .replacingOccurrences(of: "\\n", with: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !body.isEmpty {
+                    cues.append("\(seq)\n\(start) --> \(end)\n\(body)")
+                    seq += 1
+                }
+            }
+            return cues.joined(separator: "\n\n") + (cues.isEmpty ? "" : "\n")
+        }
+
+        if lowerExt == "vtt" || trimmedHead.hasPrefix("WEBVTT") {
+            let blocks = normalized.components(separatedBy: "\n\n")
+            var cues: [String] = []
+            var seq = 1
+            for (idx, block) in blocks.enumerated() {
+                let t = block.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.isEmpty { continue }
+                if idx == 0 && t.hasPrefix("WEBVTT") { continue }
+                if t.hasPrefix("NOTE") || t.hasPrefix("STYLE") || t.hasPrefix("REGION") { continue }
+                let lines = t.components(separatedBy: "\n")
+                guard let arrowIdx = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
+                let parts = lines[arrowIdx].components(separatedBy: "-->")
+                guard parts.count == 2 else { continue }
+                let start = normalizeVTTTimeToSRT(parts[0].trimmingCharacters(in: .whitespaces))
+                let endToken = parts[1].trimmingCharacters(in: .whitespaces).split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+                let end = normalizeVTTTimeToSRT(endToken)
+                let bodyLines = lines[(arrowIdx + 1)...].joined(separator: "\n")
+                    .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !bodyLines.isEmpty {
+                    cues.append("\(seq)\n\(start) --> \(end)\n\(bodyLines)")
+                    seq += 1
+                }
+            }
+            return cues.joined(separator: "\n\n") + (cues.isEmpty ? "" : "\n")
+        }
+
+        // Standard SRT: normalize dot milliseconds to comma milliseconds if present
+        normalized = normalized.replacingOccurrences(
+            of: #"(\d{2}:\d{2}:\d{2})\.(\d{3})"#,
+            with: "$1,$2",
+            options: .regularExpression
+        )
+        return normalized
+    }
+
+    private static func normalizeASSTimeToSRT(_ t: String) -> String {
+        let parts = t.split(separator: ":")
+        guard parts.count == 3 else { return "00:00:00,000" }
+        let h = String(format: "%02d", Int(parts[0]) ?? 0)
+        let m = String(format: "%02d", Int(parts[1]) ?? 0)
+        let secParts = parts[2].split(separator: ".")
+        let s = String(format: "%02d", Int(secParts.first ?? "0") ?? 0)
+        let cs = secParts.count > 1 ? String(secParts[1]).padding(toLength: 3, withPad: "0", startingAt: 0) : "000"
+        return "\(h):\(m):\(s),\(cs)"
+    }
+
+    private static func normalizeVTTTimeToSRT(_ t: String) -> String {
+        let clean = t.replacingOccurrences(of: ",", with: ".")
+        let parts = clean.split(separator: ":")
+        let h: Int
+        let m: Int
+        let sRaw: String
+        if parts.count == 3 {
+            h = Int(parts[0]) ?? 0
+            m = Int(parts[1]) ?? 0
+            sRaw = String(parts[2])
+        } else if parts.count == 2 {
+            h = 0
+            m = Int(parts[0]) ?? 0
+            sRaw = String(parts[1])
+        } else {
+            return "00:00:00,000"
+        }
+        let secParts = sRaw.split(separator: ".")
+        let s = Int(secParts.first ?? "0") ?? 0
+        let ms = secParts.count > 1 ? String(secParts[1].prefix(3)).padding(toLength: 3, withPad: "0", startingAt: 0) : "000"
+        return String(format: "%02d:%02d:%02d,%@", h, m, s, ms)
+    }
+
+    private static func runBoundedProcess(
+        executable: String,
+        arguments: [String],
+        timeout: TimeInterval,
+        maxBytes: Int
+    ) -> Data? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+
+        let stdoutPipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = stdoutPipe
+        process.standardError = FileHandle.nullDevice
+
+        let sem = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in sem.signal() }
+
+        do {
+            try process.run()
+        } catch {
+            process.terminationHandler = nil
+            return nil
+        }
+
+        let overflow = AtomicFlag()
+        var outData = Data()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let handle = stdoutPipe.fileHandleForReading
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                if outData.count + chunk.count > maxBytes {
+                    overflow.set()
+                    process.terminate()
+                    break
+                }
+                outData.append(chunk)
+            }
+            readGroup.leave()
+        }
+
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            _ = sem.wait(timeout: .now() + 2)
+            return nil
+        }
+        readGroup.wait()
+
+        guard !overflow.isSet, process.terminationStatus == 0 else {
+            return nil
+        }
+        return outData
     }
 
     static func discoverSidecarSubtitles(

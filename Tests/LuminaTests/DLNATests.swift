@@ -162,8 +162,41 @@ final class DLNATests: XCTestCase {
         let previous = endpoint.conversionPermit(peer: "192.168.1.42", item: item)
         endpoint.allowConversion(("192.168.1.42", UUID()))
         XCTAssertEqual(previous?.isSet, true)
+        endpoint.setActiveSubtitle(("192.168.1.42", item, 2))
+        XCTAssertEqual(endpoint.activeSubtitle(peer: "192.168.1.42", item: item), 2)
+        XCTAssertNil(endpoint.activeSubtitle(peer: "192.168.1.43", item: item))
         endpoint.revoke()
         XCTAssertNil(endpoint.library())
         XCTAssertFalse(endpoint.permitsConversion(peer: "192.168.1.42", item: item))
+        XCTAssertNil(endpoint.activeSubtitle(peer: "192.168.1.42", item: item))
+    }
+
+    func testDLNASubtitlesCompatSeekAndTimeParsing() {
+        let source = MediaSource(name: "Test", kind: .local)
+        let video = item(source, path: "movie.mkv")
+        let cat = DLNACatalog(sources: [source], items: [video], selected: [source.id], version: 1)
+        let subURL = "\(base)/dlna/sub/\(video.id.uuidString)/0.srt"
+        let didl = cat.didl([video.id.uuidString], base: base, compatible: true, startSeconds: 125.4, subtitleURL: subURL)
+        XCTAssertTrue(didl.contains("xmlns:sec=\"http://www.sec.co.kr/\""))
+        XCTAssertTrue(didl.contains(".ts?ss=125</res>"))
+        XCTAssertTrue(didl.contains("protocolInfo=\"http-get:*:text/srt:*\">\(subURL)</res>"))
+        XCTAssertTrue(didl.contains("<sec:CaptionInfoEx sec:type=\"srt\">\(subURL)</sec:CaptionInfoEx>"))
+        XCTAssertTrue(UPnP.transportStreamHeader(subtitleURL: subURL).contains("CaptionInfo.sec: \(subURL)\r\n"))
+
+        XCTAssertEqual(DLNARenderer.parseTime("01:02:03"), 3723)
+        XCTAssertEqual(DLNARenderer.parseTime("00:01:02.500") ?? -1, 62.5, accuracy: 0.001)
+        XCTAssertNil(DLNARenderer.parseTime("NOT_IMPLEMENTED"))
+
+        let ass = "Dialogue: 0,0:00:01.25,0:00:04.50,Default,,0,0,0,,{\\an8}你好\\N世界"
+        let srtFromAss = SubtitleService.convertToSRT(ass, ext: "ass")
+        XCTAssertTrue(srtFromAss.contains("00:00:01,250 --> 00:00:04,500"))
+        XCTAssertTrue(srtFromAss.contains("你好\n世界"))
+        XCTAssertFalse(srtFromAss.contains("\\an8"))
+
+        let vtt = "WEBVTT\n\n01:02.500 --> 01:05.000 align:center\n<b>Hello</b>"
+        let srtFromVtt = SubtitleService.convertToSRT(vtt, ext: "vtt")
+        XCTAssertTrue(srtFromVtt.contains("00:01:02,500 --> 00:01:05,000"))
+        XCTAssertTrue(srtFromVtt.contains("Hello"))
+        XCTAssertFalse(srtFromVtt.contains("<b>"))
     }
 }

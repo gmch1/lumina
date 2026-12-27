@@ -130,7 +130,10 @@ final class RemoteWebServer: ObservableObject {
     nonisolated private let transcoderRegistry = RemoteProcessRegistry()
     nonisolated private let dlnaTranscoders = RemoteProcessRegistry()
     nonisolated private let privateTranscoderRegistry = RemoteProcessRegistry()
+    nonisolated private let subtitleStreamRegistry = RemoteProcessRegistry()
+    nonisolated private let privateSubtitleStreamRegistry = RemoteProcessRegistry()
     private var sleepAssertionID: IOPMAssertionID = 0
+    private var appNapActivityToken: NSObjectProtocol?
     private var wasRunningBeforeSleep = false
     private var wakeResumeTask: Task<Void, Never>?
 
@@ -296,6 +299,7 @@ final class RemoteWebServer: ObservableObject {
         syncSleepAssertion()
         revokeAllPrivateSessions()
         transcoderRegistry.terminateAll()
+        subtitleStreamRegistry.terminateAll()
     }
 
     /// Reacts to AC <-> Battery or macOS Low Power Mode changes in real time.
@@ -316,6 +320,8 @@ final class RemoteWebServer: ObservableObject {
         // Terminate all active normal & private ffmpeg transcoders immediately
         transcoderRegistry.terminateAll()
         privateTranscoderRegistry.terminateAll()
+        subtitleStreamRegistry.terminateAll()
+        privateSubtitleStreamRegistry.terminateAll()
         // Close all active Keep-Alive sockets and pause listener cleanly while sleeping
         httpSessionRegistry.cancelAll()
         listener?.cancel()
@@ -353,6 +359,7 @@ final class RemoteWebServer: ObservableObject {
     func revokeAllPrivateSessions() {
         let closedDB = apiState.revokeAllPrivateSessions()
         privateTranscoderRegistry.terminateAll()
+        privateSubtitleStreamRegistry.terminateAll()
         SeekThumbnailService.shared.purgePrivateCache()
         SubtitleService.purgePrivateCache()
         BackgroundTaskCenter.shared.purgePrivateTasks()
@@ -364,6 +371,10 @@ final class RemoteWebServer: ObservableObject {
     }
 
     private func releaseSleepAssertion() {
+        if let token = appNapActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            appNapActivityToken = nil
+        }
         if sleepAssertionID != 0 {
             IOPMAssertionRelease(sleepAssertionID)
             sleepAssertionID = 0
@@ -371,8 +382,8 @@ final class RemoteWebServer: ObservableObject {
         isPreventingSleep = false
     }
 
-    /// Holds `PreventUserIdleSystemSleep` ONLY when running, opted in, on AC power, not in Low Power Mode, and not sleeping.
-    /// Automatically releases on MacBook battery power or lid-close sleep so the Mac never overheats or drains battery.
+    /// Holds `PreventUserIdleSystemSleep` + disables App Nap ONLY when running, opted in, on AC power,
+    /// not in Low Power Mode, and not sleeping. Automatically releases on battery or lid-close sleep.
     func syncSleepAssertion() {
         let power = PowerStateMonitor.shared
         let shouldHold = PowerStateMonitor.shouldAllowPreventSleep(
@@ -383,19 +394,26 @@ final class RemoteWebServer: ObservableObject {
             isSystemSleeping: power.isSystemSleeping
         )
         if shouldHold {
-            guard sleepAssertionID == 0 else { return }
-            var id: IOPMAssertionID = 0
-            let reason = "Lumina 局域网共享运行中（插电模式）" as CFString
-            let rc = IOPMAssertionCreateWithName(
-                kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
-                IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                reason,
-                &id
-            )
-            if rc == kIOReturnSuccess {
-                sleepAssertionID = id
-                isPreventingSleep = true
+            if appNapActivityToken == nil {
+                appNapActivityToken = ProcessInfo.processInfo.beginActivity(
+                    options: [.idleSystemSleepDisabled, .userInitiated, .automaticTerminationDisabled, .suddenTerminationDisabled],
+                    reason: "Lumina 局域网网页与投屏服务运行中（插电模式）"
+                )
             }
+            if sleepAssertionID == 0 {
+                var id: IOPMAssertionID = 0
+                let reason = "Lumina 局域网共享运行中（插电模式）" as CFString
+                let rc = IOPMAssertionCreateWithName(
+                    kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                    reason,
+                    &id
+                )
+                if rc == kIOReturnSuccess {
+                    sleepAssertionID = id
+                }
+            }
+            isPreventingSleep = (sleepAssertionID != 0 || appNapActivityToken != nil)
         } else {
             releaseSleepAssertion()
         }
@@ -808,7 +826,8 @@ final class RemoteWebServer: ObservableObject {
                 return
             }
             serveDLNA(endpoint, base: base, peer: peer, method: method, path: dlnaPath,
-                      body: body, range: parseHeader(headerText, name: "range"), connection: connection, queue: queue)
+                      queryItems: queryItems, body: body, range: parseHeader(headerText, name: "range"),
+                      connection: connection, queue: queue)
             return
         }
         let cfgSnap = apiState.infoConfigSnapshot()
@@ -1059,8 +1078,10 @@ final class RemoteWebServer: ObservableObject {
 
     func terminateTranscoders(itemIds: [UUID], isPrivate: Bool) {
         let registry = isPrivate ? privateTranscoderRegistry : transcoderRegistry
+        let subReg = isPrivate ? privateSubtitleStreamRegistry : subtitleStreamRegistry
         let ids = Set(itemIds)
         registry.terminate(itemIds: ids)
+        subReg.terminate(itemIds: ids)
         if !isPrivate {
             dlnaTranscoders.terminate(itemIds: ids)
             DLNAHost.shared.retireItems(ids)
@@ -1699,18 +1720,23 @@ final class RemoteWebServer: ObservableObject {
                 return
             }
             let access = buildRemoteAccess(for: src, isPrivate: isPriv)
+            let inputSource = item.mediaKind == .photo ? nil : bridgeInputString(for: item, source: src, isPrivate: isPriv)
             let subs = await Task.detached(priority: .utility) {
-                SubtitleService.discoverSubtitlesInMemory(item: item, access: access, database: db, isPrivate: isPriv)
+                SubtitleService.discoverSubtitlesInMemory(item: item, access: access, database: db, isPrivate: isPriv, inputSource: inputSource)
             }.value
             if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
                 sendPlain(connection, status: "401 Unauthorized", body: "Locked")
                 return
             }
+            let allowDLNAEmbedded = (!isPriv && (src.kind == .local || item.fileSize <= 1_500_000_000))
             let ptSuffix = context.privateToken.map { "?pt=\($0)" } ?? ""
             let list: [[String: Any]] = subs.enumerated().map { idx, track in
                 [
                     "index": idx,
                     "label": cleanSubtitleLabel(track.fileName),
+                    "language": track.language ?? "",
+                    "embedded": track.isEmbedded,
+                    "dlnaSupported": !isPriv && (!track.isEmbedded || allowDLNAEmbedded),
                     "url": "\(context.apiPrefix)/subtitles/\(itemId.uuidString)/\(idx).vtt\(ptSuffix)"
                 ]
             }
@@ -1732,8 +1758,9 @@ final class RemoteWebServer: ObservableObject {
                 return
             }
             let access = buildRemoteAccess(for: src, isPrivate: isPriv)
+            let inputSource = item.mediaKind == .photo ? nil : bridgeInputString(for: item, source: src, isPrivate: isPriv)
             let subs = await Task.detached(priority: .utility) {
-                SubtitleService.discoverSubtitlesInMemory(item: item, access: access, database: db, isPrivate: isPriv)
+                SubtitleService.discoverSubtitlesInMemory(item: item, access: access, database: db, isPrivate: isPriv, inputSource: inputSource)
             }.value
             if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
                 sendPlain(connection, status: "401 Unauthorized", body: "Locked")
@@ -1744,11 +1771,49 @@ final class RemoteWebServer: ObservableObject {
                 return
             }
             let track = subs[idx]
-            let text = String(data: track.utf8Data, encoding: .utf8) ?? ""
-            var vtt = Self.convertToWebVTT(text, ext: track.ext)
             let rawOffset = Double(queryItems.first(where: { $0.name == "offset" })?.value ?? "0") ?? 0
-            if rawOffset.isFinite && rawOffset > 0.1 {
-                vtt = Self.shiftWebVTT(vtt, offsetSeconds: rawOffset)
+            let safeOffset = (rawOffset.isFinite && rawOffset > 0.1) ? min(rawOffset, 604800) : 0
+            let wantsLive = queryItems.first(where: { $0.name == "live" })?.value == "1"
+            let copyTS = queryItems.first(where: { $0.name == "copyts" })?.value == "1"
+            let clientSid = queryItems.first(where: { $0.name == "sid" })?.value
+            if let streamIdx = track.embeddedStreamIndex, let inputSource,
+               (wantsLive || (src.kind != .local && item.fileSize > 1_500_000_000)) {
+                httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
+                serveLiveEmbeddedWebVTT(
+                    itemId: itemId,
+                    clientSessionId: clientSid,
+                    inputArg: inputSource,
+                    isHTTPInput: src.kind != .local,
+                    streamIndex: streamIdx,
+                    startSeconds: safeOffset,
+                    copyTimestamps: copyTS,
+                    isPrivate: isPriv,
+                    privateGen: privateGen,
+                    connection: connection,
+                    queue: queue
+                )
+                return
+            }
+            let loaded: (text: String, ext: String)? = await Task.detached(priority: .utility) {
+                SubtitleService.loadSubtitleTextInMemory(
+                    itemId: itemId,
+                    track: track,
+                    inputSource: inputSource,
+                    isPrivate: isPriv,
+                    privateGen: privateGen
+                )
+            }.value
+            if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                return
+            }
+            guard let loaded else {
+                sendPlain(connection, status: "404 Not Found", body: "Not found")
+                return
+            }
+            var vtt = Self.convertToWebVTT(loaded.text, ext: loaded.ext)
+            if safeOffset > 0.1 {
+                vtt = Self.shiftWebVTT(vtt, offsetSeconds: safeOffset)
             }
             sendData(connection, status: "200 OK", contentType: "text/vtt; charset=utf-8", data: Data(vtt.utf8), extraHeaders: context.subtitleCacheHeader)
             return
@@ -2941,12 +3006,13 @@ final class RemoteWebServer: ObservableObject {
         isPrivate: Bool = false,
         privateGen: UInt64? = nil,
         conversionRevoked: AtomicFlag? = nil,
+        dlnaSubtitleURL: String? = nil,
         connection: NWConnection,
         queue: DispatchQueue
     ) {
         let dlna = conversionRevoked != nil
         guard conversionRevoked?.isSet != true else { connection.cancel(); return }
-        let header = dlna ? UPnP.transportStreamHeader : "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-store\r\nX-Lumina-Play-Mode: \(playModeHeader)\r\nX-Lumina-Transcode-Reason: \(transcodeReasonHeader)\r\nConnection: close\r\n\r\n"
+        let header = dlna ? UPnP.transportStreamHeader(subtitleURL: dlnaSubtitleURL) : "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-store\r\nX-Lumina-Play-Mode: \(playModeHeader)\r\nX-Lumina-Transcode-Reason: \(transcodeReasonHeader)\r\nConnection: close\r\n\r\n"
         if method == "HEAD" {
             connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
             return
@@ -3135,6 +3201,141 @@ final class RemoteWebServer: ObservableObject {
             activeStreamer = streamer
             streamerLock.unlock()
             streamer.start()
+        })
+    }
+
+    // MARK: - Live Embedded Subtitle Streaming (Zero-SSD-Write, Sub-Second WebVTT for Huge MKVs)
+
+    nonisolated private func serveLiveEmbeddedWebVTT(
+        itemId: UUID,
+        clientSessionId: String?,
+        inputArg: String,
+        isHTTPInput: Bool,
+        streamIndex: Int,
+        startSeconds: Double,
+        copyTimestamps: Bool,
+        isPrivate: Bool,
+        privateGen: UInt64?,
+        connection: NWConnection,
+        queue: DispatchQueue
+    ) {
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        let subReg = isPrivate ? privateSubtitleStreamRegistry : subtitleStreamRegistry
+        if let sid = clientSessionId {
+            subReg.terminate(sessionId: sid, itemId: itemId)
+        } else {
+            subReg.terminate(itemIds: [itemId])
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: Self.ffmpegPath)
+        var args: [String] = [
+            "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-probesize", "1000000",
+            "-analyzeduration", "500000",
+            // Burst the next 30s of subtitles immediately (<1s), then gently read ahead at 2.5x without competing with video!
+            "-readrate", "2.5",
+            "-readrate_initial_burst", "30"
+        ]
+        if startSeconds > 0.5 {
+            args += ["-ss", String(format: "%.2f", startSeconds)]
+        }
+        if isHTTPInput {
+            args += ["-multiple_requests", "0"]
+        }
+        args += [
+            "-i", inputArg,
+            "-vn", "-an", "-dn",
+            "-map", "0:s:\(streamIndex)",
+            "-c:s", "webvtt",
+            "-f", "webvtt",
+            "-flush_packets", "1"
+        ]
+        if copyTimestamps {
+            args += ["-copyts"]
+        }
+        args.append("pipe:1")
+        process.arguments = args
+
+        let pipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+
+        let procId = UUID()
+        do {
+            try process.run()
+            try? pipe.fileHandleForWriting.close()
+        } catch {
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
+            sendPlain(connection, status: "500 Internal Server Error", body: "Failed to stream subtitle")
+            return
+        }
+
+        subReg.register(id: procId, itemId: itemId, sessionId: clientSessionId, process: process, maxConcurrent: 4)
+        if isPrivate, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            if process.isRunning { process.terminate() }
+            try? pipe.fileHandleForReading.close()
+            subReg.unregister(id: procId)
+            sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+            return
+        }
+
+        let cancelled = RemoteFlag()
+        let cleanedUp = RemoteFlag()
+        let streamerLock = NSLock()
+        var activeStreamer: NonBlockingPipeStreamer?
+
+        let cleanupProcess: () -> Void = {
+            if !cancelled.isSet { cancelled.set() }
+            guard cleanedUp.claimOnce() else { return }
+            if process.isRunning { process.terminate() }
+            subReg.unregister(id: procId)
+        }
+        let cleanup: () -> Void = {
+            cleanupProcess()
+            streamerLock.lock()
+            let s = activeStreamer
+            activeStreamer = nil
+            streamerLock.unlock()
+            s?.stop()
+        }
+
+        connection.stateUpdateHandler = { state in
+            if case .cancelled = state { cleanup() }
+            if case .failed = state { cleanup() }
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+            if isComplete || error != nil {
+                cleanup()
+                connection.cancel()
+            }
+        }
+
+        connection.send(content: Data(header.utf8), completion: .contentProcessed { error in
+            if error != nil || cancelled.isSet {
+                cleanupProcess()
+                try? pipe.fileHandleForReading.close()
+                connection.cancel()
+                return
+            }
+            let streamer = NonBlockingPipeStreamer(
+                readHandle: pipe.fileHandleForReading,
+                connection: connection,
+                queue: queue,
+                onBytesSent: { _ in },
+                onFinish: cleanupProcess
+            )
+            streamerLock.lock()
+            if cancelled.isSet {
+                streamerLock.unlock()
+                streamer.stop()
+            } else {
+                activeStreamer = streamer
+                streamerLock.unlock()
+                streamer.start()
+            }
         })
     }
 
@@ -3904,8 +4105,29 @@ final class RemoteAPIStateStore: @unchecked Sendable {
 
 // MARK: - Read-only DLNA listener and same-origin Web remote
 extension RemoteWebServer {
+    nonisolated func discoverDLNASubtitles(item: MediaItem, source: MediaSource) -> [DLNASubtitleOption] {
+        guard item.mediaKind != .photo else { return [] }
+        let access = buildRemoteAccess(for: source, isPrivate: false)
+        // Only probe embedded tracks for DLNA static .srt delivery when file is local or <= 1.5 GB
+        // so receivers never time out waiting for a full 20 GB NAS MKV demux. Sidecar/saved subtitles always work.
+        let allowEmbedded = (source.kind == .local || item.fileSize <= 1_500_000_000)
+        let inputSource = allowEmbedded ? bridgeInputString(for: item, source: source, isPrivate: false) : nil
+        let tracks = SubtitleService.discoverSubtitlesInMemory(
+            item: item,
+            access: access,
+            database: .shared,
+            isPrivate: false,
+            inputSource: inputSource
+        )
+        return tracks.enumerated().compactMap { idx, track in
+            if track.isEmbedded && !allowEmbedded { return nil }
+            return DLNASubtitleOption(id: idx, label: cleanSubtitleLabel(track.fileName), language: track.language)
+        }
+    }
+
     nonisolated private func serveDLNA(_ endpoint: DLNAEndpoint, base: String, peer: String, method: String,
-                                      path: String, body: Data, range: String?, connection: NWConnection, queue: DispatchQueue) {
+                                      path: String, queryItems: [URLQueryItem], body: Data, range: String?,
+                                      connection: NWConnection, queue: DispatchQueue) {
         let headers = "Server: \(SSDP.agent)\r\nCache-Control: no-store\r\nEXT:\r\n"
         func xml(_ document: String, status: String = "200 OK") {
             sendData(connection, status: status, contentType: "text/xml; charset=\"utf-8\"",
@@ -3919,6 +4141,41 @@ extension RemoteWebServer {
             default: break
             }
             let parts = path.split(separator: "/")
+            // External / embedded text subtitles served purely from RAM as UTF-8 SRT: /dlna/sub/<itemId>/<idx>.srt
+            if parts.count == 4, parts[0] == "dlna", parts[1] == "sub",
+               let id = UUID(uuidString: String(parts[2])),
+               let idx = Int(String(parts[3]).replacingOccurrences(of: ".srt", with: "")),
+               idx >= 0,
+               let library = endpoint.library(), let item = library.catalog.items[id],
+               item.mediaKind != .photo,
+               let src = library.sources[item.sourceId], !endpoint.stopped.isSet {
+                let access = buildRemoteAccess(for: src, isPrivate: false)
+                let inputSource = bridgeInputString(for: item, source: src, isPrivate: false)
+                Task.detached(priority: .utility) { [weak self] in
+                    guard let self, !endpoint.stopped.isSet else { connection.cancel(); return }
+                    let subs = SubtitleService.discoverSubtitlesInMemory(
+                        item: item, access: access, database: .shared, isPrivate: false, inputSource: inputSource
+                    )
+                    guard subs.indices.contains(idx),
+                          let loaded = SubtitleService.loadSubtitleTextInMemory(
+                              itemId: id, track: subs[idx], inputSource: inputSource, isPrivate: false, privateGen: nil
+                          ) else {
+                        self.sendPlain(connection, status: "404 Not Found", body: "Subtitle not found")
+                        return
+                    }
+                    let srt = SubtitleService.convertToSRT(loaded.text, ext: loaded.ext)
+                    let data = Data(srt.utf8)
+                    let extra = headers + "transferMode.dlna.org: Interactive\r\n"
+                    if method == "HEAD" {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/srt; charset=utf-8\r\nContent-Length: \(data.count)\r\n\(extra)Connection: close\r\n\r\n"
+                        connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                    } else {
+                        self.sendData(connection, status: "200 OK", contentType: "text/srt; charset=utf-8", data: data, extraHeaders: extra)
+                    }
+                }
+                return
+            }
+
             guard parts.count == 3, parts[0] == "dlna", ["media", "compat", "art"].contains(String(parts[1])),
                   let raw = parts[2].split(separator: ".").first, let id = UUID(uuidString: String(raw)),
                   let library = endpoint.library(), let item = library.catalog.items[id],
@@ -3930,21 +4187,27 @@ extension RemoteWebServer {
                 return
             }
             guard let access = buildRemoteAccess(for: src, isPrivate: false) else { reject(); return }
+            let subURL: String? = (item.mediaKind != .photo)
+                ? endpoint.activeSubtitle(peer: peer, item: id).map { "\(base)/dlna/sub/\(id.uuidString)/\($0).srt" }
+                : nil
             if parts[1] == "compat" {
                 guard let revoked = endpoint.conversionPermit(peer: peer, item: id), item.mediaKind != .photo,
                       let input = bridgeInputString(for: item, source: src, isPrivate: false) else { reject(); return }
+                let rawSS = Double(queryItems.first(where: { $0.name == "ss" })?.value ?? "0") ?? 0
+                let ss = rawSS.isFinite ? min(max(0, rawSS), 604800) : 0
                 httpSessionRegistry.remove(for: connection)?.cancelIdleTimer()
                 serveLiveTranscode(method: method, itemId: id, clientSessionId: "dlna-" + peer,
                     inputArg: input, isHTTPInput: src.kind != .local, remuxVideoCopy: false,
                     sourceWidth: item.width, sourceHeight: item.height, sourceFPS: item.frameRate ?? 0,
-                    maxHeight: 1080, bitrateKbps: 8000, startSeconds: 0, conversionRevoked: revoked,
-                    connection: connection, queue: queue)
+                    maxHeight: 1080, bitrateKbps: 8000, startSeconds: ss, conversionRevoked: revoked,
+                    dlnaSubtitleURL: subURL, connection: connection, queue: queue)
                 return
             }
             let transfer = item.mediaKind == .photo ? "Interactive" : "Streaming"
+            let captionHeader = subURL.map { "CaptionInfo.sec: \($0)\r\n" } ?? ""
             serveOriginal(method: method, access: access, item: item, isPriv: false, privateGen: nil,
                 rangeHeader: range, connection: connection, queue: queue,
-                directDiagHeaders: headers + "transferMode.dlna.org: \(transfer)\r\ncontentFeatures.dlna.org: \(UPnP.features(photo: item.mediaKind == .photo))\r\n")
+                directDiagHeaders: headers + "transferMode.dlna.org: \(transfer)\r\ncontentFeatures.dlna.org: \(UPnP.features(photo: item.mediaKind == .photo))\r\n" + captionHeader)
             return
         }
         guard method == "POST", path == "/dlna/content" || path == "/dlna/connection",
@@ -3993,10 +4256,15 @@ extension RemoteWebServer {
                     await DLNAHost.shared.refresh()
                 } else {
                     guard let device = json["device"] as? String else { throw DLNAError.invalid }
+                    let rawSub: Int? = {
+                        if let i = json["subtitle"] as? Int { return i }
+                        if let n = json["subtitle"] as? NSNumber { return n.intValue }
+                        return nil
+                    }()
                     try await DLNAHost.shared.control(deviceID: device, action: action,
                         itemID: (json["item"] as? String).flatMap(UUID.init(uuidString:)),
                         fingerprint: json["fingerprint"] as? String, mode: json["mode"] as? String ?? "auto",
-                        seconds: json["seconds"] as? Double ?? 0, fromWeb: true)
+                        seconds: json["seconds"] as? Double ?? 0, subtitleIndex: rawSub, fromWeb: true)
                 }
             } else if method != "GET" { throw DLNAError.invalid }
             let payload = await MainActor.run { () -> [String: Any]? in
@@ -4006,7 +4274,9 @@ extension RemoteWebServer {
                         "sources": host.selected.map(\.uuidString), "active": host.activeID ?? "",
                         "activeDeviceName": host.activeDeviceName,
                         "title": host.playingTitle, "duration": host.duration, "compatible": host.compatible,
-                        "paused": host.paused, "position": host.position]
+                        "paused": host.paused, "position": host.position,
+                        "subtitles": host.activeSubtitles.map { ["index": $0.id, "label": $0.label, "language": $0.language ?? ""] },
+                        "subtitle": host.activeSubtitleIndex ?? -1]
             }
             guard let payload else {
                 sendJSON(connection, status: "403 Forbidden", payload: ["error": "请在 Mac「偏好设置 → 投屏」中开启局域网网页控制"])

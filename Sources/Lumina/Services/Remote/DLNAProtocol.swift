@@ -78,10 +78,15 @@ enum UPnP {
     }
 
     static var transportStreamHeader: String {
+        transportStreamHeader(subtitleURL: nil)
+    }
+
+    static func transportStreamHeader(subtitleURL: String?) -> String {
         // Live MPEG-TS is close-delimited. Its final byte count cannot be known up front.
-        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nAccept-Ranges: none\r\n" +
+        let caption = subtitleURL.map { "CaptionInfo.sec: \($0)\r\n" } ?? ""
+        return "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nAccept-Ranges: none\r\n" +
         "transferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: \(features(compatible: true))\r\n" +
-        "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+        caption + "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
     }
 
     static func requestPath(_ target: String, base: String) -> String? {
@@ -225,13 +230,18 @@ struct DLNACatalog {
         item.mediaKind == .photo ? HTTPMediaHelper.photoMimeType(for: item.fileName) : HTTPMediaHelper.videoMimeType(for: item.fileName)
     }
 
-    static func resource(_ item: MediaItem, base: String, compatible: Bool = false) -> String {
+    static func resource(_ item: MediaItem, base: String, compatible: Bool = false, startSeconds: Double = 0) -> String {
         let ext = (item.fileName as NSString).pathExtension.lowercased()
         let suffix = ext.count <= 10 && ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) ? ext : "bin"
-        return "\(base)/dlna/\(compatible ? "compat" : "media")/\(item.id.uuidString).\(compatible ? "ts" : suffix)"
+        let baseURI = "\(base)/dlna/\(compatible ? "compat" : "media")/\(item.id.uuidString).\(compatible ? "ts" : suffix)"
+        if compatible && startSeconds.isFinite && startSeconds >= 1 {
+            let ss = Int(min(max(0, startSeconds), 604800))
+            return "\(baseURI)?ss=\(ss)"
+        }
+        return baseURI
     }
 
-    private func entry(_ id: String, base: String, compatible: Bool) -> String? {
+    private func entry(_ id: String, base: String, compatible: Bool, startSeconds: Double = 0, subtitleURL: String? = nil) -> String? {
         if let f = folders[id] {
             return """
             <container id="\(id)" parentID="\(f.parent)" restricted="1" childCount="\(f.children.count)"><dc:title>\(UPnP.escape(f.title))</dc:title><upnp:class>object.container.storageFolder</upnp:class></container>
@@ -240,23 +250,35 @@ struct DLNACatalog {
         guard let uuid = UUID(uuidString: id), let item = items[uuid], let parent = parents[uuid] else { return nil }
         let photo = item.mediaKind == .photo
         let mime = compatible ? "video/mp2t" : Self.mime(item)
-        let url = Self.resource(item, base: base, compatible: compatible)
+        let url = Self.resource(item, base: base, compatible: compatible, startSeconds: startSeconds)
         let thumb = item.thumbnailPath == nil ? "" : "<upnp:albumArtURI>\(base)/dlna/art/\(uuid.uuidString).jpg</upnp:albumArtURI>"
         var attrs = compatible ? "" : " size=\"\(item.fileSize)\""
         if !photo && item.duration > 0 { attrs += " duration=\"\(UPnP.time(item.duration)).000\"" }
         if !compatible && item.width > 0 && item.height > 0 { attrs += " resolution=\"\(item.width)x\(item.height)\"" }
         let title = item.mediaKind == .episode ? item.fileName : item.title
+        let subTags: String
+        if !photo, let subtitleURL, !subtitleURL.isEmpty {
+            let escapedSub = UPnP.escape(subtitleURL)
+            subTags = """
+            <res protocolInfo="http-get:*:text/srt:*">\(escapedSub)</res>
+            <sec:CaptionInfoEx sec:type="srt">\(escapedSub)</sec:CaptionInfoEx>
+            <sec:CaptionInfo sec:type="srt">\(escapedSub)</sec:CaptionInfo>
+            """
+        } else {
+            subTags = ""
+        }
         return """
         <item id="\(uuid.uuidString)" parentID="\(parent)" restricted="1"><dc:title>\(UPnP.escape(title))</dc:title>
         <upnp:class>\(photo ? "object.item.imageItem.photo" : "object.item.videoItem")</upnp:class>\(thumb)
-        <res protocolInfo="http-get:*:\(mime):\(UPnP.features(photo: photo, compatible: compatible))"\(attrs)>\(url)</res></item>
+        <res protocolInfo="http-get:*:\(mime):\(UPnP.features(photo: photo, compatible: compatible))"\(attrs)>\(UPnP.escape(url))</res>\(subTags)</item>
         """
     }
 
-    func didl(_ ids: [String], base: String, compatible: Bool = false) -> String {
-        let entries = ids.compactMap { entry($0, base: base, compatible: compatible) }.joined()
+    func didl(_ ids: [String], base: String, compatible: Bool = false, startSeconds: Double = 0, subtitleURL: String? = nil) -> String {
+        let entries = ids.compactMap { entry($0, base: base, compatible: compatible, startSeconds: startSeconds, subtitleURL: subtitleURL) }.joined()
+        let secNS = (subtitleURL != nil && !(subtitleURL ?? "").isEmpty) ? " xmlns:sec=\"http://www.sec.co.kr/\"" : ""
         return """
-        <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">\(entries)</DIDL-Lite>
+        <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"\(secNS)>\(entries)</DIDL-Lite>
         """
     }
 

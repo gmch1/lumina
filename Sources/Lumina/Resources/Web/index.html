@@ -147,6 +147,11 @@
       <select class="hud-select" id="subtitleSelect" title="字幕">
         <option value="-1">字幕：关闭</option>
       </select>
+      <select class="hud-select" id="subSizeSelect" title="字幕字号" style="display:none;">
+        <option value="sm">字号：小</option>
+        <option value="md" selected>字号：中</option>
+        <option value="lg">字号：大</option>
+      </select>
       <select class="hud-select" id="speedSelect" title="倍速">
         <option value="0.75">0.75x</option>
         <option value="1" selected>1.0x</option>
@@ -183,6 +188,7 @@
       <button class="card-menu-item" id="wpmCopyBtn" type="button">复制播放诊断信息</button>
       <div class="wpm-sep"></div>
       <button class="card-menu-item" id="wpmCompatBtn" type="button">强制使用 H.264 硬件转码</button>
+      <button class="card-menu-item" id="wpmSubSizeBtn" type="button">字幕大小：中</button>
       <button class="card-menu-item" id="wpmMuteBtn" type="button">静音</button>
       <button class="card-menu-item" id="wpmFsBtn" type="button">切换全屏 (F)</button>
     </div>
@@ -427,9 +433,12 @@
       <select id="castMode" class="hud-select" aria-label="播放方式">
         <option value="auto">自动</option><option value="direct">原画</option><option value="compat">兼容</option>
       </select>
+      <select id="castSubtitle" class="hud-select" aria-label="投屏字幕" hidden>
+        <option value="-1">字幕：关闭</option>
+      </select>
       <button class="btn-secondary" id="castRefresh" type="button">重新搜索</button>
     </div>
-    <div class="info-sub">黑屏或无声时切到「兼容」，将从头转码播放</div>
+    <div class="info-sub">黑屏或无声时切到「兼容」转码；拖动进度条在两种模式下均支持</div>
     <div id="castDevices"></div>
   </div>
   <div id="castMessage" role="status" aria-live="polite"></div>
@@ -439,6 +448,11 @@
       <span class="cast-time" id="castTimeCur">0:00</span>
       <input type="range" min="0" value="0" id="castSeek" aria-label="播放位置"/>
       <span class="cast-time" id="castTimeDur">0:00</span>
+    </div>
+    <div id="castActiveSubRow" class="btn-row" hidden style="margin-top:10px;">
+      <select id="castActiveSubtitle" class="hud-select" aria-label="切换投屏字幕" style="flex:1;">
+        <option value="-1">投屏字幕：关闭</option>
+      </select>
     </div>
     <div class="btn-row">
       <button class="btn-primary" id="castPlayPauseBtn" data-transport="pause" type="button">暂停</button>

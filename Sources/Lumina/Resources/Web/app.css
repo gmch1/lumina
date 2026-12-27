@@ -931,6 +931,17 @@
     object-fit: contain;
     background: #000;
   }
+  .player-stage video::cue {
+    color: #ffffff;
+    background-color: rgba(8, 10, 16, 0.72);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+    font-weight: 500;
+    line-height: 1.42;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.92), 0 0 2px rgba(0, 0, 0, 0.85);
+  }
+  .player-stage video.sub-sm::cue { font-size: clamp(14px, 2.0vw, 20px); }
+  .player-stage video.sub-md::cue { font-size: clamp(18px, 2.6vw, 28px); }
+  .player-stage video.sub-lg::cue { font-size: clamp(22px, 3.3vw, 36px); }
   .player-hud-top {
     position: absolute;
     top: 0; left: 0; right: 0;

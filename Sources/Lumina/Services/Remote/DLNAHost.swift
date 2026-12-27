@@ -2,6 +2,12 @@ import Foundation
 import Network
 import Combine
 
+struct DLNASubtitleOption: Identifiable, Hashable, Sendable {
+    let id: Int
+    let label: String
+    let language: String?
+}
+
 /// One immutable sharing policy per listener. Disabling or changing the share revokes
 /// all open streams, including sockets already handed to the range streamer.
 final class DLNAEndpoint: @unchecked Sendable {
@@ -15,6 +21,7 @@ final class DLNAEndpoint: @unchecked Sendable {
     private var cached: (version: Int64, catalog: DLNACatalog)?
     private let permitLock = NSLock()
     private var conversion: (peer: String, item: UUID, revoked: AtomicFlag)?
+    private var activeSub: (peer: String, item: UUID, index: Int)?
 
     func allowConversion(_ value: (String, UUID)?) {
         permitLock.withLock {
@@ -32,6 +39,19 @@ final class DLNAEndpoint: @unchecked Sendable {
 
     func permitsConversion(peer: String, item: UUID) -> Bool {
         conversionPermit(peer: peer, item: item) != nil
+    }
+
+    func setActiveSubtitle(_ value: (String, UUID, Int)?) {
+        permitLock.withLock {
+            activeSub = value
+        }
+    }
+
+    func activeSubtitle(peer: String, item: UUID) -> Int? {
+        permitLock.withLock {
+            guard let activeSub, activeSub.peer == peer, activeSub.item == item else { return nil }
+            return activeSub.index
+        }
     }
 
     @MainActor private let connections = NSHashTable<NWConnection>.weakObjects()
@@ -59,6 +79,7 @@ final class DLNAEndpoint: @unchecked Sendable {
     @MainActor func revoke() {
         stopped.set()
         allowConversion(nil)
+        setActiveSubtitle(nil)
         for connection in connections.allObjects { connection.cancel() }
         connections.removeAllObjects()
     }
@@ -112,11 +133,17 @@ final class DLNAHost: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var position = 0.0
     @Published private(set) var paused = false
+    @Published private(set) var activeSubtitles: [DLNASubtitleOption] = []
+    @Published private(set) var activeSubtitleIndex: Int?
     private var pendingItem: UUID?
     private var activeItem: UUID?
+    private var activeItemSnapshot: MediaItem?
     private var activeFingerprint: String?
     private var lastPersistedPosition: Double = 0
+    private var compatOffset: Double = 0
+    private var seekSettleUntil: Date = .distantPast
     private var polling: Task<Void, Never>?
+    private var ticker: Task<Void, Never>?
     private var retry: Task<Void, Never>?
     private var retryDelay: UInt64 = 3
 
@@ -355,50 +382,121 @@ final class DLNAHost: ObservableObject {
         )
     }
 
+    func previewSubtitles(for item: MediaItem) async -> [DLNASubtitleOption] {
+        guard let endpoint, item.mediaKind != .photo else { return [] }
+        let server = RemoteWebServer.shared
+        return await Task.detached(priority: .utility) {
+            guard let library = endpoint.library(),
+                  let sharedItem = library.catalog.items[item.id],
+                  let src = library.sources[sharedItem.sourceId] else { return [] }
+            return server.discoverDLNASubtitles(item: sharedItem, source: src)
+        }.value
+    }
+
+    /// Immediately pins local slider position before sending SOAP Seek so UI sliders never snap back on release.
+    func beginOptimisticSeek(to seconds: Double) {
+        guard seconds.isFinite else { return }
+        let clamped = duration > 1 ? min(max(0, seconds), duration) : max(0, seconds)
+        position = clamped
+        seekSettleUntil = Date().addingTimeInterval(4.5)
+    }
+
     private func resetPlayback(persistProgress: Bool = false) {
         if persistProgress { flushCastProgress(force: true) }
         polling?.cancel()
         polling = nil
+        ticker?.cancel()
+        ticker = nil
         endpoint?.allowConversion(nil)
+        endpoint?.setActiveSubtitle(nil)
         RemoteWebServer.shared.stopDLNATranscodes()
         activeItem = nil
+        activeItemSnapshot = nil
         activeFingerprint = nil
         lastPersistedPosition = 0
+        compatOffset = 0
+        seekSettleUntil = .distantPast
         position = 0
         paused = false
         activeID = nil
         playingTitle = ""
         compatible = false
         duration = 0
+        activeSubtitles = []
+        activeSubtitleIndex = nil
     }
 
-    private func follow(_ renderer: DLNARenderer, uri: String) {
+    private func follow(_ renderer: DLNARenderer, itemId: UUID) {
         polling?.cancel()
-        polling = Task { [weak self] in
+        ticker?.cancel()
+
+        // Smooth 1-second local clock between renderer polls so Mac & Web progress bars move fluidly.
+        ticker = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                guard let self, !self.busy, !self.paused, self.activeID == renderer.id else { continue }
+                if self.duration > 1 {
+                    if self.position < self.duration {
+                        self.position = min(self.duration, self.position + 1)
+                    }
+                } else {
+                    self.position += 1
+                }
+            }
+        }
+
+        polling = Task { [weak self] in
+            var stoppedStrikes = 0
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
                 guard let self, !self.busy, self.activeID == renderer.id else { continue }
                 guard let state = try? await renderer.transportState(), !Task.isCancelled, !self.busy else { continue }
                 if ["STOPPED", "NO_MEDIA_PRESENT"].contains(state) {
-                    self.resetPlayback(persistProgress: true)
-                    return
+                    // Lebo Cast briefly reports STOPPED while switching streams or buffering right after Seek.
+                    if Date() < self.seekSettleUntil { continue }
+                    stoppedStrikes += 1
+                    if stoppedStrikes >= 2 {
+                        self.resetPlayback(persistProgress: true)
+                        return
+                    }
+                    continue
                 }
-                self.paused = state == "PAUSED_PLAYBACK"
+                stoppedStrikes = 0
+                if state == "PAUSED_PLAYBACK" {
+                    self.paused = true
+                } else if state == "PLAYING" {
+                    self.paused = false
+                }
                 guard let info = try? await renderer.position(), !Task.isCancelled, !self.busy else { continue }
-                if info.uri.hasPrefix("http"), info.uri != uri {
+                if let reportedDur = info.duration, reportedDur.isFinite, reportedDur > 1, self.duration <= 1 {
+                    self.duration = reportedDur
+                }
+                // Match by item UUID rather than exact URI so Lebo Cast's normalized/query-stripped TrackURI never falsely stops tracking.
+                if info.uri.hasPrefix("http"), !info.uri.localizedCaseInsensitiveContains(itemId.uuidString) {
                     self.resetPlayback(persistProgress: true)
                     return
                 }
                 if let seconds = info.seconds, seconds.isFinite, seconds >= 0 {
-                    self.position = seconds
-                    self.flushCastProgress(force: false)
+                    let reportedTotal = self.compatible ? (self.compatOffset + seconds) : seconds
+                    let clamped = self.duration > 1 ? min(reportedTotal, self.duration) : reportedTotal
+                    if Date() < self.seekSettleUntil {
+                        // Ignore stale RelTime from Lebo Cast while buffering until renderer catches up to seek target.
+                        if abs(clamped - self.position) <= 4.5 {
+                            self.seekSettleUntil = .distantPast
+                            self.position = clamped
+                            self.flushCastProgress(force: false)
+                        }
+                    } else {
+                        self.position = clamped
+                        self.flushCastProgress(force: false)
+                    }
                 }
             }
         }
     }
 
     func control(deviceID: String, action: String, itemID: UUID? = nil, fingerprint: String? = nil,
-                 mode: String = "auto", seconds: Double = 0, fromWeb: Bool = false) async throws {
+                 mode: String = "auto", seconds: Double = 0, subtitleIndex: Int? = nil, fromWeb: Bool = false) async throws {
         guard let endpoint, !fromWeb || webControl else { throw DLNAError.forbidden }
         guard !busy else { throw DLNAError.busy }
         guard let renderer = devices.first(where: { $0.id == deviceID }) else { throw DLNAError.unavailable }
@@ -421,22 +519,36 @@ final class DLNAHost: ObservableObject {
                 guard let itemID, ["auto", "direct", "compat"].contains(mode) else { throw DLNAError.invalid }
                 let library = await Task.detached { endpoint.library() }.value
                 guard let catalog = library?.catalog, let item = catalog.items[itemID],
+                      let src = library?.sources[item.sourceId],
                       item.fileFingerprint == fingerprint, item.mediaKind != .photo else { throw DLNAError.forbidden }
+                let server = RemoteWebServer.shared
+                let subs = await Task.detached(priority: .utility) {
+                    server.discoverDLNASubtitles(item: item, source: src)
+                }.value
+                try Task.checkCancellation()
                 var convert = mode == "compat"
                 if mode == "auto" { convert = await renderer.prefersCompatibility(for: item) }
                 try Task.checkCancellation()
                 guard !fromWeb || self.webControl else { throw DLNAError.forbidden }
+                let chosenSub: Int? = {
+                    guard let requested = subtitleIndex, requested >= 0 else { return nil }
+                    return subs.contains(where: { $0.id == requested }) ? requested : nil
+                }()
                 let base = "http://\(renderer.localIP):\(endpoint.port)"
-                let uri = DLNACatalog.resource(item, base: base, compatible: convert)
-                let metadata = catalog.didl([item.id.uuidString], base: base, compatible: convert)
+                let startPos = (convert && seconds > 1) ? seconds : 0
+                let uri = DLNACatalog.resource(item, base: base, compatible: convert, startSeconds: startPos)
+                let subURL = chosenSub.map { "\(base)/dlna/sub/\(item.id.uuidString)/\($0).srt" }
+                let metadata = catalog.didl([item.id.uuidString], base: base, compatible: convert, startSeconds: startPos, subtitleURL: subURL)
                 if let previous = self.devices.first(where: { $0.id == self.activeID }), previous.id != renderer.id {
                     try? await previous.command("stop")
                     try Task.checkCancellation()
                 }
                 self.resetPlayback(persistProgress: true)
                 self.activeItem = item.id
+                self.activeItemSnapshot = item
                 self.activeFingerprint = item.fileFingerprint
                 endpoint.allowConversion(convert ? (renderer.address, item.id) : nil)
+                endpoint.setActiveSubtitle(chosenSub.map { (renderer.address, item.id, $0) })
                 do {
                     try await renderer.load(uri: uri, metadata: metadata)
                     try Task.checkCancellation()
@@ -448,25 +560,99 @@ final class DLNAHost: ObservableObject {
                 self.playingTitle = item.title
                 self.duration = item.duration
                 self.compatible = convert
-                self.follow(renderer, uri: uri)
+                self.activeSubtitles = subs
+                self.activeSubtitleIndex = chosenSub
+                self.compatOffset = startPos
+                if convert {
+                    self.position = startPos
+                    self.lastPersistedPosition = startPos
+                    self.seekSettleUntil = Date().addingTimeInterval(4.5)
+                }
+                self.follow(renderer, itemId: item.id)
                 if seconds > 1 && !convert {
-                    try? await renderer.resumePlayback(at: seconds)
+                    let resumed = (try? await renderer.resumePlayback(at: seconds)) ?? false
                     try Task.checkCancellation()
-                    self.position = seconds
-                    self.lastPersistedPosition = seconds
+                    if resumed {
+                        self.position = seconds
+                        self.lastPersistedPosition = seconds
+                        self.seekSettleUntil = Date().addingTimeInterval(4.5)
+                    }
+                }
+            } else if action == "subtitle" {
+                guard renderer.id == self.activeID, let activeID = self.activeItem,
+                      let library = await Task.detached(operation: { endpoint.library() }).value,
+                      let item = library.catalog.items[activeID] ?? self.activeItemSnapshot else {
+                    throw DLNAError.unavailable
+                }
+                let chosenSub: Int? = {
+                    guard let requested = subtitleIndex, requested >= 0 else { return nil }
+                    return self.activeSubtitles.contains(where: { $0.id == requested }) ? requested : nil
+                }()
+                let resumeAt = self.position
+                let base = "http://\(renderer.localIP):\(endpoint.port)"
+                let startPos = (self.compatible && resumeAt > 1) ? resumeAt : 0
+                let uri = DLNACatalog.resource(item, base: base, compatible: self.compatible, startSeconds: startPos)
+                let subURL = chosenSub.map { "\(base)/dlna/sub/\(item.id.uuidString)/\($0).srt" }
+                let metadata = library.catalog.didl([item.id.uuidString], base: base, compatible: self.compatible, startSeconds: startPos, subtitleURL: subURL)
+                self.seekSettleUntil = Date().addingTimeInterval(5.0)
+                endpoint.setActiveSubtitle(chosenSub.map { (renderer.address, item.id, $0) })
+                if self.compatible {
+                    endpoint.allowConversion((renderer.address, item.id))
+                }
+                try await renderer.load(uri: uri, metadata: metadata)
+                try Task.checkCancellation()
+                self.activeSubtitleIndex = chosenSub
+                self.paused = false
+                if self.compatible {
+                    self.compatOffset = startPos
+                    self.position = startPos
+                    self.seekSettleUntil = Date().addingTimeInterval(4.5)
+                } else if resumeAt > 2 {
+                    let resumed = (try? await renderer.resumePlayback(at: resumeAt)) ?? false
+                    try Task.checkCancellation()
+                    if resumed {
+                        self.position = resumeAt
+                        self.seekSettleUntil = Date().addingTimeInterval(4.5)
+                    }
                 }
             } else {
                 guard renderer.id == self.activeID else { throw DLNAError.unavailable }
-                if action == "seek" && self.compatible { throw DLNAError.rejected("兼容模式暂不支持跳转进度") }
                 defer {
                     if action == "stop", self.generation == run { self.resetPlayback(persistProgress: true) }
                 }
-                try await renderer.command(action, seconds: seconds)
-                try Task.checkCancellation()
-                if action == "pause" || action == "play" { self.paused = action == "pause" }
                 if action == "seek" {
-                    self.position = seconds
-                    self.flushCastProgress(force: true)
+                    let target = self.duration > 1 ? min(max(0, seconds), self.duration) : max(0, seconds)
+                    self.position = target
+                    self.seekSettleUntil = Date().addingTimeInterval(4.5)
+                    if self.compatible {
+                        guard let activeID = self.activeItem,
+                              let library = await Task.detached(operation: { endpoint.library() }).value,
+                              let item = library.catalog.items[activeID] ?? self.activeItemSnapshot else {
+                            throw DLNAError.unavailable
+                        }
+                        let base = "http://\(renderer.localIP):\(endpoint.port)"
+                        let uri = DLNACatalog.resource(item, base: base, compatible: true, startSeconds: target)
+                        let subURL = self.activeSubtitleIndex.map { "\(base)/dlna/sub/\(item.id.uuidString)/\($0).srt" }
+                        let metadata = library.catalog.didl([item.id.uuidString], base: base, compatible: true, startSeconds: target, subtitleURL: subURL)
+                        endpoint.allowConversion((renderer.address, item.id))
+                        try await renderer.load(uri: uri, metadata: metadata)
+                        try Task.checkCancellation()
+                        self.compatOffset = target
+                        self.position = target
+                        self.paused = false
+                        self.seekSettleUntil = Date().addingTimeInterval(4.5)
+                        self.flushCastProgress(force: true)
+                    } else {
+                        try await renderer.command("seek", seconds: target)
+                        try Task.checkCancellation()
+                        self.position = target
+                        self.seekSettleUntil = Date().addingTimeInterval(4.5)
+                        self.flushCastProgress(force: true)
+                    }
+                } else {
+                    try await renderer.command(action, seconds: seconds)
+                    try Task.checkCancellation()
+                    if action == "pause" || action == "play" { self.paused = action == "pause" }
                 }
             }
         }

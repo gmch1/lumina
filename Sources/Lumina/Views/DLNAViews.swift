@@ -79,7 +79,7 @@ struct DLNASettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("插电时阻止系统休眠")
                                 .font(.callout.weight(.medium))
-                            Text("电池、低电量或合盖时自动停止并恢复休眠")
+                            Text("禁用 App Nap；电池、低电量或合盖息屏时系统仍会休眠，建议开盖锁屏")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -230,6 +230,9 @@ struct DLNACastView: View {
     var onPlaying: () -> Void = {}
     @State private var mode = "auto"
     @State private var message = ""
+    @State private var subtitles: [DLNASubtitleOption] = []
+    @State private var selectedSubtitle: Int = -1
+    @State private var loadingSubtitles = false
 
     private var needsSetup: Bool {
         !host.enabled || !host.selected.contains(item.sourceId)
@@ -291,9 +294,30 @@ struct DLNACastView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    Text("黑屏或无声时切到「兼容」，将从头转码播放")
+                    Text("黑屏或无声时切到「兼容」转码；拖动进度条在两种模式下均支持")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+
+                if !subtitles.isEmpty || loadingSubtitles {
+                    HStack(spacing: 10) {
+                        Text("投屏字幕")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        if loadingSubtitles && subtitles.isEmpty {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Picker("投屏字幕", selection: $selectedSubtitle) {
+                                Text("关闭").tag(-1)
+                                ForEach(subtitles) { sub in
+                                    Text(sub.label).tag(sub.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 260)
+                        }
+                    }
                 }
 
                 HStack {
@@ -330,10 +354,12 @@ struct DLNACastView: View {
                                 let isActive = device.id == host.activeID
                                 Button {
                                     message = "正在连接 \(device.name)…"
+                                    let chosenSub: Int? = selectedSubtitle >= 0 ? selectedSubtitle : nil
                                     Task {
                                         do {
                                             try await host.control(deviceID: device.id, action: "cast", itemID: item.id,
-                                                                   fingerprint: item.fileFingerprint, mode: mode, seconds: position)
+                                                                   fingerprint: item.fileFingerprint, mode: mode,
+                                                                   seconds: position, subtitleIndex: chosenSub)
                                             message = ""
                                             onPlaying()
                                         } catch {
@@ -403,9 +429,28 @@ struct DLNACastView: View {
         .onAppear {
             if !library.isPrivateMode && host.enabled {
                 host.refresh()
+                loadSubtitlesIfNeeded()
+            }
+        }
+        .onChange(of: host.selected) { _, _ in
+            if !library.isPrivateMode && host.enabled && host.selected.contains(item.sourceId) {
+                loadSubtitlesIfNeeded()
             }
         }
         .onChange(of: library.isPrivateMode) { _, _ in dismiss() }
+    }
+
+    private func loadSubtitlesIfNeeded() {
+        guard !loadingSubtitles, subtitles.isEmpty, host.selected.contains(item.sourceId), item.mediaKind != .photo else { return }
+        loadingSubtitles = true
+        Task {
+            let found = await host.previewSubtitles(for: item)
+            loadingSubtitles = false
+            subtitles = found
+            if selectedSubtitle < 0, let preferred = found.first(where: { $0.language == "zh" }) ?? found.first {
+                selectedSubtitle = preferred.id
+            }
+        }
     }
 }
 
@@ -467,7 +512,7 @@ struct DLNATransportView: View {
                 }
             }
 
-            if !host.compatible && host.duration > 1 {
+            if host.duration > 1 {
                 Slider(
                     value: Binding(
                         get: { displayedPosition },
@@ -480,11 +525,41 @@ struct DLNATransportView: View {
                             isDragging = true
                         } else {
                             let target = dragTarget
+                            host.beginOptimisticSeek(to: target)
                             isDragging = false
                             send("seek", seconds: target)
                         }
                     }
                 )
+            }
+
+            if !host.activeSubtitles.isEmpty {
+                HStack(spacing: 8) {
+                    Text("字幕")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("投屏字幕", selection: Binding(
+                        get: { host.activeSubtitleIndex ?? -1 },
+                        set: { newVal in
+                            guard let id = host.activeID else { return }
+                            Task {
+                                do {
+                                    try await host.control(deviceID: id, action: "subtitle", subtitleIndex: newVal)
+                                    errorText = ""
+                                } catch {
+                                    errorText = error.localizedDescription
+                                }
+                            }
+                        }
+                    )) {
+                        Text("关闭").tag(-1)
+                        ForEach(host.activeSubtitles) { sub in
+                            Text(sub.label).tag(sub.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
             }
 
             HStack(spacing: 8) {
