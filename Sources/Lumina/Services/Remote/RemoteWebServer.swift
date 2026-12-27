@@ -1844,7 +1844,7 @@ final class RemoteWebServer: ObservableObject {
                 watched = dur > 10 && pos / dur >= 0.94
                 position = watched ? 0 : pos
             case "watched":
-                watched = !item.isWatched
+                watched = (json["watched"] as? Bool) ?? !item.isWatched
                 position = watched ? 0 : item.playbackPosition
                 duration = nil
             default:
@@ -1903,6 +1903,22 @@ final class RemoteWebServer: ObservableObject {
             } else if let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                       let rawIds = json["itemIds"] as? [String] {
                 requestedIds = rawIds.compactMap(UUID.init(uuidString:))
+                guard requestedIds.count == rawIds.count else {
+                    sendJSON(connection, status: "400 Bad Request", payload: ["error": "媒体编号无效"])
+                    return
+                }
+                // Old clients send only IDs. Check the entire selection before stopping
+                // playback or touching files if the caller supplied snapshot fingerprints.
+                if let rawFingerprints = json["fingerprints"] {
+                    guard let fingerprints = rawFingerprints as? [String: String],
+                          requestedIds.allSatisfy({ id in
+                              guard let item = snap.item(id: id) else { return false }
+                              return fingerprints[id.uuidString] == item.fileFingerprint
+                          }) else {
+                        sendJSON(connection, status: "409 Conflict", payload: ["error": "文件已变更，请刷新后重新选择"])
+                        return
+                    }
+                }
             }
             guard !requestedIds.isEmpty else {
                 sendJSON(connection, status: "400 Bad Request", payload: ["error": "请指定要删除的媒体文件"])
@@ -2681,6 +2697,7 @@ final class RemoteWebServer: ObservableObject {
                 "directPlayableHEVC": directPlayableHEVC,
                 "remuxableHEVC": remuxableHEVC,
                 "needsTimelineFix": item.needsTimelineFix,
+                "addedAt": item.addedAt.timeIntervalSince1970,
                 "modifiedAt": item.modifiedAt.timeIntervalSince1970
             ]
             if let sec = item.secondaryTitle { dict["secondaryTitle"] = sec }

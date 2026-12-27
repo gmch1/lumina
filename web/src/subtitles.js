@@ -18,7 +18,7 @@ function parseVTTTimestampSec(token) {
   return null
 }
 
-function appendVTTCueBlock(textTrack, rawBlock) {
+function appendVTTCueBlock(textTrack, rawBlock, shift) {
   const trimmed = rawBlock.trim()
   if (
     !trimmed ||
@@ -44,7 +44,7 @@ function appendVTTCueBlock(textTrack, rawBlock) {
   if (!body) return
   try {
     const CueCtor = window.VTTCue || window.TextTrackCue
-    if (CueCtor) textTrack.addCue(new CueCtor(start, end, body))
+    if (CueCtor) textTrack.addCue(shift(new CueCtor(start, end, body)))
   } catch {}
 }
 
@@ -61,6 +61,23 @@ export function useSubtitles({ api, item, video, sid, direct, offset, revision }
     [selected, setSelected] = useState(-1)
   const [seek, setSeek] = useState(0)
   const trackRef = useRef()
+  const current = useRef(null)
+  const original = useRef(new WeakMap())
+  const delayRef = useRef(0)
+  const [delay, setDelay] = useState(0)
+  function shift(cue) {
+    if (!original.current.has(cue)) original.current.set(cue, [cue.startTime, cue.endTime])
+    const [start, end] = original.current.get(cue)
+    cue.startTime = start + delayRef.current
+    cue.endTime = end + delayRef.current
+    return cue
+  }
+  function adjust(seconds) {
+    delayRef.current = Math.max(-30, Math.min(30, Math.round(seconds * 10) / 10))
+    setDelay(delayRef.current)
+    // Snapshot first: changing timestamps reorders the live cue list.
+    Array.from(current.current?.cues || []).forEach(shift)
+  }
   useEffect(() => {
     const c = new AbortController()
     api
@@ -92,15 +109,22 @@ export function useSubtitles({ api, item, video, sid, direct, offset, revision }
       node.srclang = sub.language || 'zh'
       node.src = url.href
       node.default = true
+      node.onload = () => {
+        if (node.isConnected) Array.from(node.track.cues || []).forEach(shift)
+      }
       el.appendChild(node)
+      current.current = node.track
       node.track.mode = 'showing'
       return () => {
+        current.current = null
+        node.onload = null
         node.track.mode = 'disabled'
         node.remove()
       }
     }
     const ctrl = new AbortController()
     const track = (trackRef.current ??= el.addTextTrack('subtitles', 'Lumina'))
+    current.current = track
     track.mode = 'showing'
     const start = direct ? el.currentTime : offset
     url.searchParams.set('live', '1')
@@ -119,18 +143,21 @@ export function useSubtitles({ api, item, video, sid, direct, offset, revision }
         buffer += decoder.decode(value, { stream: !done })
         const blocks = buffer.split(/\r?\n\r?\n/)
         buffer = done ? '' : blocks.pop()
-        for (const block of blocks) appendVTTCueBlock(track, block.replace(/\r/g, ''))
+        for (const block of blocks) appendVTTCueBlock(track, block.replace(/\r/g, ''), shift)
         if (done) break
       }
     }
     read().catch(() => {})
     return () => {
       ctrl.abort()
+      current.current = null
       clear(track)
     }
   }, [api, video, sub, sid, direct, offset, revision, seek])
   return {
     list,
+    delay,
+    adjust,
     selected,
     change(index) {
       setSelected(index)

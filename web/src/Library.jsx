@@ -1,5 +1,6 @@
 import { memo, useLayoutEffect, useRef, useMemo } from 'react'
 import { buildFolderListing } from './catalog'
+import MediaGrid from './MediaGrid'
 import Windowed from './Windowed'
 
 function Cover({ url }) {
@@ -21,7 +22,7 @@ function Cover({ url }) {
   )
 }
 
-function Card({ entry, kind, actions }) {
+function Card({ entry, kind, actions, toggle, selected }) {
   const folder = kind === 'folders' ? entry : null
   const series = kind === 'series'
   const item = folder?.singleItem || entry
@@ -45,12 +46,12 @@ function Card({ entry, kind, actions }) {
           .join(' · ') || item.formattedFileSize
   return (
     <div
-      className="card"
+      className={'card' + (selected ? ' selected' : '')}
       {...data}
-      onClick={run}
+      onClick={() => (toggle ? toggle(item) : run())}
       tabIndex={0}
       onKeyDown={(e) => {
-        if (e.key === 'Enter' && e.target === e.currentTarget) run()
+        if (e.key === 'Enter' && e.target === e.currentTarget) toggle ? toggle(item) : run()
       }}
     >
       {folder && <div className="folder-tab-edge" />}
@@ -71,7 +72,11 @@ function Card({ entry, kind, actions }) {
             {item.hdrType && <span className="pill accent">{item.hdrType}</span>}
             {item.isWatched && <span className="watched-badge">已看</span>}
           </div>
-          {series ? (
+          {toggle ? (
+            <button className="pick" aria-label={'选择 ' + title} aria-pressed={!!selected}>
+              {selected ? '✓' : ''}
+            </button>
+          ) : series ? (
             <span className="dur-pill">{item.episodeCountText}</span>
           ) : (
             <button
@@ -87,7 +92,7 @@ function Card({ entry, kind, actions }) {
             </button>
           )}
         </div>
-        {!directory && !series && !item.isDownloading && (
+        {!toggle && !directory && !series && !item.isDownloading && (
           <div className="play-hover">
             <div className="play-circle">▶</div>
           </div>
@@ -130,7 +135,7 @@ function SourceCard({ source: s, open }) {
     </div>
   )
 }
-const shelves = [
+export const shelves = [
   ['sources', '我的媒体'],
   ['continueWatching', '继续观看'],
   ['series', '剧集'],
@@ -141,7 +146,7 @@ const shelves = [
 export const Library = memo(function Library({ lib, route, query, actions, privateMode, error, retry }) {
   const container = useRef()
   const { source, series, season, folder = '', mode } = route
-  const id = JSON.stringify([source, series, season, folder, mode, query])
+  const id = JSON.stringify([route.section, source, series, season, folder, mode, query])
   useLayoutEffect(() => {
     container.current.scrollTop = 0
   }, [id])
@@ -155,6 +160,12 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
     )
   }, [query, lib])
   function cards(items, kind, horizontal = false) {
+    if (!kind && !horizontal)
+      return (
+        <MediaGrid items={items} actions={actions}>
+          {(entry, toggle, selected) => <Card key={entry.id} {...{ entry, actions, toggle, selected }} />}
+        </MediaGrid>
+      )
     return (
       <Windowed items={items} horizontal={horizontal}>
         {(entry) =>
@@ -189,6 +200,16 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
       ) : (
         <div className="empty">未找到匹配「{query}」的内容</div>
       )
+    if (route.section) {
+      let items = route.section === 'all' ? lib.allItems : lib[route.section] || []
+      if (route.section === 'recentlyAdded') {
+        const home = new Set(lib.homeMedia.map((item) => item.id))
+        items = lib.allItems
+          .filter((item) => !home.has(item.id) && item.mediaKind !== 'photo')
+          .sort((a, b) => (b.addedAt ?? b.modifiedAt ?? 0) - (a.addedAt ?? a.modifiedAt ?? 0))
+      }
+      return cards(items, ['sources', 'series'].includes(route.section) ? route.section : undefined)
+    }
     const show = lib.series.find((s) => s.id === series)
     if (show) {
       const seasons = show.seasons || [],
@@ -320,16 +341,28 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
           </button>
         </div>
       )
-    return shelves.map(([kind, label]) =>
-      lib[kind]?.length ? (
-        <section className="section" key={kind}>
-          <div className="section-head">
-            <h2>{label}</h2>
-            <span className="section-count">{lib[kind].length}</span>
-          </div>
-          {cards(lib[kind], kind, true)}
-        </section>
-      ) : null,
+    return (
+      <>
+        <div className="all-link">
+          <button className="scrape-pill-btn" onClick={() => actions.section('all')}>
+            全部媒体 · {lib.allItems.length}
+          </button>
+        </div>
+        {shelves.map(([kind, label]) =>
+          lib[kind]?.length ? (
+            <section className="section" key={kind}>
+              <div className="section-head">
+                <h2>{label}</h2>
+                <span className="section-count">{lib[kind].length}</span>
+                <button className="see-all" data-section={kind} onClick={() => actions.section(kind)}>
+                  查看全部 ›
+                </button>
+              </div>
+              {cards(lib[kind], kind, true)}
+            </section>
+          ) : null,
+        )}
+      </>
     )
   }
   return (

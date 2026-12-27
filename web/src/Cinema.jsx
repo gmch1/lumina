@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useMemo, useDeferredValue } from 'react'
 import { useSession, useEvent, useKey, tokenKey, json, post } from './api'
 import { hydrateLibrary } from './catalog'
-import { Library } from './Library'
+import { Library, shelves } from './Library'
 import { Shell, Console, useConsole } from './Shell'
 import { Dialog, Pin, Lightbox } from './Dialogs'
 import Cast from './Cast'
@@ -20,6 +20,7 @@ function currentRoute() {
   } catch {}
   return {
     privatePath,
+    section: kind === 'browse' && (id === 'all' || shelves.some(([key]) => key === id)) ? id : null,
     source: kind === 'library' ? id : null,
     series: kind === 'series' ? id : null,
     season: Number(params.get('s')) || 1,
@@ -141,11 +142,13 @@ function Space({ token, initial, unlock, lock }) {
     setSearch('')
     setDrawer(false)
     open(null)
-    const path = next.series
-      ? '/series/' + encodeURIComponent(next.series) + (next.season > 1 ? '?s=' + next.season : '')
-      : next.source
-        ? '/library/' + encodeURIComponent(next.source)
-        : '/'
+    const path = next.section
+      ? '/browse/' + next.section
+      : next.series
+        ? '/series/' + encodeURIComponent(next.series) + (next.season > 1 ? '?s=' + next.season : '')
+        : next.source
+          ? '/library/' + encodeURIComponent(next.source)
+          : '/'
     if (!token) remember(path, replace)
   })
   const watchRoute = useEvent((r, data = lib) => {
@@ -260,6 +263,21 @@ function Space({ token, initial, unlock, lock }) {
     setRoute((r) => ({ ...r, folder }))
     open(null)
   })
+  const mark = useEvent(async (items, watched) => {
+    let failed = 0
+    for (const item of items) {
+      if (api.controller.signal.aborted) return
+      if (!!item.isWatched === watched) continue
+      try {
+        await api.playback(item, 'watched', { watched })
+      } catch {
+        failed++
+      }
+    }
+    if (api.controller.signal.aborted) return
+    toast(failed ? failed + ' 项更新失败，请刷新后重试' : '已更新 ' + items.length + ' 项观看状态', !!failed)
+    reload()
+  })
   const actions = useMemo(
     () => ({
       play,
@@ -268,6 +286,8 @@ function Space({ token, initial, unlock, lock }) {
       menu,
       job,
       folder,
+      mark,
+      section: (section) => navigate({ section }),
       source: (source) => navigate({ source }),
       series: (show, season) =>
         navigate({ series: show.id, season: season || show.seasons?.[0] || 1 }, !!season),
@@ -278,7 +298,7 @@ function Space({ token, initial, unlock, lock }) {
         } catch {}
       },
     }),
-    [play, remove, add, menu, job, folder, navigate],
+    [play, remove, add, menu, job, folder, navigate, mark],
   )
   useEffect(() => {
     if (
@@ -302,9 +322,11 @@ function Space({ token, initial, unlock, lock }) {
   })
   const title = query
     ? '搜索结果'
-    : route.series
-      ? lib?.series.find((x) => x.id === route.series)?.title
-      : lib?.sources?.find((s) => s.id === route.source)?.name || '首页'
+    : route.section
+      ? shelves.find(([key]) => key === route.section)?.[1] || '全部媒体'
+      : route.series
+        ? lib?.series.find((x) => x.id === route.series)?.title
+        : lib?.sources?.find((s) => s.id === route.source)?.name || '首页'
   useEffect(() => {
     document.title = token
       ? '隐私空间 · Lumina'
@@ -353,9 +375,7 @@ function Space({ token, initial, unlock, lock }) {
           privateMode={!!token}
         />
       </Shell>
-      {playing && (
-        <Player key={playing.item.id} {...{ api, lib, playing, back, play, canCast, showCast, player }} />
-      )}
+      {playing && <Player {...{ api, lib, playing, back, play, canCast, showCast, player }} />}
       <Lightbox {...ui} />
       {modal?.type === 'pin' ? (
         <Pin close={close} unlock={(t) => unlock(t, modal.target)} />

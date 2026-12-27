@@ -1,3 +1,4 @@
+import { itemSupportsDirectPlay, itemSupportsRemux } from './media'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { json, post, useKey } from './api'
 import SourceForm from './SourceForm'
@@ -180,7 +181,15 @@ function Menu({ anchor, close, id, children }) {
 
 export function Dialog(props) {
   const { api, modal, open, close, reload, actions, toast, canCast, showCast, setPhoto } = props
-  const { type, item, items, anchor } = modal
+  const { type, item, anchor } = modal
+  const [items, setItems] = useState(modal.items)
+  const mounted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
   const [busy, setBusy] = useState(false),
     [error, setError] = useState('')
   useKey((e) => {
@@ -201,6 +210,30 @@ export function Dialog(props) {
       toast(e.message, true)
     }
   }
+  const backdrop = (e) => {
+    if (!busy && e.target === e.currentTarget) close()
+  }
+  if (type === 'manage')
+    return (
+      <div className="info-modal open" onClick={backdrop}>
+        <div className="info-card">
+          <div className="info-head">
+            管理媒体库
+            <button className="btn-secondary" onClick={close}>
+              关闭
+            </button>
+          </div>
+          {props.lib?.sources?.map((s) => (
+            <button key={s.id} className="manage-source" onClick={(e) => actions.menu(e, 'source', s)}>
+              {s.name} · {s.kind}　•••
+            </button>
+          ))}
+          <button className="btn-primary" onClick={actions.add}>
+            添加媒体库
+          </button>
+        </div>
+      </div>
+    )
   if (type === 'source') {
     const path = '/sources/' + item.id
     return (
@@ -260,24 +293,46 @@ export function Dialog(props) {
   if (type === 'info') {
     const rows = [
       ['路径', item.relativePath],
-      ['来源', item.sourceName],
-      ['分辨率', item.width && item.width + ' × ' + item.height],
+      ['来源', [item.sourceName, item.sourceKind].filter(Boolean).join(' · ')],
+      ['分辨率', item.width ? item.width + ' × ' + item.height : item.resolutionBadge],
       ['编码', item.videoCodec],
       ['音频', item.audioCodec],
       ['动态范围', item.hdrType],
       ['时长', item.formattedDuration],
       ['大小', item.formattedFileSize],
       ['帧率', item.frameRate],
-      ['观看状态', item.isWatched ? '已看' : item.isInProgress ? '观看中' : '未看'],
+      ...(item.mediaKind === 'photo'
+        ? []
+        : [
+            [
+              '播放方式',
+              itemSupportsDirectPlay(item)
+                ? '原画直连'
+                : itemSupportsRemux(item)
+                  ? '无损封装直出'
+                  : 'Mac 硬件转码',
+            ],
+            [
+              '观看状态',
+              item.isWatched
+                ? '已看'
+                : item.isInProgress
+                  ? '已看 ' + Math.round(item.progress * 100) + '%'
+                  : '未看',
+            ],
+          ]),
     ]
     return (
-      <div className="info-modal open" id="infoModal">
+      <div className="info-modal open" id="infoModal" onClick={backdrop}>
         <div className="info-card">
           <div className="info-head">
             <div className="info-title">{item.title}</div>
             <button className="btn-secondary" onClick={close}>
               ✕
             </button>
+          </div>
+          <div className="info-sub">
+            {[item.year, item.secondaryTitle, item.episodeCode].filter(Boolean).join(' · ')}
           </div>
           <div className="info-grid">
             {rows.map(([k, v]) => (
@@ -296,11 +351,19 @@ export function Dialog(props) {
                 移出继续观看
               </button>
             )}
-            <button className="btn-secondary" onClick={watched}>
-              {label}
-            </button>
-            <button className="btn-primary" onClick={() => actions.play(item)}>
-              立即播放
+            {item.mediaKind !== 'photo' && (
+              <button className="btn-secondary" onClick={watched}>
+                {label}
+              </button>
+            )}
+            <button className="btn-primary" disabled={item.isTempDownload} onClick={() => actions.play(item)}>
+              {item.mediaKind === 'photo'
+                ? '查看照片'
+                : item.isTempDownload
+                  ? '下载中'
+                  : item.isInProgress
+                    ? '继续播放'
+                    : '立即播放'}
             </button>
           </div>
         </div>
@@ -311,29 +374,52 @@ export function Dialog(props) {
   const local = items.every((i) => i.sourceKind === '本地')
   async function confirmDelete() {
     setBusy(true)
+    setError('')
+    const removed = new Set()
+    const failures = []
     try {
-      const data = await api.request('/items/delete', { itemIds: items.map((i) => i.id) })
-      if (data.deletedIds?.length) {
-        setPhoto(null)
-        reload()
+      // Stay below the server's 256 KiB request limit even for a whole library.
+      for (let i = 0; mounted.current && i < items.length; i += 500) {
+        const batch = items.slice(i, i + 500)
+        const data = await api.request('/items/delete', {
+          itemIds: batch.map((i) => i.id),
+          fingerprints: Object.fromEntries(batch.map((i) => [i.id, i.fingerprint])),
+        })
+        for (const id of data.deletedIds || []) removed.add(id)
+        failures.push(...(data.failed || []))
       }
-      if (data.failed?.length) setError(data.failed.map((f) => f.title + ' ' + f.error).join(' · '))
-      else {
-        toast('已删除 ' + data.deletedIds?.length + ' 项')
+      if (removed.size === items.length) {
+        toast('已删除 ' + removed.size + ' 项')
         close()
-      }
+      } else
+        setError(failures.map((f) => f.title + ' ' + f.error).join(' · ') || '部分文件未删除，请检查媒体库')
     } catch (e) {
       setError(e.message)
     } finally {
+      if (removed.size && !api.controller.signal.aborted) {
+        if (props.photo && removed.has(props.photo.id)) {
+          const album = props.lib.allItems.filter(
+            (i) => i.mediaKind === 'photo' && (!props.route.source || props.route.source === i.sourceId),
+          )
+          const index = album.findIndex((i) => i.id === props.photo.id)
+          const remaining = album.filter((i) => !removed.has(i.id))
+          setPhoto(remaining[index] || remaining.at(-1) || null)
+        }
+        setItems(items.filter((i) => !removed.has(i.id)))
+        reload()
+      }
       setBusy(false)
     }
   }
   return (
-    <div id="deleteMediaModal" className="info-modal open">
+    <div id="deleteMediaModal" className="info-modal open" onClick={backdrop}>
       <div className="info-card">
         <div className="info-title">删除 {items.length} 个媒体文件？</div>
         <div className="info-sub">
           {local ? '本地文件将移至 Mac 废纸篓。' : 'NAS 文件将被永久删除，无法恢复。本地文件移至废纸篓。'}
+        </div>
+        <div className="del-meta">
+          合计 {bytes(items.reduce((sum, i) => sum + (Number(i.fileSize) || 0), 0))}
         </div>
         <div className="del-list">
           {items.map((i) => (
@@ -351,13 +437,21 @@ export function Dialog(props) {
           <button className="btn-secondary" disabled={busy} onClick={close}>
             取消
           </button>
-          {!error && (
+          {items.length > 0 && (
             <button id="delConfirmBtn" className="btn-danger" disabled={busy} onClick={confirmDelete}>
-              {local ? '移至废纸篓' : '永久删除'}
+              {error ? '重试删除' : local ? '移至废纸篓' : '永久删除'}
             </button>
           )}
         </div>
       </div>
     </div>
   )
+}
+function bytes(count) {
+  let index = 0
+  while (count >= 1024 && index < 4) {
+    count /= 1024
+    index++
+  }
+  return Number(count.toFixed(2)) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][index]
 }

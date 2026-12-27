@@ -9,7 +9,8 @@ const item = {
   id: 'one',
   title: '测试 <电影>',
   sourceId: 's',
-  mediaKind: 'movie',
+  mediaKind: 'episode',
+  seriesKey: 'show',
   duration: 12,
   relativePath: 'A/test.mp4',
   fingerprint: 'v1',
@@ -94,6 +95,33 @@ async function check(browser, privateSpace) {
   await page.waitForFunction(() =>
     [...document.querySelector('video').textTracks].some((t) => t.mode === 'showing' && t.cues?.length),
   )
+  await page.focus('#speedSelect')
+  await page.selectOption('#speedSelect', '1.25')
+  await page.keyboard.press('m')
+  assert(await video.evaluate((v) => v.muted))
+  await page.locator('#playOptions').click()
+  await page.getByText('延后 0.5 秒').click()
+  assert.equal(
+    await video.evaluate((v) => [...v.textTracks].find((t) => t.mode === 'showing').cues[0].startTime),
+    0.5,
+  )
+  await page.getByText('铺满屏幕（裁切边缘）').click()
+  assert.equal(await video.evaluate((v) => getComputedStyle(v).objectFit), 'cover')
+  await page.locator('.play-options').getByText('关闭', { exact: true }).click()
+  const box = await video.boundingBox()
+  const x = box.width / 2,
+    y = box.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.waitForFunction(() => document.querySelector('video').playbackRate === 2)
+  await page.mouse.up()
+  assert.equal(await video.evaluate((v) => v.playbackRate), 1.25)
+  await video.evaluate((v) => v.pause())
+  const pos = await video.evaluate((v) => v.currentTime)
+  await page.mouse.down()
+  await page.mouse.move(x + box.width * 0.25, y, { steps: 5 })
+  await page.mouse.up()
+  await page.waitForFunction((t) => document.querySelector('video').currentTime > t + 2, pos)
   const before = tracks.length
   const newTrack = page.waitForResponse(
     (r) => r.url().includes('.vtt') && +new URL(r.url()).searchParams.get('offset') >= 5,
@@ -145,6 +173,18 @@ async function check(browser, privateSpace) {
     await page.locator('#closePlayerBtn').click()
   }
   await page.locator('video').waitFor({ state: 'detached' })
+  if (!privateSpace) {
+    await page.goto('http://localhost/watch/one')
+    await page.locator('#playOptions').click()
+    await page.locator('.play-options input').check()
+    await page.locator('.play-options').getByText('关闭', { exact: true }).click()
+    await page.locator('#fsBtn').click()
+    await page.waitForFunction(() => !!document.fullscreenElement)
+    await video.evaluate((v) => v.dispatchEvent(new Event('ended')))
+    await page.waitForURL('http://localhost/watch/two')
+    await page.waitForFunction(() => document.querySelector('video').src.includes('two.mp4'))
+    assert(await page.evaluate(() => !!document.fullscreenElement))
+  }
   assert(!requests.some((x) => x.startsWith('/_next/')))
   assert.deepEqual(errors, [])
   console.log('Playback passed:', privateSpace ? 'private' : 'normal')

@@ -29,7 +29,20 @@ function startPosition(item, start) {
   return Math.max(0, Number.isFinite(start) ? start : item.isInProgress ? item.playbackPosition || 0 : 0)
 }
 
-export default function Player({
+export default function Player(props) {
+  const [auto, setAuto] = useState(() => read('autoNext', '0') === '1')
+  const [crop, setCrop] = useState(false)
+  return (
+    <div className="player-overlay open" id="playerOverlay">
+      <Session key={props.playing.item.id} {...props} {...{ auto, setAuto, crop, setCrop }} />
+    </div>
+  )
+}
+function Session({
+  auto,
+  setAuto,
+  crop,
+  setCrop,
   playing: { item, start },
   api,
   player,
@@ -73,13 +86,18 @@ export default function Player({
   const duration =
     item.duration > 1 ? item.duration : Number.isFinite(video.current?.duration) ? video.current.duration : 0
   const subtitles = useSubtitles({ api, item, video, sid, direct, offset, revision })
+  const [panel, setPanel] = useState(false)
+  const gesture = useRef()
+  const episodes = useMemo(
+    () => lib.series.find((s) => s.id === item.seriesKey)?.episodes || [],
+    [lib.series, item.seriesKey],
+  )
   const next = useMemo(() => {
     if (!item.seriesKey) return null
-    const episodes = lib.series.find((s) => s.id === item.seriesKey)?.episodes || []
     const index = episodes.findIndex((e) => e.id === item.id)
     if (index < 0) return null
     return episodes.find((e, i) => i > index && !e.isDownloading && !e.isTempDownload)
-  }, [lib.series, item])
+  }, [episodes, item])
   const [backdrop, setBackdrop] = useState('')
   function after(key, fn, ms) {
     clearTimeout(timers.current[key])
@@ -213,14 +231,80 @@ export default function Player({
     notify(v.muted ? '已静音' : '音量 ' + Math.round(v.volume * 100) + '%')
     reveal()
   }
-  function fullscreen() {
-    const el = stage.current
-    if (document.fullscreenElement || document.webkitFullscreenElement)
-      (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)
-    else if (el.requestFullscreen)
-      el.requestFullscreen().catch(() => video.current?.webkitEnterFullscreen?.())
-    else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen()
-    else video.current.webkitEnterFullscreen?.()
+  async function fullscreen() {
+    const el = stage.current.parentElement
+    try {
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
+        await (document.exitFullscreen || document.webkitExitFullscreen).call(document)
+        return
+      }
+      const request = el.requestFullscreen || el.webkitRequestFullscreen
+      if (!request) throw Error()
+      await request.call(el)
+      if (matchMedia('(pointer:coarse)').matches && video.current?.videoWidth > video.current?.videoHeight) {
+        try {
+          await screen.orientation?.lock?.('landscape')
+        } catch {}
+      }
+    } catch {
+      if (video.current?.webkitEnterFullscreen) video.current.webkitEnterFullscreen()
+      else notify('浏览器不支持全屏')
+    }
+  }
+  function startGesture(e) {
+    if (menu || panel || !e.isPrimary || e.button !== 0) return
+    const v = e.currentTarget
+    v.setPointerCapture(e.pointerId)
+    const g = (gesture.current = { x: e.clientX, y: e.clientY, at: position(), rate: v.playbackRate })
+    if (!v.paused)
+      after(
+        'boost',
+        () => {
+          if (gesture.current !== g) return
+          g.fast = true
+          v.playbackRate = 2
+          notify('长按 2×')
+        },
+        450,
+      )
+  }
+  function moveGesture(e) {
+    const g = gesture.current
+    if (!g || !e.isPrimary || g.fast) return
+    const dx = e.clientX - g.x,
+      dy = e.clientY - g.y
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < 10 && !g.moved) return
+    clearTimeout(timers.current.boost)
+    g.moved = true
+    if (g.target === undefined && Math.abs(dy) > Math.abs(dx)) return
+    if (!duration) return
+    g.target = Math.max(
+      0,
+      Math.min(duration - 0.5, g.at + (dx / stage.current.clientWidth) * Math.min(duration, 180)),
+    )
+    notify(fmtTime(g.target) + ' / ' + fmtTime(duration))
+  }
+  function finishGesture(e, cancel = false) {
+    if (!e.isPrimary) return
+    const g = gesture.current
+    if (!g) return
+    gesture.current = null
+    clearTimeout(timers.current.boost)
+    if (g.fast) {
+      e.currentTarget.playbackRate = g.rate
+      message('')
+      return
+    }
+    if (cancel) return
+    if (g.target !== undefined) seek(g.target, true)
+    else if (!g.moved) tap(e)
+  }
+  function chooseEpisode(ep) {
+    if (ep.id !== item.id) {
+      report()
+      play(ep)
+    }
+    setPanel(false)
   }
   function changeSize(value) {
     setSize(value)
@@ -229,7 +313,8 @@ export default function Player({
   useKey((e) => {
     if (document.querySelector('dialog[open]')) return
     if (e.key === 'Escape') {
-      if (menu) context(null)
+      if (panel) setPanel(false)
+      else if (menu) context(null)
       else if (stats) showStats(false)
       else back()
       return
@@ -274,6 +359,8 @@ export default function Player({
   const rows =
     stats || menu
       ? [
+          ['标题', item.title],
+          ['播放时间', fmtTime(position()) + ' / ' + fmtTime(duration)],
           ['播放链路', diag.label],
           ['触发原因', diag.reason],
           ['源文件', diag.srcRes + ' · ' + diag.sourceCodec],
@@ -306,304 +393,361 @@ export default function Player({
     },
   }
   return (
-    <div className="player-overlay open" id="playerOverlay">
-      <div
-        ref={stage}
-        id="playerStage"
-        className={'player-stage' + (!hud && !paused && !menu ? ' hud-hidden' : '')}
-        onMouseMove={reveal}
-        onContextMenu={(e) => {
-          e.preventDefault()
-          context({
-            left: Math.max(4, Math.min(innerWidth - 220, e.clientX)),
-            top: Math.max(4, Math.min(innerHeight - 255, e.clientY)),
-          })
+    <div
+      ref={stage}
+      id="playerStage"
+      className={'player-stage' + (!hud && !paused && !menu && !panel ? ' hud-hidden' : '')}
+      onMouseMove={reveal}
+      onContextMenu={(e) => {
+        e.preventDefault()
+        if (gesture.current) return
+        context({
+          left: Math.max(4, Math.min(innerWidth - 220, e.clientX)),
+          top: Math.max(4, Math.min(innerHeight - 255, e.clientY)),
+        })
+      }}
+      onClick={() => context(null)}
+    >
+      <video
+        ref={video}
+        id="videoEl"
+        className={'sub-' + size}
+        style={{ objectFit: crop ? 'cover' : 'contain' }}
+        playsInline
+        crossOrigin="anonymous"
+        onPlaying={() => {
+          setStatus('')
+          setBackdrop('')
+          pause(false)
+          reveal()
         }}
-        onClick={() => context(null)}
-      >
-        <video
-          ref={video}
-          id="videoEl"
-          className={'sub-' + size}
-          playsInline
-          crossOrigin="anonymous"
-          onPlaying={() => {
-            setStatus('')
-            setBackdrop('')
-            pause(false)
-            reveal()
-          }}
-          onPause={() => {
-            pause(true)
-            update()
-            report()
-          }}
-          onError={mediaError}
-          onTimeUpdate={hud || paused || stats ? update : undefined}
-          onProgress={hud || paused || stats ? update : undefined}
-          onSeeked={() => {
-            update()
-            subtitles.seeked()
-            report()
-          }}
-          onWaiting={() => setStatus('loading')}
-          onEnded={() => report()}
-          onPointerUp={(e) => {
-            if (!menu && e.button === 0) tap(e)
-          }}
-          onDoubleClick={() => {
-            if (Date.now() - touch.current.at < 350 && touch.current.mobile) return
-            clearTimeout(timers.current.tap)
-            fullscreen()
-          }}
-        />
-        {status === 'loading' && backdrop && (
-          <img className="seek-blur-backdrop show" src={backdrop} alt="" />
-        )}
-        <div className={'web-osd' + (osd ? ' show' : '')}>{osd}</div>
-        {status === 'loading' && (
-          <div className="player-loading show">
-            <div className="spinner" />
-            正在加载…
-          </div>
-        )}
-        {status === 'autoplay' && (
-          <div className="autoplay-gate show" onClick={resume}>
-            <button className="autoplay-play-btn">▶ 开始播放</button>
-          </div>
-        )}
-        {status === 'error' && (
-          <div className="player-error-gate show">
-            <div className="player-error-card">
-              视频播放失败，请检查文件、网络或 Mac 服务
-              <div className="btn-row">
-                <button className="btn-primary" onClick={() => restart(position())}>
-                  重试
-                </button>
-                <button className="btn-secondary" onClick={back}>
-                  返回
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-        <div className="player-hud-top" {...hudProps}>
-          <button id="closePlayerBtn" className="back-btn" onClick={back}>
-            ← 返回
-          </button>
-          <div className="player-title-wrap">
-            <div className="player-title-row">
-              <div className="player-title">
-                {item.title} {item.episodeCode}
-              </div>
-              <button
-                id="playModeBadge"
-                className={'play-mode-pill ' + diag?.mode}
-                title={diag?.reason}
-                onClick={() => showStats(!stats)}
-              >
-                <span className="mode-dot" />
-                {diag?.label}
+        onPause={() => {
+          pause(true)
+          update()
+          report()
+        }}
+        onError={mediaError}
+        onTimeUpdate={hud || paused || stats ? update : undefined}
+        onProgress={hud || paused || stats ? update : undefined}
+        onSeeked={() => {
+          update()
+          subtitles.seeked()
+          report()
+        }}
+        onWaiting={() => setStatus('loading')}
+        onEnded={() => {
+          report()
+          if (auto && next) chooseEpisode(next)
+        }}
+        onPointerDown={startGesture}
+        onPointerMove={moveGesture}
+        onPointerUp={finishGesture}
+        onPointerCancel={(e) => finishGesture(e, true)}
+        onLostPointerCapture={(e) => finishGesture(e, true)}
+        onDoubleClick={() => {
+          if (Date.now() - touch.current.at < 350 && touch.current.mobile) return
+          clearTimeout(timers.current.tap)
+          fullscreen()
+        }}
+      />
+      {status === 'loading' && backdrop && <img className="seek-blur-backdrop show" src={backdrop} alt="" />}
+      <div className={'web-osd' + (osd ? ' show' : '')}>{osd}</div>
+      {status === 'loading' && (
+        <div className="player-loading show">
+          <div className="spinner" />
+          正在加载…
+        </div>
+      )}
+      {status === 'autoplay' && (
+        <div className="autoplay-gate show" onClick={resume}>
+          <button className="autoplay-play-btn">▶ 开始播放</button>
+        </div>
+      )}
+      {status === 'error' && (
+        <div className="player-error-gate show">
+          <div className="player-error-card">
+            视频播放失败，请检查文件、网络或 Mac 服务
+            <div className="btn-row">
+              <button className="btn-primary" onClick={() => restart(position())}>
+                重试
+              </button>
+              <button className="btn-secondary" onClick={back}>
+                返回
               </button>
             </div>
-            <div className="player-subtitle">
-              {[
-                item.sourceKind,
-                item.resolutionBadge,
-                item.videoCodec,
-                item.audioCodec,
-                item.formattedFileSize,
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-            </div>
           </div>
-          <select
-            className="hud-select"
-            id="qualitySelect"
-            title="画质"
-            value={quality}
-            onChange={(e) => restart(position(), { quality: e.target.value })}
-          >
-            {Object.entries(qualities).map(([v, label]) => (
-              <option key={v} value={v}>
-                {label}
-              </option>
-            ))}
-          </select>
-          <select
-            className="hud-select"
-            id="subtitleSelect"
-            title="字幕"
-            value={subtitles.selected}
-            onChange={(e) => subtitles.change(+e.target.value)}
-          >
-            <option value="-1">字幕：关闭</option>
-            {subtitles.list.map((s) => (
-              <option key={s.index} value={s.index}>
-                {s.label}
-              </option>
-            ))}
-          </select>
-          {subtitles.selected >= 0 && (
-            <select
-              className="hud-select"
-              id="subSizeSelect"
-              title="字幕字号"
-              value={size}
-              onChange={(e) => changeSize(e.target.value)}
-            >
-              {Object.entries(sizes).map(([v, label]) => (
-                <option key={v} value={v}>
-                  字号：{label}
-                </option>
-              ))}
-            </select>
-          )}
-          <select
-            className="hud-select"
-            id="speedSelect"
-            title="倍速"
-            value={speed}
-            onChange={(e) => {
-              const rate = +e.target.value
-              video.current.playbackRate = rate
-              setSpeed(rate)
-              preference('speed', rate)
-            }}
-          >
-            {[0.75, 1, 1.25, 1.5, 2].map((n) => (
-              <option key={n} value={n}>
-                {n}x
-              </option>
-            ))}
-          </select>
-          {canCast && (
+        </div>
+      )}
+      <div
+        className="player-hud-top"
+        {...hudProps}
+        onChange={(e) => {
+          if (e.target.tagName === 'SELECT') {
+            e.target.blur()
+            reveal()
+          }
+        }}
+      >
+        <button id="closePlayerBtn" className="back-btn" onClick={back}>
+          ← 返回
+        </button>
+        <div className="player-title-wrap">
+          <div className="player-title-row">
+            <div className="player-title">
+              {item.title} {item.episodeCode}
+            </div>
             <button
-              className="hud-icon-btn"
-              id="playerCastBtn"
-              aria-label="投屏"
-              onClick={() => showCast(item)}
+              id="playModeBadge"
+              className={'play-mode-pill ' + diag?.mode}
+              title={diag?.reason}
+              onClick={() => showStats(!stats)}
             >
-              <Icon name="playerCastBtn" />
+              <span className="mode-dot" />
+              {diag?.label}
             </button>
-          )}
+          </div>
+          <div className="player-subtitle">
+            {[item.sourceKind, item.resolutionBadge, item.videoCodec, item.audioCodec, item.formattedFileSize]
+              .filter(Boolean)
+              .join(' · ')}
+          </div>
+        </div>
+        <select
+          className="hud-select"
+          id="qualitySelect"
+          title="画质"
+          value={quality}
+          onChange={(e) => restart(position(), { quality: e.target.value })}
+        >
+          {Object.entries(qualities).map(([v, label]) => (
+            <option key={v} value={v}>
+              {label}
+            </option>
+          ))}
+        </select>
+        <select
+          className="hud-select"
+          id="subtitleSelect"
+          title="字幕"
+          value={subtitles.selected}
+          onChange={(e) => subtitles.change(+e.target.value)}
+        >
+          <option value="-1">字幕：关闭</option>
+          {subtitles.list.map((s) => (
+            <option key={s.index} value={s.index}>
+              {s.label}
+            </option>
+          ))}
+        </select>
+        {subtitles.selected >= 0 && (
+          <select
+            className="hud-select"
+            id="subSizeSelect"
+            title="字幕字号"
+            value={size}
+            onChange={(e) => changeSize(e.target.value)}
+          >
+            {Object.entries(sizes).map(([v, label]) => (
+              <option key={v} value={v}>
+                字号：{label}
+              </option>
+            ))}
+          </select>
+        )}
+        <select
+          className="hud-select"
+          id="speedSelect"
+          title="倍速"
+          value={speed}
+          onChange={(e) => {
+            const rate = +e.target.value
+            video.current.playbackRate = rate
+            setSpeed(rate)
+            preference('speed', rate)
+          }}
+        >
+          {[0.75, 1, 1.25, 1.5, 2].map((n) => (
+            <option key={n} value={n}>
+              {n}x
+            </option>
+          ))}
+        </select>
+        {canCast && (
           <button
             className="hud-icon-btn"
-            id="playerStatsBtn"
-            aria-label="播放统计"
-            onClick={() => showStats(!stats)}
+            id="playerCastBtn"
+            aria-label="投屏"
+            onClick={() => showCast(item)}
           >
-            <Icon name="playerStatsBtn" />
+            <Icon name="playerCastBtn" />
           </button>
-        </div>
-        {stats && (
-          <div className="web-stats-panel open">
-            <div className="ws-head">
-              播放统计与排查
-              <button className="ws-icon-btn" onClick={copy}>
-                复制
-              </button>
-              <button className="ws-icon-btn" onClick={() => showStats(false)}>
-                ✕
-              </button>
-            </div>
-            <div className="ws-body">
-              {rows.map(([k, v]) => (
-                <div className="ws-row" key={k}>
-                  <span className="ws-k">{k}</span>
-                  <span className="ws-v">{v}</span>
-                </div>
-              ))}
-            </div>
-          </div>
         )}
-        {menu && (
-          <div className="web-player-menu open" style={menu}>
-            {[
-              ['播放统计', () => showStats(!stats)],
-              ['复制诊断信息', copy],
-              [
-                fallback ? '恢复自动画质' : '强制 H.264 转码',
-                () => restart(position(), { fallback: !fallback }),
-              ],
-              ['字幕大小：' + sizes[size], () => changeSize({ sm: 'md', md: 'lg', lg: 'sm' }[size])],
-              [muted ? '取消静音' : '静音', () => audio(volume || 0.5, !muted)],
-              ['全屏', fullscreen],
-            ].map(([k, f]) => (
-              <button className="card-menu-item" key={k} onClick={f}>
-                {k}
-              </button>
+        <button
+          className="hud-icon-btn"
+          id="playerStatsBtn"
+          aria-label="播放统计"
+          onClick={() => showStats(!stats)}
+        >
+          <Icon name="playerStatsBtn" />
+        </button>
+      </div>
+      {stats && (
+        <div className="web-stats-panel open">
+          <div className="ws-head">
+            播放统计与排查
+            <button className="ws-icon-btn" onClick={copy}>
+              复制
+            </button>
+            <button className="ws-icon-btn" onClick={() => showStats(false)}>
+              ✕
+            </button>
+          </div>
+          <div className="ws-body">
+            {rows.map(([k, v]) => (
+              <div className="ws-row" key={k}>
+                <span className="ws-k">{k}</span>
+                <span className="ws-v">{v}</span>
+              </div>
             ))}
           </div>
-        )}
-        <div className="player-hud-bottom" {...hudProps}>
-          <Timeline
-            {...{ item, api, time, duration, buffered, seek }}
-            keep={(v) => {
-              hold.current = v
-              reveal()
-            }}
-          />
-          <div className="controls-row">
-            <div className="ctrl-group">
-              <button
-                className="ctrl-icon-btn play-main"
-                id="playPauseBtn"
-                aria-label="播放或暂停"
-                onClick={toggle}
-              >
-                <Icon name={paused ? 'play' : 'playPauseBtn'} />
-              </button>
-              <button className="ctrl-icon-btn" id="back10Btn" aria-label="快退" onClick={() => skip(-10)}>
-                <Icon name="back10Btn" />
-              </button>
-              <button className="ctrl-icon-btn" id="fwd10Btn" aria-label="快进" onClick={() => skip(10)}>
-                <Icon name="fwd10Btn" />
-              </button>
-              <div className="vol-wrap">
-                <button
-                  className="ctrl-icon-btn"
-                  id="muteBtn"
-                  aria-label="静音"
-                  onClick={() => audio(volume || 0.5, !muted)}
-                >
-                  <Icon name={muted ? 'mute' : 'muteBtn'} />
-                </button>
-                <input
-                  id="volSlider"
-                  className="vol-slider"
-                  aria-label="音量"
-                  type="range"
-                  min="0"
-                  max="1"
-                  step=".05"
-                  value={muted ? 0 : volume}
-                  onChange={(e) => audio(+e.target.value, false)}
-                />
+        </div>
+      )}
+      {menu && (
+        <div className="web-player-menu open" style={menu}>
+          {[
+            ['播放统计', () => showStats(!stats)],
+            ['复制诊断信息', copy],
+            [
+              fallback ? '恢复自动画质' : '强制 H.264 转码',
+              () => restart(position(), { fallback: !fallback }),
+            ],
+            ['字幕大小：' + sizes[size], () => changeSize({ sm: 'md', md: 'lg', lg: 'sm' }[size])],
+            [muted ? '取消静音' : '静音', () => audio(volume || 0.5, !muted)],
+            ['全屏', fullscreen],
+          ].map(([k, f]) => (
+            <button className="card-menu-item" key={k} onClick={f}>
+              {k}
+            </button>
+          ))}
+        </div>
+      )}
+      {panel && (
+        <aside className="play-options" aria-label="播放设置">
+          <div className="section-head">
+            <h2>播放设置</h2>
+            <button onClick={() => setPanel(false)}>关闭</button>
+          </div>
+          <button aria-pressed={crop} onClick={() => setCrop(!crop)}>
+            {crop ? '恢复完整画面' : '铺满屏幕（裁切边缘）'}
+          </button>
+          {subtitles.selected >= 0 && (
+            <>
+              <p>字幕偏移 {subtitles.delay.toFixed(1)} 秒</p>
+              <div className="chips">
+                <button onClick={() => subtitles.adjust(subtitles.delay - 0.5)}>提前 0.5 秒</button>
+                <button onClick={() => subtitles.adjust(0)}>重置</button>
+                <button onClick={() => subtitles.adjust(subtitles.delay + 0.5)}>延后 0.5 秒</button>
               </div>
-              <span className="time-label">
-                <span id="timeCur">{fmtTime(time)}</span> / <span id="timeDur">{fmtTime(duration)}</span>
-              </span>
-            </div>
-            <div className="ctrl-group">
-              {next && (
-                <button
-                  className="ctrl-icon-btn"
-                  id="nextEpBtn"
-                  aria-label="下一集"
-                  onClick={() => {
-                    report()
-                    play(next)
+            </>
+          )}
+          {!!episodes.length && (
+            <>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={auto}
+                  onChange={(e) => {
+                    setAuto(e.target.checked)
+                    preference('autoNext', +e.target.checked)
                   }}
+                />{' '}
+                自动连播下一集
+              </label>
+              <h3>选集 · {episodes.length}</h3>
+              {episodes.map((ep) => (
+                <button
+                  key={ep.id}
+                  className="episode"
+                  aria-current={ep.id === item.id}
+                  disabled={ep.isDownloading || ep.isTempDownload}
+                  onClick={() => chooseEpisode(ep)}
                 >
-                  <Icon name="nextEpBtn" />
+                  {ep.episodeCode} {ep.title}
                 </button>
-              )}
-              <button className="ctrl-icon-btn" id="fsBtn" aria-label="全屏" onClick={fullscreen}>
-                <Icon name="fsBtn" />
+              ))}
+            </>
+          )}
+        </aside>
+      )}
+      <div className="player-hud-bottom" {...hudProps}>
+        <Timeline
+          {...{ item, api, time, duration, buffered, seek }}
+          keep={(v) => {
+            hold.current = v
+            reveal()
+          }}
+        />
+        <div className="controls-row">
+          <div className="ctrl-group">
+            <button
+              className="ctrl-icon-btn play-main"
+              id="playPauseBtn"
+              aria-label="播放或暂停"
+              onClick={toggle}
+            >
+              <Icon name={paused ? 'play' : 'playPauseBtn'} />
+            </button>
+            <button className="ctrl-icon-btn" id="back10Btn" aria-label="快退" onClick={() => skip(-10)}>
+              <Icon name="back10Btn" />
+            </button>
+            <button className="ctrl-icon-btn" id="fwd10Btn" aria-label="快进" onClick={() => skip(10)}>
+              <Icon name="fwd10Btn" />
+            </button>
+            <div className="vol-wrap">
+              <button
+                className="ctrl-icon-btn"
+                id="muteBtn"
+                aria-label="静音"
+                onClick={() => audio(volume || 0.5, !muted)}
+              >
+                <Icon name={muted ? 'mute' : 'muteBtn'} />
               </button>
+              <input
+                id="volSlider"
+                className="vol-slider"
+                aria-label="音量"
+                type="range"
+                min="0"
+                max="1"
+                step=".05"
+                value={muted ? 0 : volume}
+                onChange={(e) => audio(+e.target.value, false)}
+              />
             </div>
+            <span className="time-label">
+              <span id="timeCur">{fmtTime(time)}</span> / <span id="timeDur">{fmtTime(duration)}</span>
+            </span>
+          </div>
+          <div className="ctrl-group">
+            <button id="playOptions" className="player-options-trigger" onClick={() => setPanel(!panel)}>
+              {episodes.length ? '选集 / 设置' : '设置'}
+            </button>
+            {next && (
+              <button
+                className="ctrl-icon-btn"
+                id="nextEpBtn"
+                aria-label="下一集"
+                onClick={() => {
+                  report()
+                  play(next)
+                }}
+              >
+                <Icon name="nextEpBtn" />
+              </button>
+            )}
+            <button className="ctrl-icon-btn" id="fsBtn" aria-label="全屏" onClick={fullscreen}>
+              <Icon name="fsBtn" />
+            </button>
           </div>
         </div>
       </div>

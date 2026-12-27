@@ -3,6 +3,7 @@ import { useEvent } from './api'
 import { fmtTime } from './catalog'
 
 export default function Cast({ item, player, api, close, onStatus }) {
+  const settling = useRef(0)
   const dialog = useRef(),
     seq = useRef(0),
     timer = useRef(),
@@ -20,6 +21,7 @@ export default function Cast({ item, player, api, close, onStatus }) {
     const ticket = ++seq.current
     clearTimeout(timer.current)
     const silent = action === 'list'
+    if (action === 'seek') setPos(value)
     if (!silent) {
       setBusy(true)
       setMessage(action === 'refresh' ? '正在搜索设备…' : '正在连接…')
@@ -30,7 +32,9 @@ export default function Cast({ item, player, api, close, onStatus }) {
         device,
         mode,
         seconds:
-          action === 'seek' ? value : player?.position() || (item?.isInProgress ? item.playbackPosition : 0),
+          action === 'seek'
+            ? value
+            : (player?.position() ?? (item?.isInProgress ? item.playbackPosition : 0)),
       }
       if (item) Object.assign(body, { item: item.id, fingerprint: item.fingerprint })
       if (action === 'cast') body.subtitle = track
@@ -39,12 +43,30 @@ export default function Cast({ item, player, api, close, onStatus }) {
       if (action === 'cast' && player?.video.isConnected) player.video.pause()
       if (ticket !== seq.current) return
       setData(result)
-      setPos(result.position || 0)
+      const reported = result.position || 0
+      if (action === 'seek') {
+        settling.current = Date.now() + 4500
+        setPos(value)
+      } else if (
+        result.active !== active ||
+        Date.now() >= settling.current ||
+        Math.abs(pos - reported) <= 4
+      ) {
+        settling.current = 0
+        setPos(reported)
+      }
       setMessage('')
       onStatus(result.active ? result.title : '')
       if (action === 'refresh' || result.active) timer.current = setTimeout(() => send('list'), 2000)
     } catch (e) {
-      if (ticket === seq.current) setMessage(e.message)
+      if (ticket === seq.current) {
+        if (action === 'seek') {
+          settling.current = 0
+          setPos(pos)
+        }
+        setMessage(e.message)
+        if (active) timer.current = setTimeout(() => send('list'), 3000)
+      }
     } finally {
       if (ticket === seq.current) setBusy(false)
     }

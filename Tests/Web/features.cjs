@@ -1,0 +1,136 @@
+// Browser acceptance tests. No requests, including destructive operations, reach a real server.
+const { chromium } = require('playwright-core')
+const path = require('node:path')
+const assert = require('node:assert/strict')
+const web = path.resolve(__dirname, '../../Sources/Lumina/Resources/Web')
+async function check(b, width) {
+  const p = await b.newPage({ viewport: { width, height: 820 }, hasTouch: width === 390 })
+  p.setDefaultTimeout(6000)
+  const errors = [],
+    writes = []
+  p.on('pageerror', (e) => errors.push(e.message))
+  const movie = {
+    sourceId: 's',
+    title: 'Film',
+    mediaKind: 'movie',
+    sourceKind: 'SMB',
+    duration: 60,
+    fileSize: 1024,
+    fingerprint: 'v1',
+    directPlayable: true,
+  }
+  let items = [
+    { ...movie, id: '1', isInProgress: true, progress: 0.4 },
+    { ...movie, id: '2', title: 'Another', duration: 90 },
+    ...['a', 'b'].map((id) => ({ ...movie, id, title: 'Photo ' + id, mediaKind: 'photo' })),
+  ]
+  let polls = -1,
+    tries = 0
+  await p.route('**/*', (r) => {
+    const req = r.request(),
+      u = new URL(req.url()).pathname
+    if (!u.startsWith('/api/'))
+      return r.fulfill({ path: path.join(web, u.startsWith('/assets/') ? path.basename(u) : 'index.html') })
+    if (req.method() === 'POST') writes.push([u, req.postDataJSON()])
+    if (u === '/api/scan') polls = 0
+    if (u === '/api/console' && polls >= 0) {
+      polls++
+      if (polls === 3) items[0].title = '扫描完成'
+      return r.fulfill({ json: { hasActiveTasks: polls === 2 } })
+    }
+    if (u === '/api/library')
+      return r.fulfill({
+        json: {
+          sources: [{ id: 's', kind: 'SMB', kindRaw: 'smb', name: '家庭' }],
+          allItems: items,
+          movieIds: ['1', '2'],
+          homeMediaIds: ['a', 'b'],
+        },
+      })
+    if (u.startsWith('/api/photo'))
+      return r.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg"/>' })
+    if (u === '/api/items/delete') {
+      if (!tries++) return r.fulfill({ status: 503, json: { error: '模拟失败' } })
+      const { itemIds, fingerprints } = req.postDataJSON()
+      assert(itemIds.every(id=>fingerprints[id]==='v1'))
+      const deletedIds = itemIds.slice(0,1)
+      const failed = itemIds.slice(1).map(id=>({id,title:'Another',error:'模拟部分失败'}))
+      items = items.filter((i) => !deletedIds.includes(i.id))
+      return r.fulfill({ json: { deletedIds, failed } })
+    }
+    if (u.endsWith('/watched'))
+      items.find((i) => i.id === u.split('/').at(-2)).isWatched = req.postDataJSON().watched
+    return r.fulfill({ json: { itemCount: 30, skippedCount: 3 } })
+  })
+  const click = (s) => p.locator(s).first().click()
+  const button = (name) => p.getByRole('button', { name, exact: true }).first().click()
+  await p.goto('http://localhost/')
+  await p.locator('[data-more-id="1"]').waitFor()
+  if (width === 390) {
+    await click('#mobileMenuBtn')
+    await button('刷新全部')
+  } else await click('#refreshBtn')
+  await p.getByText('扫描完成', { exact: true }).waitFor()
+  await click('[data-more-id="1"]')
+  await click('#cmDetailsBtn')
+  assert.match(await p.locator('#infoModal').innerText(), /原画直连[\s\S]*40%/)
+  await p.keyboard.press('Escape')
+  await click('[data-play-id=a]')
+  await click('#lightbox .danger-pill')
+  await click('#delConfirmBtn')
+  await button('重试删除')
+  await p
+    .locator('#lightbox.open')
+    .getByText(/Photo b/)
+    .waitFor()
+  await p.keyboard.press('Escape')
+  if (width === 390) {
+    await click('#mobileMenuBtn')
+    await click('#addSourceSideBtn')
+  } else await click('#addSourceTopBtn')
+  await p.fill('#asHost', 'smb://nas.local/video/电影')
+  assert.equal(await p.inputValue('#asShare'), 'video')
+  await p.fill('#asQuickUrl', 'https://nas.local:9443/video')
+  await click('#addSourceModal input[type=checkbox]')
+  assert.equal(await p.inputValue('#asPort'), '9443')
+  await click('#asSubmitBtn')
+  await p.getByText(/共索引 30 .*跳过 3/).waitFor()
+  await click('[data-section=movies]')
+  await p.selectOption('[aria-label=排序]', 'duration')
+  assert.equal(await p.locator('.grid .card').first().getAttribute('data-play-id'), '2')
+  await p.selectOption('[aria-label=观看状态]', 'playing')
+  assert.equal(await p.locator('.grid .card').count(), 1)
+  await p.selectOption('[aria-label=观看状态]', '')
+  await button('紧凑视图')
+  await button('多选')
+  await button('全选')
+  await button('标为已看')
+  await p.waitForFunction(() => document.querySelectorAll('.grid .watched-badge').length === 2)
+  assert.equal(writes.filter(([url, body]) => url.endsWith('/watched') && body.watched === true).length, 2)
+  await button('多选')
+  await button('全选')
+  await button('删除…')
+  await p.getByText(/合计 2 KB/).waitFor()
+  await click('#delConfirmBtn')
+  await p.getByText(/模拟部分失败/).waitFor()
+  const original = writes.at(-1)[1].itemIds
+  assert.equal(original.length,2)
+  assert.equal(await p.locator('.del-row').count(),1)
+  await button('重试删除')
+  await p.waitForFunction(() => !document.querySelector('#deleteMediaModal'))
+  assert.deepEqual(writes.at(-1)[1].itemIds, original.slice(1))
+  assert.deepEqual(errors, [])
+  console.log('Library actions passed', width)
+  await p.close()
+}
+;(async () => {
+  const b = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
+  try {
+    for (const w of [390, 1360]) await check(b, w)
+  } finally {
+    await b.close()
+  }
+})().catch((e) => {
+  console.error(e)
+  process.exitCode = 1
+})

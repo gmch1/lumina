@@ -11,6 +11,13 @@ async function check(browser, width, privateSpace) {
   page.on('pageerror', error => errors.push(error.message));
   page.setDefaultTimeout(4000);
   if (privateSpace) await page.addInitScript(() => sessionStorage.setItem('lumina.web.private.token', 'private'));
+  async function takeList() {
+    for (let i = 0; i < 80 && !heldList; i++) await page.waitForTimeout(50);
+    assert(heldList, 'Expected a cast status poll');
+    const route = heldList;
+    heldList = null;
+    return route;
+  }
   const movie = { id: 'movie', sourceId: 'library', fingerprint: '1-2', title: '旅行', mediaKind: 'movie', duration: 600 };
   await page.route('**/*', route => {
     const url = new URL(route.request().url()).pathname;
@@ -56,6 +63,15 @@ async function check(browser, width, privateSpace) {
     await page.locator('[data-transport=play]').click();
     await page.locator('#castSeek').fill('72');
     // Playwright fill on a range input already dispatches change.
+    if (width === 1360) {
+      const stale = await takeList();
+      await stale.fulfill({json: {
+        active: 'device', title: '旧回报', duration: 600, position: 10, sources: ['library'],
+        devices: [{id: 'device', name: '客厅电视'}]
+      }});
+      await page.waitForFunction(() => document.querySelector('#castPlaying').textContent.includes('旧回报'));
+      assert(Number(await page.locator('#castSeek').inputValue()) >= 72);
+    }
     await page.locator('[data-transport=stop]').click();
     await page.locator('#castControls').waitFor({state:'hidden'});
     assert(!await page.locator('#webCastPill').isVisible());
@@ -81,11 +97,10 @@ async function check(browser, width, privateSpace) {
     assert(heldRefresh);
     await heldRefresh.fulfill({json: {}});
     if (width === 1360) {
-      const silent = page.waitForRequest(r => r.url().endsWith('/api/cast') && r.method() === 'GET');
-      await silent;
+      const silent = await takeList();
       assert(!await page.locator('#castRefresh').isDisabled());
       assert.equal(await page.locator('#castMessage').textContent(), '');
-      await heldList.fulfill({json: {devices: [], sources: ['library']}});
+      await silent.fulfill({json: {devices: [], sources: ['library']}});
       await page.locator('#castClose').click();
     }
   }

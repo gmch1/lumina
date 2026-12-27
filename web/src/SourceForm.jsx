@@ -5,11 +5,13 @@ function defaultPort(kind, tls) {
 }
 
 function parseAddress(raw) {
+  if (!/^(smb|https?|davs?|webdav|ftps?|nfs):\/\//i.test(raw.trim())) throw Error('地址协议不支持')
   const url = new URL(raw.trim())
   const scheme = url.protocol.slice(0, -1).toLowerCase()
   const kind = ['http', 'https', 'dav', 'davs', 'webdav'].includes(scheme) ? 'webdav' : scheme
   const useTLS = ['https', 'davs', 'webdav', 'ftps'].includes(scheme)
-  const port = Number(url.port) || defaultPort(kind, useTLS)
+  const port =
+    Number(url.port) || (scheme === 'https' ? 443 : scheme === 'http' ? 80 : defaultPort(kind, useTLS))
   if (!port || !url.hostname) throw Error('无法识别地址')
   const parts = decodeURIComponent(url.pathname).split('/').filter(Boolean)
   const shareOrExport = kind === 'smb' ? parts.shift() || '' : kind === 'nfs' ? '/' + parts.join('/') : ''
@@ -44,6 +46,20 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
   })
   const update = (fields) => set((old) => ({ ...old, ...fields }))
   const needsShare = ['smb', 'nfs'].includes(form.kind)
+  function parseInput(e) {
+    const field = e.target
+    if (!field.value.includes('://') || (e.type === 'change' && e.nativeEvent.data?.length === 1))
+      return false
+    try {
+      update(parseAddress(field.value))
+      if (field.id === 'asQuickUrl') field.value = ''
+      setError('')
+      return true
+    } catch {
+      if (e.type === 'blur') setError('请检查完整的网络地址')
+      return false
+    }
+  }
   function field(name, id, label, type = 'text') {
     return (
       <label className="as-label" style={{ flex: 1 }}>
@@ -54,7 +70,10 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
           id={id}
           autoComplete={type === 'password' ? 'new-password' : 'off'}
           value={form[name]}
-          onChange={(e) => update({ [name]: e.target.value })}
+          onBlur={name === 'host' ? parseInput : undefined}
+          onChange={(e) => {
+            if (name !== 'host' || !parseInput(e)) update({ [name]: e.target.value })
+          }}
         />
       </label>
     )
@@ -62,9 +81,14 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
   async function submit(e) {
     e.preventDefault()
     if (busy) return
-    const port = Number(form.port) || defaultPort(form.kind, form.useTLS)
+    if (e.currentTarget.elements.namedItem('asQuickUrl')?.value.trim()) {
+      setError('请检查快速粘贴地址，或清空后手动填写')
+      return
+    }
+    const port = form.port === '' ? defaultPort(form.kind, form.useTLS) : Number(form.port)
     if (
       !form.host.trim() ||
+      form.host.includes('://') ||
       (needsShare && !form.shareOrExport.trim()) ||
       !Number.isInteger(port) ||
       port < 1 ||
@@ -76,7 +100,7 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
     setBusy(true)
     setError('')
     try {
-      await api.request(src ? '/sources/' + src.id + '/update' : '/sources', {
+      const result = await api.request(src ? '/sources/' + src.id + '/update' : '/sources', {
         ...form,
         port,
         host: form.host.trim(),
@@ -86,7 +110,16 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
       close()
       reload()
       consoleState.poll()
-      toast('媒体库已保存')
+      const summary =
+        (src ? '已保存' : '已添加') +
+        '「' +
+        (result.name || form.name || '媒体库') +
+        '」' +
+        (result.itemCount != null ? '，共索引 ' + result.itemCount + ' 项' : '')
+      toast(
+        summary +
+          (result.skippedCount ? '，跳过 ' + result.skippedCount + ' 个不可访问路径，已保留原记录' : ''),
+      )
     } catch (e) {
       setError(e.message)
     } finally {
@@ -94,7 +127,13 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
     }
   }
   return (
-    <div className="info-modal open" id="addSourceModal">
+    <div
+      className="info-modal open"
+      id="addSourceModal"
+      onClick={(e) => {
+        if (!busy && e.target === e.currentTarget) close()
+      }}
+    >
       <form className="add-source-card" onSubmit={submit}>
         <div className="info-head">
           <div className="info-title">
@@ -127,11 +166,13 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
               className="as-input"
               autoComplete="off"
               placeholder="快速粘贴地址，例如 smb://nas/media"
-              onChange={(e) => {
-                try {
-                  update(parseAddress(e.target.value))
-                  e.target.value = ''
-                } catch {}
+              onChange={parseInput}
+              onBlur={parseInput}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  e.target.blur()
+                }
               }}
             />
             <div className="as-row-2">
@@ -157,7 +198,12 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
                   type="checkbox"
                   checked={form.useTLS}
                   onChange={(e) =>
-                    update({ useTLS: e.target.checked, port: defaultPort('webdav', e.target.checked) })
+                    update({
+                      useTLS: e.target.checked,
+                      port: [0, 5005, 5006, 80, 443].includes(Number(form.port))
+                        ? defaultPort('webdav', e.target.checked)
+                        : form.port,
+                    })
                   }
                 />
                 使用 HTTPS

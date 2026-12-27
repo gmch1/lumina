@@ -36,6 +36,7 @@ export function Shell({
   toast,
   reload,
 }) {
+  const searchBox = useRef(null)
   const busy = consoleState.data.tasks?.find((t) => t.isActive)
   async function clearHistory() {
     if (!confirm('确定清理当前空间的全部观看进度？')) return
@@ -118,6 +119,32 @@ export function Shell({
           <span id="addSourceSideLabel">{token ? '添加隐私媒体库…' : '添加媒体库…'}</span>
         </button>
 
+        <div className="mobile-tools">
+          <button
+            onClick={() => {
+              setDrawer(false)
+              actions.job('/scan')
+            }}
+          >
+            刷新全部
+          </button>
+          <button
+            onClick={() => {
+              setDrawer(false)
+              actions.job('/scrape')
+            }}
+          >
+            全部刮削
+          </button>
+          <button
+            onClick={() => {
+              setDrawer(false)
+              open({ type: 'manage' })
+            }}
+          >
+            管理媒体库
+          </button>
+        </div>
         <div className="sidebar-footer">
           <button className="clear-priv-btn" id="clearPrivProgressBtn" onClick={clearHistory}>
             {token ? '清理隐私进度' : '清理观看进度'}
@@ -148,9 +175,9 @@ export function Shell({
             </svg>
           </button>
           <div className="page-title" id="pageTitle">
-            {route.series ? (
+            {route.series || route.section ? (
               <button className="back-btn" onClick={() => navigate()}>
-                ← 返回
+                ← {route.section ? title : '返回'}
               </button>
             ) : (
               title
@@ -170,6 +197,7 @@ export function Shell({
             </svg>
             <input
               id="searchInput"
+              ref={searchBox}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               type="search"
@@ -178,7 +206,10 @@ export function Shell({
             <button
               id="searchClearBtn"
               className={'search-clear-btn' + (search ? ' show' : '')}
-              onClick={() => setSearch('')}
+              onClick={() => {
+                setSearch('')
+                searchBox.current.focus()
+              }}
               type="button"
               title="清空搜索"
               aria-label="清空搜索"
@@ -274,6 +305,12 @@ export function Shell({
             </svg>
             <span className="console-trigger-label" id="consoleBtnLabel">
               {busy?.shortLabel}
+              {busy?.totalUnits > 0 && (
+                <span>
+                  {' '}
+                  {busy.completedUnits}/{busy.totalUnits}
+                </span>
+              )}
             </span>
           </button>
           <button
@@ -372,10 +409,10 @@ export function useConsole(api, enabled, reload, toast) {
     [data, setData] = useState({}),
     [tick, setTick] = useState(0)
   const active = useRef(false),
-    checkAgain = useRef(false)
+    checkAgain = useRef(0)
   const poll = useEvent(() => {
     if (!api.controller.signal.aborted) {
-      checkAgain.current = true
+      checkAgain.current = 3
       setTick((t) => t + 1)
     }
   })
@@ -388,13 +425,15 @@ export function useConsole(api, enabled, reload, toast) {
         const response = await api.request('/console', undefined, c.signal)
         if (c.signal.aborted) return
         setData(response)
-        if ((active.current || checkAgain.current) && !response.hasActiveTasks) reload()
-        checkAgain.current = false
+        // Registration may lag the scan acknowledgement. Wait through a few idle polls.
+        if (response.hasActiveTasks) checkAgain.current = 0
+        else if (active.current || (checkAgain.current > 0 && --checkAgain.current === 0)) reload()
         active.current = !!response.hasActiveTasks
       } catch {
         if (c.signal.aborted) return
+        if (checkAgain.current > 0 && --checkAgain.current === 0) reload()
       }
-      if (open || active.current) timer = setTimeout(run, 1500)
+      if (open || active.current || checkAgain.current > 0) timer = setTimeout(run, 1500)
     }
     if (tick) timer = setTimeout(run, 350)
     else run()
@@ -442,6 +481,12 @@ export function Console({ consoleState: { open, data, toggle, act }, token }) {
             释放缓存
           </button>
         </div>
+        <div className="console-bar" title="内存占用（刻度 1 GiB）">
+          <div
+            className="console-bar-fill"
+            style={{ width: Math.min(100, (100 * (memory.appBytes || 0)) / 1073741824) + '%' }}
+          />
+        </div>
         <div className="console-metrics">
           {[
             ['网络速率', r.networkFormatted],
@@ -470,7 +515,12 @@ export function Console({ consoleState: { open, data, toggle, act }, token }) {
               <div key={t.id || i} className={'console-task' + (t.isActive ? ' active' : '')}>
                 <div className="console-task-top">
                   <span className="console-task-title">{t.title}</span>
-                  {t.statusLabel}
+                  {t.statusLabel}{' '}
+                  {t.totalUnits > 0 && (
+                    <span>
+                      {t.completedUnits}/{t.totalUnits}
+                    </span>
+                  )}
                 </div>
                 {t.isActive && (
                   <div className="console-bar">

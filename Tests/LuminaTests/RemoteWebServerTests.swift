@@ -312,6 +312,27 @@ final class RemoteWebServerTests: XCTestCase {
             }
         }
 
+        XCTAssertNotNil(record["addedAt"] as? Double)
+        var mark = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/private/items/\(recordID)/watched")!)
+        mark.httpMethod = "POST"
+        mark.setValue(token, forHTTPHeaderField: "X-Lumina-Private-Token")
+        mark.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for watched in [true, true, false, false] {
+            mark.httpBody = try JSONSerialization.data(withJSONObject: ["fingerprint": fingerprint, "watched": watched])
+            let (result, response) = try await session.data(for: mark)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: result) as? [String: Any])
+            XCTAssertEqual(json["isWatched"] as? Bool, watched)
+        }
+
+        var staleDelete = mark
+        staleDelete.url = URL(string: "http://127.0.0.1:\(testPort)/api/private/items/delete")
+        staleDelete.httpBody = try JSONSerialization.data(withJSONObject: [
+            "itemIds": [recordID], "fingerprints": [recordID: fingerprint + "-stale"]
+        ] as [String: Any])
+        let (_, conflict) = try await session.data(for: staleDelete)
+        XCTAssertEqual((conflict as? HTTPURLResponse)?.statusCode, 409)
+
         // 7. Lock revokes token immediately -> subsequent access returns 401
         var lockReq = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/private/lock")!)
         lockReq.httpMethod = "POST"

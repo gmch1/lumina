@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 
 // The CSS grid determines column width. Only the visible rows and three
 // overscan rows on each side have mounted React children.
-export default function Windowed({ items, horizontal = false, children, style }) {
+export default function Windowed({ items, horizontal = false, dense = false, children, style }) {
   const host = useRef(null)
   const [range, setRange] = useState({ start: 0, end: 1, step: 0, cols: 1 })
   const virtual = items.length > 60
@@ -49,7 +49,7 @@ export default function Windowed({ items, horizontal = false, children, style })
       cancelAnimationFrame(frame)
       viewport.removeEventListener('scroll', scroll)
     }
-  }, [virtual, horizontal, items.length])
+  }, [virtual, horizontal, items.length, dense])
   const { start, end, step, cols } = range
   const from = start >= items.length ? 0 : start
   const before = (from / cols) * step,
@@ -60,7 +60,7 @@ export default function Windowed({ items, horizontal = false, children, style })
   return (
     <div
       ref={host}
-      className={(horizontal ? 'shelf' : 'grid') + (virtual ? ' windowed' : '')}
+      className={(horizontal ? 'shelf' : dense ? 'grid dense' : 'grid') + (virtual ? ' windowed' : '')}
       style={{ ...style, ...(virtual ? spacing : {}) }}
     >
       {(virtual ? items.slice(from, end) : items).map(children)}
