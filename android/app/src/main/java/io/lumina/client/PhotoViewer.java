@@ -33,8 +33,20 @@ final class PhotoViewer extends Dialog {
         var column = ui.stack(true);
         column.setBackgroundColor(Color.BLACK);
         column.setOnApplyWindowInsetsListener((v,i) -> {
-            v.setPadding(i.getSystemWindowInsetLeft(),i.getSystemWindowInsetTop(),
-                    i.getSystemWindowInsetRight(),i.getSystemWindowInsetBottom());
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                var pad = i.getInsets(android.view.WindowInsets.Type.systemBars()
+                        | android.view.WindowInsets.Type.displayCutout());
+                v.setPadding(pad.left, pad.top, pad.right, pad.bottom);
+            } else if (android.os.Build.VERSION.SDK_INT >= 28) {
+                var cut = i.getDisplayCutout();
+                v.setPadding(Math.max(i.getSystemWindowInsetLeft(), cut == null ? 0 : cut.getSafeInsetLeft()),
+                        Math.max(i.getSystemWindowInsetTop(), cut == null ? 0 : cut.getSafeInsetTop()),
+                        Math.max(i.getSystemWindowInsetRight(), cut == null ? 0 : cut.getSafeInsetRight()),
+                        Math.max(i.getSystemWindowInsetBottom(), cut == null ? 0 : cut.getSafeInsetBottom()));
+            } else {
+                v.setPadding(i.getSystemWindowInsetLeft(), i.getSystemWindowInsetTop(),
+                        i.getSystemWindowInsetRight(), i.getSystemWindowInsetBottom());
+            }
             return i;
         });
         var top = ui.stack(false);

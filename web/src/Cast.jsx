@@ -40,15 +40,17 @@ export default function Cast({ item, player, api, close, onStatus }) {
       if (action === 'cast') body.subtitle = track
       if (action === 'subtitle') body.subtitle = value
       const result = await api.request('/cast', silent ? undefined : body)
-      if (action === 'cast' && player?.video.isConnected) player.video.pause()
       if (ticket !== seq.current) return
+      if (action === 'cast' && player?.video.isConnected) player.video.pause()
       setData(result)
       const reported = result.position || 0
       if (action === 'seek') {
         settling.current = Date.now() + 4500
         setPos(value)
       } else if (
+        action === 'cast' ||
         result.active !== active ||
+        (result.activeItem && data.activeItem && result.activeItem !== data.activeItem) ||
         Date.now() >= settling.current ||
         Math.abs(pos - reported) <= 4
       ) {
@@ -125,6 +127,7 @@ export default function Cast({ item, player, api, close, onStatus }) {
   return (
     <dialog
       id="castDialog"
+      aria-labelledby="castHeading"
       ref={dialog}
       className="info-card"
       onCancel={(e) => {
@@ -134,67 +137,25 @@ export default function Cast({ item, player, api, close, onStatus }) {
     >
       <div className="info-head">
         <div className="info-title" id="castHeading">
-          投屏
+          {active ? '投屏遥控器' : '投屏'}
         </div>
-        <button className="pin-close" style={{ position: 'static' }} id="castClose" onClick={close}>
+        <button
+          className="pin-close"
+          style={{ position: 'static' }}
+          aria-label="关闭"
+          id="castClose"
+          onClick={close}
+        >
           ✕
         </button>
       </div>
-      <div id="castTitle" className="info-sub">
-        {item?.title}
-      </div>
-      <div id="castPickSection" hidden={!item}>
-        <div className="btn-row">
-          <select
-            className="hud-select"
-            id="castMode"
-            disabled={busy}
-            value={mode}
-            onChange={(e) => setMode(e.target.value)}
-          >
-            <option value="auto">自动</option>
-            <option value="direct">原画</option>
-            <option value="compat">兼容</option>
-          </select>
-          <select
-            className="hud-select"
-            id="castSubtitle"
-            disabled={busy}
-            hidden={!tracks.length}
-            value={track}
-            onChange={(e) => setTrack(+e.target.value)}
-          >
-            {options(tracks)}
-          </select>
-          <button id="castRefresh" className="btn-secondary" disabled={busy} onClick={() => send('refresh')}>
-            重新搜索
-          </button>
-        </div>
-        <div className="info-sub">黑屏或无声时可切换到兼容模式</div>
-        <div id="castDevices">
-          {shared &&
-            devices.map((d) => (
-              <button key={d.id} className="btn-secondary" disabled={busy} onClick={() => send('cast', d.id)}>
-                {d.name}
-                <small>{d.address}</small>
-              </button>
-            ))}
-        </div>
-      </div>
-      <div id="castMessage" role="status">
-        {message ||
-          (item && !shared
-            ? '请在 Mac「投屏」设置中勾选这个媒体库'
-            : item && !devices.length
-              ? '请开启投影仪的投屏接收功能'
-              : !item && !active
-                ? '当前没有投屏'
-                : '')}
-      </div>
       <div id="castControls" hidden={!active}>
         <div id="castPlaying">
-          {data.title} · {data.activeDeviceName} · {data.compatible ? '兼容' : '原画'} ·{' '}
-          {paused ? '暂停' : '播放中'}
+          <div className="cast-state">
+            <span>{paused ? '已暂停' : '播放中'}</span> {data.activeDeviceName} ·{' '}
+            {data.compatible ? '兼容' : '原画'}
+          </div>
+          <strong>{data.title}</strong>
         </div>
         <div id="castSeekRow" hidden={duration <= 1}>
           <span className="cast-time">{fmtTime(drag ?? pos)}</span>
@@ -243,6 +204,84 @@ export default function Cast({ item, player, api, close, onStatus }) {
           </button>
         </div>
       </div>
+      <div id="castMessage" role="status">
+        {message ||
+          (item && !shared
+            ? '请在 Mac「投屏」设置中勾选这个媒体库'
+            : item && !devices.length
+              ? '请开启投影仪的投屏接收功能'
+              : !item && !active
+                ? '当前没有投屏'
+                : '')}
+      </div>
+      <section id="castPickSection" hidden={!item}>
+        {item && data.activeItem !== item.id && <div id="castTitle">{item.title}</div>}
+        <div className="cast-pick-head">
+          <strong>{active ? '切换设备' : '选择设备'}</strong>
+          <button id="castRefresh" disabled={busy} onClick={() => send('refresh')}>
+            重新搜索
+          </button>
+        </div>
+        <div id="castDevices">
+          {shared &&
+            devices.map((d) => (
+              <button
+                key={d.id}
+                className={active === d.id ? 'active' : ''}
+                disabled={busy}
+                onClick={() => send('cast', d.id)}
+              >
+                <svg
+                  width="24"
+                  height="24"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  aria-hidden="true"
+                >
+                  <rect x="2" y="4" width="20" height="14" rx="3" />
+                  <path d="M8 21h8M12 18v3" />
+                </svg>
+                <span>
+                  {d.name}
+                  <small>{d.address}</small>
+                </span>
+                <b>{active === d.id ? '投屏中' : data.recentDevice === d.id ? '上次使用' : '投屏 ›'}</b>
+              </button>
+            ))}
+        </div>
+        {shared && devices.length > 0 && (
+          <>
+            <div className="cast-options">
+              <select
+                className="hud-select"
+                aria-label="播放方式"
+                id="castMode"
+                disabled={busy}
+                value={mode}
+                onChange={(e) => setMode(e.target.value)}
+              >
+                <option value="auto">自动</option>
+                <option value="direct">原画</option>
+                <option value="compat">兼容</option>
+              </select>
+              <select
+                className="hud-select"
+                aria-label="投屏字幕"
+                id="castSubtitle"
+                disabled={busy}
+                hidden={!tracks.length}
+                value={track}
+                onChange={(e) => setTrack(+e.target.value)}
+              >
+                {options(tracks)}
+              </select>
+            </div>
+            <div className="info-sub">黑屏或没有声音时，选择「兼容」后重新投屏。</div>
+          </>
+        )}
+      </section>
     </dialog>
   )
 }

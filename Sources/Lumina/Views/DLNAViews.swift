@@ -239,9 +239,9 @@ struct DLNACastView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("投屏", systemImage: "airplayvideo")
+                Label(host.activeID == nil ? "投屏" : "投屏遥控器", systemImage: "airplayvideo")
                     .font(.title3.weight(.semibold))
                 Spacer()
                 Button {
@@ -256,10 +256,17 @@ struct DLNACastView: View {
                 .pointingHandCursor()
             }
 
-            Text(item.title)
-                .font(.callout)
-                .lineLimit(1)
-                .foregroundStyle(.secondary)
+            if !library.isPrivateMode && host.activeID != nil {
+                DLNATransportView()
+                    .padding(14)
+                    .background(LuminaUI.mint.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            }
+            if host.activeItemID != item.id {
+                Text(item.title)
+                    .font(.headline)
+                    .lineLimit(2)
+                    .help(item.title)
+            }
 
             if library.isPrivateMode {
                 Text("隐私空间不支持投屏。")
@@ -286,42 +293,8 @@ struct DLNACastView: View {
                 .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(.white.opacity(0.1), lineWidth: 0.8))
             } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    Picker("播放方式", selection: $mode) {
-                        Text("自动").tag("auto")
-                        Text("原画").tag("direct")
-                        Text("兼容").tag("compat")
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    Text("黑屏或无声时切到「兼容」转码；拖动进度条在两种模式下均支持")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                if !subtitles.isEmpty || loadingSubtitles {
-                    HStack(spacing: 10) {
-                        Text("投屏字幕")
-                            .font(.callout.weight(.medium))
-                        Spacer()
-                        if loadingSubtitles && subtitles.isEmpty {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Picker("投屏字幕", selection: $selectedSubtitle) {
-                                Text("关闭").tag(-1)
-                                ForEach(subtitles) { sub in
-                                    Text(sub.label).tag(sub.id)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(maxWidth: 260)
-                        }
-                    }
-                }
-
                 HStack {
-                    Text("选择设备")
+                    Text(host.activeID == nil ? "选择设备" : "切换设备")
                         .font(.callout.weight(.medium))
                     Text("· \(host.status)")
                         .font(.caption)
@@ -369,24 +342,22 @@ struct DLNACastView: View {
                                 } label: {
                                     HStack(spacing: 10) {
                                         Image(systemName: "tv")
-                                            .foregroundStyle(isActive ? Color.green : .white.opacity(0.85))
-                                        Text(device.name)
-                                            .font(.callout.weight(.medium))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        if isActive {
-                                            Text("投放中")
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(.black)
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 2)
-                                                .background(Color.green, in: Capsule())
+                                            .font(.title2)
+                                            .foregroundStyle(LuminaUI.mint)
+                                            .frame(width: 34)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(device.name)
+                                                .font(.body.weight(.semibold))
+                                                .lineLimit(1)
+                                            Text(device.address)
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
                                         }
-                                        Text(device.address)
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                        Image(systemName: "play.fill")
+                                        Spacer()
+                                        Text(isActive ? "投屏中" : device.id == host.lastDeviceID ? "上次使用" : "投屏")
+                                            .font(.callout.weight(.medium))
+                                            .foregroundStyle(LuminaUI.mint)
+                                        Image(systemName: "chevron.right")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
@@ -407,7 +378,7 @@ struct DLNACastView: View {
                             }
                         }
                     }
-                    .frame(height: min(220, CGFloat(host.devices.count) * 48))
+                    .frame(height: min(host.activeID == nil ? 202 : 130, CGFloat(host.devices.count) * 66))
                 }
 
                 if !message.isEmpty {
@@ -417,15 +388,45 @@ struct DLNACastView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if host.activeID != nil {
-                    Divider().opacity(0.25)
-                    DLNATransportView()
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("播放方式", selection: $mode) {
+                        Text("自动").tag("auto")
+                        Text("原画").tag("direct")
+                        Text("兼容").tag("compat")
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.large)
+                    .labelsHidden()
+                    Text("黑屏或没有声音时，选择「兼容」后重新投屏。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if !subtitles.isEmpty || loadingSubtitles {
+                    HStack(spacing: 10) {
+                        Text("投屏字幕")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        if loadingSubtitles && subtitles.isEmpty {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Picker("投屏字幕", selection: $selectedSubtitle) {
+                                Text("关闭").tag(-1)
+                                ForEach(subtitles) { sub in
+                                    Text(sub.label).tag(sub.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 260)
+                        }
+                    }
                 }
             }
         }
         .padding(22)
-        .frame(width: 460)
-        .background(Color(red: 0.085, green: 0.09, blue: 0.11))
+        .frame(width: 464)
+        .background(LuminaUI.canvas)
         .onAppear {
             if !library.isPrivateMode && host.enabled {
                 host.refresh()
@@ -531,6 +532,7 @@ struct DLNATransportView: View {
                         }
                     }
                 )
+                .tint(LuminaUI.mint)
             }
 
             if !host.activeSubtitles.isEmpty {
@@ -570,7 +572,7 @@ struct DLNATransportView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .controlSize(.regular)
                 .pointingHandCursor()
 
                 Button(role: .destructive) {
@@ -579,7 +581,7 @@ struct DLNATransportView: View {
                     Label("停止投屏", systemImage: "stop.fill")
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.regular)
                 .pointingHandCursor()
             }
 

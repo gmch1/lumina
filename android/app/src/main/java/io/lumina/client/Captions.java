@@ -22,6 +22,7 @@ final class Captions {
     private java.util.List<androidx.media3.common.text.Cue> lastCues = Collections.emptyList();
     private boolean disabled;
     private int version;
+    private volatile okhttp3.Call activeCall;
     private AlertDialog picker;
 
     Captions(MainActivity host, Server.Film item) {
@@ -39,9 +40,18 @@ final class Captions {
         var actions = new ArrayList<Runnable>();
         labels.add("关闭字幕");
         actions.add(() -> {
+            version++;
+            cancelCall();
             disabled = true;
             track = null;
             clearCues();
+            if (server == null || !server.privateSpace) {
+                host.getSharedPreferences("player",0).edit().remove("subtitleLanguage").apply();
+            }
+            player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                    .setPreferredTextLanguage(null)
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build());
         });
         int number = 0;
         for (var group : player.getCurrentTracks().getGroups()) {
@@ -53,12 +63,20 @@ final class Captions {
                 labels.add("内嵌字幕 " + (++number) + (name == null ? "" : " · " + name));
                 var override = new TrackSelectionOverride(group.getMediaTrackGroup(), i);
                 actions.add(() -> {
+                    version++;
+                    cancelCall();
                     disabled = false;
                     track = null;
                     clearCues();
-                    player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
-                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                            .setOverrideForType(override).build());
+                    var params = player.getTrackSelectionParameters().buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).setOverrideForType(override);
+                    if (format.language != null && !format.language.isEmpty()
+                            && !C.LANGUAGE_UNDETERMINED.equalsIgnoreCase(format.language)
+                            && (server == null || !server.privateSpace)) {
+                        host.getSharedPreferences("player",0).edit().putString("subtitleLanguage",format.language).apply();
+                        params.setPreferredTextLanguage(format.language);
+                    }
+                    player.setTrackSelectionParameters(params.build());
                     setEmbeddedCues(player.getCurrentCues().cues);
                 });
             }
@@ -73,6 +91,9 @@ final class Captions {
                 var ids = new ArrayList<Integer>();
                 for (int i = 0; i < subtitles.length(); i++) {
                     var sub = subtitles.getJSONObject(i);
+                    // Embedded MKV tracks are already exposed natively by ExoPlayer; fetching them over HTTP
+                    // from large NAS files would block on throttled live VTT streams.
+                    if (sub.optBoolean("embedded", false)) continue;
                     names.add(sub.getString("label"));
                     ids.add(sub.getInt("index"));
                 }
@@ -95,20 +116,33 @@ final class Captions {
         view.setCues(lastCues);
     }
 
+    private void cancelCall() {
+        var call = activeCall;
+        activeCall = null;
+        if (call != null) call.cancel();
+    }
+
     private void select(int index) {
         int ticket = ++version;
+        cancelCall();
+        var call = server.readCall(path + "/" + index + ".vtt");
+        activeCall = call;
         host.io.execute(() -> {
             try {
-                byte[] bytes = server.bytes(path + "/" + index + ".vtt",4 << 20);
+                byte[] bytes = server.bytes(call,4 << 20);
                 Subtitle parsed = new WebvttParser().parseToLegacySubtitle(bytes,0,bytes.length);
                 host.runOnUiThread(() -> {
+                    if (activeCall == call) activeCall = null;
                     if (ticket == version && server == host.server) {
                         disabled = false;
                         clearCues();
                         track = parsed;
                     }
                 });
-            } catch (Exception e) { fail(ticket); }
+            } catch (Exception e) {
+                if (activeCall == call) activeCall = null;
+                if (!call.isCanceled()) fail(ticket);
+            }
         });
     }
 
@@ -129,7 +163,7 @@ final class Captions {
     void timing() {
         if(track==null){host.toast("请先选择 Mac 提供的外挂字幕");return;}
         var column=host.ui.stack(true);
-        var label=host.ui.label("",16,Ui.TEXT);
+        var label=host.ui.label("偏移 "+(delayMs/1000.0)+" 秒（正值延后）",16,Ui.TEXT);
         label.setPadding(host.ui.dp(16),0,0,0);
         var slider=new android.widget.SeekBar(host);
         slider.setMax(120);
@@ -163,6 +197,7 @@ final class Captions {
 
     void close() {
         version++;
+        cancelCall();
         dismissPicker();
         disabled = false;
         track = null;

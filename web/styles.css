@@ -1104,7 +1104,7 @@
   .autoplay-gate {
     position: absolute;
     inset: 0;
-    z-index: 11;
+    z-index: 9;
     display: none;
     place-items: center;
     background: rgba(0,0,0,0.45);
@@ -1584,7 +1584,7 @@
   }
   .proto-bar {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(60px, 1fr));
     gap: 5px;
     padding: 3px;
     background: rgba(255,255,255,0.06);
@@ -2141,20 +2141,31 @@
   .cast-status-pill span { overflow: hidden; text-overflow: ellipsis; }
   @media (max-width: 640px) { .cast-status-pill { max-width: 118px; padding: 0 9px; font-size: 11px; } }
 
-  #castDialog { margin: auto; color: #fff; max-height: 85dvh; width: min(440px, 92vw); }
-  #castDialog::backdrop { background: rgba(6,8,14,.8); backdrop-filter: blur(12px); }
-  #castDialog .btn-row { margin: 14px 0 8px; flex-wrap: wrap; }
-  #castDialog .hud-select { max-width: none; }
-  #castDialog button:disabled { opacity: .55; cursor: wait; }
-  #castDevices { display: grid; gap: 8px; margin-top: 14px; max-height: 220px; overflow-y: auto; }
-  #castDevices button { display: flex; justify-content: space-between; align-items: center; gap: 8px; overflow-wrap: anywhere; text-align: left; }
-  #castDevices button.active { border-color: rgba(52, 211, 153, 0.55); background: rgba(52, 211, 153, 0.14); }
-  #castDevices .cast-dev-meta { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
-  #castDevices .cast-active-tag { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 999px; background: #22c55e; color: #052e16; }
-  #castDevices small { color: var(--muted); }
-  #castMessage { margin-top: 12px; color: #fbbf69; font-size: 13px; }
-  #castControls { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 14px; }
-  #castPlaying { font-size: 13px; color: rgba(255,255,255,0.92); line-height: 1.45; }
+  #castDialog { margin:auto; color:var(--text); max-height:88dvh; width:min(448px,94vw); background:var(--bg-elev); padding:clamp(16px,4vw,24px); }
+  #castDialog::backdrop { background:rgba(6,8,14,.78); backdrop-filter:blur(10px); }
+  #castDialog .info-head, .cast-pick-head {display:flex;align-items:center;justify-content:space-between}
+  #castHeading {font-size:20px}
+  #castTitle {font-size:14px; color:var(--muted); overflow-wrap:anywhere; margin-top:8px}
+  .cast-pick-head {font-size:14px; margin:14px 0 6px}
+  #castRefresh {background:none;border:0;color:var(--accent);font-size:13px;min-height:38px;cursor:pointer}
+  #castDialog button:disabled {opacity:.55;cursor:wait}
+  #castDevices {display:grid;gap:8px;max-height:220px;overflow-y:auto}
+  #castDevices button {display:flex;align-items:center;gap:12px;padding:13px 14px;background:var(--bg-card);border:1px solid var(--border);color:inherit;border-radius:14px;cursor:pointer;text-align:left}
+  #castDevices button:is(.active,:hover,:focus-visible) {border-color:var(--accent);background:var(--accent-soft)}
+  #castDevices span {flex:1;min-width:0;font-weight:600;font-size:15px;overflow-wrap:anywhere}
+  #castDevices small {display:block;margin-top:4px;font-weight:400;color:var(--muted);font-variant-numeric:tabular-nums}
+  #castDevices b, #castDevices svg, .cast-state span {color:var(--accent);flex-shrink:0}
+  #castDevices b {font-size:12px}
+  .cast-options {display:flex;gap:8px;margin:18px 0 8px}
+  #castDialog .hud-select {min-width:0;max-width:100%;height:40px;flex:1;background-color:var(--bg-card);font-size:14px}
+  #castMessage:not(:empty) {margin-top:14px;color:#ffcf93;font-size:14px;line-height:1.6}
+  #castControls {padding:16px;margin-top:14px;background:linear-gradient(125deg,#163337,#14232e);border-radius:16px}
+  #castPlaying {overflow-wrap:anywhere;font-size:17px;line-height:1.45}
+  .cast-state {font-size:13px;color:#d0dfe9;margin-bottom:6px}
+  .cast-state span {margin-right:6px}
+  #castControls .btn-row {display:grid;grid-template-columns:1fr 1fr;margin-top:14px;gap:10px}
+  #castControls button {justify-content:center;min-height:44px;padding:6px;font-size:14px}
+  #castActiveSubtitle {margin-top:12px;width:100%}
   #castSeekRow:not([hidden]) { display: flex; gap: 10px; margin-top: 12px; align-items: center; }
   #castSeek { min-width: 0; flex: 1; accent-color: var(--accent); cursor: pointer; }
   .cast-time { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
@@ -2315,3 +2326,9 @@ background:rgba(16,22,34,.97);border-radius:16px;border:1px solid var(--border);
   .resume-info { width: 100%; }
   .resume-info :is(.btn-primary, .btn-secondary) { min-height: 44px; }
 }
+
+.scan-warning { display:block; white-space:normal; font-size:12px; margin-top:3px; color:#ffca8c; }
+#castDevices button:hover:not(.active) { background: #253444; border-color:var(--border-hover); }
+#castDevices button.active b { color: var(--accent); }
+#castDevices + .cast-options .hud-select { max-width:100%; }
+#audioSelect { width:100%; max-width:100%; display:block; margin-top:8px; min-height:40px; padding:8px 10px; font-size:14px; }

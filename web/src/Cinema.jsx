@@ -41,8 +41,14 @@ export default function Cinema() {
     try {
       const deadline = Number(sessionStorage.getItem(deadlineKey))
       if (deadline && deadline <= Date.now()) {
+        const expired = sessionStorage.getItem(tokenKey)
         sessionStorage.removeItem(tokenKey)
         sessionStorage.removeItem(deadlineKey)
+        if (expired) {
+          fetch('/api/private/lock', post({}, { 'X-Lumina-Private-Token': expired }, { keepalive: true })).catch(
+            () => {},
+          )
+        }
         return ''
       }
       return sessionStorage.getItem(tokenKey) || ''
@@ -130,7 +136,7 @@ function Space({ token, initial, unlock, lock }) {
       setInfo(config)
       setActive(config.castActiveTitle || '')
       setError('')
-      const library = hydrateLibrary(raw)
+      const library = hydrateLibrary(raw, token ? null : config.saved)
       setLib(library)
       if (first.current) {
         first.current = false
@@ -305,6 +311,12 @@ function Space({ token, initial, unlock, lock }) {
       const next = currentRoute()
       if (token) {
         remember('/private', true)
+        setPhoto(null)
+        open(null)
+        if (player.current) {
+          player.current.flush()
+          api.afterWrites(reload)
+        }
         setPlaying(null)
         return
       }
@@ -315,8 +327,13 @@ function Space({ token, initial, unlock, lock }) {
         player.current.flush()
         api.afterWrites(reload)
       }
+      const sameRoute =
+        next.view === route.view &&
+        next.source === route.source &&
+        next.series === route.series &&
+        next.folder === route.folder
       if (next.watch) watchRoute(next)
-      else if (playing?.back) setPlaying(null)
+      else if (playing?.back && sameRoute) setPlaying(null)
       else {
         setPlaying(null)
         setRoute((r) => ({ mode: r.mode, ...next }))
@@ -326,7 +343,7 @@ function Space({ token, initial, unlock, lock }) {
     // Next owns the exported shell. The library uses native history for all deep links.
     window.addEventListener('popstate', pop)
     return () => window.removeEventListener('popstate', pop)
-  }, [token, watchRoute, api, reload, playing])
+  }, [token, watchRoute, api, reload, playing, route])
   const play = useEvent((item, fromZero = false) => {
     if (item.isTempDownload) {
       toast('该文件尚未下载完成', true)
@@ -398,9 +415,11 @@ function Space({ token, initial, unlock, lock }) {
     let failed = 0
     for (const item of items) {
       if (api.controller.signal.aborted) return
-      if (!!item.isWatched === watched) continue
+      if (watched && item.isWatched) continue
+      if (!watched && !item.isWatched && !item.isInProgress) continue
       try {
-        await api.playback(item, 'watched', { watched })
+        if (!watched && item.isInProgress) await api.playback(item, 'reset-progress')
+        else await api.playback(item, 'watched', { watched })
       } catch {
         failed++
       }

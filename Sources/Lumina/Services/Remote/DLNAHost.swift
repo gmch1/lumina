@@ -136,9 +136,22 @@ final class DLNAHost: ObservableObject {
     @Published private(set) var activeSubtitles: [DLNASubtitleOption] = []
     @Published private(set) var activeSubtitleIndex: Int?
     private var pendingItem: UUID?
+    var activeItemID: UUID? { activeItem }
     private var activeItem: UUID?
     private var activeItemSnapshot: MediaItem?
     private var activeFingerprint: String?
+    private var confirmedPosition: Double?
+    private var lastReport = Date.distantPast
+    var lastDeviceID: String? { UserDefaults.standard.string(forKey: "dlna.lastDevice") }
+
+    private func sortDevices() {
+        let recent = lastDeviceID
+        devices.sort {
+            if ($0.id == recent) != ($1.id == recent) { return $0.id == recent }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
+
     private var lastPersistedPosition: Double = 0
     private var compatOffset: Double = 0
     private var seekSettleUntil: Date = .distantPast
@@ -362,7 +375,7 @@ final class DLNAHost: ObservableObject {
             self.lastSeen[renderer.id] = Date()
             self.devices.removeAll { $0.id == renderer.id }
             self.devices.append(renderer)
-            self.devices.sort { $0.name < $1.name }
+            self.sortDevices()
         }
     }
 
@@ -373,8 +386,15 @@ final class DLNAHost: ObservableObject {
         resetPlayback()
     }
 
+    private func confirmPosition(_ seconds: Double, force: Bool = false) {
+        lastReport = Date()
+        confirmedPosition = seconds
+        position = seconds
+        flushCastProgress(force: force)
+    }
+
     private func flushCastProgress(force: Bool = false) {
-        guard let itemId = activeItem, let fp = activeFingerprint, position > 5 else { return }
+        guard let itemId = activeItem, let fp = activeFingerprint, let position = confirmedPosition, position > 5 else { return }
         if !force && abs(position - lastPersistedPosition) < 15 { return }
         lastPersistedPosition = position
         RemoteWebServer.shared.recordDLNAPlaybackProgress(
@@ -413,6 +433,8 @@ final class DLNAHost: ObservableObject {
         activeItem = nil
         activeItemSnapshot = nil
         activeFingerprint = nil
+        confirmedPosition = nil
+        lastReport = .distantPast
         lastPersistedPosition = 0
         compatOffset = 0
         seekSettleUntil = .distantPast
@@ -434,7 +456,7 @@ final class DLNAHost: ObservableObject {
         ticker = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
-                guard let self, !self.busy, !self.paused, self.activeID == renderer.id else { continue }
+                guard let self, !self.busy, !self.paused, Date().timeIntervalSince(self.lastReport) < 6, self.activeID == renderer.id else { continue }
                 if self.duration > 1 {
                     if self.position < self.duration {
                         self.position = min(self.duration, self.position + 1)
@@ -483,12 +505,10 @@ final class DLNAHost: ObservableObject {
                         // Ignore stale RelTime from Lebo Cast while buffering until renderer catches up to seek target.
                         if abs(clamped - self.position) <= 4.5 {
                             self.seekSettleUntil = .distantPast
-                            self.position = clamped
-                            self.flushCastProgress(force: false)
+                            self.confirmPosition(clamped)
                         }
                     } else {
-                        self.position = clamped
-                        self.flushCastProgress(force: false)
+                        self.confirmPosition(clamped)
                     }
                 }
             }
@@ -556,6 +576,8 @@ final class DLNAHost: ObservableObject {
                     if self.generation == run { self.resetPlayback() }
                     throw error
                 }
+                UserDefaults.standard.set(renderer.id, forKey: "dlna.lastDevice")
+                self.sortDevices()
                 self.activeID = renderer.id
                 self.playingTitle = item.title
                 self.duration = item.duration
@@ -641,13 +663,11 @@ final class DLNAHost: ObservableObject {
                         self.position = target
                         self.paused = false
                         self.seekSettleUntil = Date().addingTimeInterval(4.5)
-                        self.flushCastProgress(force: true)
                     } else {
                         try await renderer.command("seek", seconds: target)
                         try Task.checkCancellation()
                         self.position = target
                         self.seekSettleUntil = Date().addingTimeInterval(4.5)
-                        self.flushCastProgress(force: true)
                     }
                 } else {
                     try await renderer.command(action, seconds: seconds)

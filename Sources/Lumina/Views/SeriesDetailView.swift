@@ -48,6 +48,9 @@ struct SeriesDetailView: View {
                             .font(LuminaUI.Font.heroTitle)
                             .foregroundStyle(.white)
 
+                        if let first = series.episodes.first, let source = library.source(for: first) {
+                            Text(source.name).font(.callout).foregroundStyle(.secondary)
+                        }
                         if let sec = series.secondaryTitle {
                             Text(sec)
                                 .font(.callout)

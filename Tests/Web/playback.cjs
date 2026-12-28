@@ -46,6 +46,8 @@ async function check(browser, privateSpace) {
             series: [{ id: 'show', title: '剧集', seasons: [1, 2], episodeIds: ['one', 'two'] }],
           },
         })
+      if (p.endsWith('/audio-tracks/one'))
+        return r.fulfill({json:{tracks:[{index:0,language:'en',label:'English'},{index:1,language:'zh',label:'中文'}]}})
       if (p.endsWith('/subtitles/one'))
         return r.fulfill({
           json: {
@@ -188,6 +190,8 @@ async function check(browser, privateSpace) {
   if (!privateSpace) {
     await page.goto('http://localhost/watch/one')
     await page.locator('#playOptions').click()
+    await page.locator('#audioSelect').selectOption('1')
+    await page.waitForFunction(()=>document.querySelector('video').src.includes('audio=1'))
     await page.locator('.play-options input').check()
     await page.locator('.play-options').getByText('关闭', { exact: true }).click()
     await page.locator('#fsBtn').click()

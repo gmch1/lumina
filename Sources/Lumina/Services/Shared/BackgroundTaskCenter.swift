@@ -132,6 +132,35 @@ final class BackgroundTaskCenter: ObservableObject {
 
     private static let autoScanKey = "lumina.autoscan.intervalMinutes"
 
+    // Last scan result only. No background polling, paths or credentials.
+    @Published private(set) var scanWarnings: [String: String] = [:]
+
+    func clearScanWarning(sourceID: UUID) {
+        let key = sourceID.uuidString
+        if scanWarnings[key] != nil { scanWarnings[key] = nil }
+    }
+
+    func recordScan(_ source: MediaSource, error: Error?) {
+        guard source.kind != .local else { return }
+        let key = source.id.uuidString
+        guard let error else {
+            if scanWarnings[key] != nil { scanWarnings[key] = nil }
+            return
+        }
+        let message = error.localizedDescription.lowercased()
+        if ["登录", "密码", "认证", "401", "authentication"].contains(where: { message.contains($0) }) {
+            scanWarnings[key] = "登录失败，请检查账号和密码"
+        } else if ["无权", "权限", "拒绝访问", "403", "permission"].contains(where: { message.contains($0) }) {
+            scanWarnings[key] = "没有读取权限"
+        } else if ["不存在", "找不到", "404", "no such file"].contains(where: { message.contains($0) }) {
+            scanWarnings[key] = "找不到共享目录，请检查路径"
+        } else if ["连接", "超时", "网络", "无法访问", "timeout", "offline"].contains(where: { message.contains($0) }) {
+            scanWarnings[key] = "连接失败，请检查 NAS 和网络"
+        } else {
+            scanWarnings[key] = "上次扫描失败，请重新扫描"
+        }
+    }
+
     @Published private(set) var normalTasks: [LuminaTaskRecord] = []
     @Published private(set) var privateTasks: [LuminaTaskRecord] = []
     @Published var autoScanInterval: AutoScanInterval {

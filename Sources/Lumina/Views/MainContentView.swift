@@ -198,6 +198,14 @@ struct MainContentView: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .luminaOpenSettings)) { _ in
+            settingsInitialTab = nil
+            showSettingsSheet = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .luminaLibraryWindowClosing)) { _ in
+            activePlaybackItem = nil
+            activePhotoLightbox = nil
+        }
         .onChange(of: library.isPrivateMode) { wasPrivate, nowPrivate in
             if wasPrivate && !nowPrivate {
                 // Instant zero-trace exit from Private Space
@@ -252,9 +260,13 @@ struct MainContentView: View {
                             Text(src.name)
                                 .font(.body.weight(.medium))
                                 .lineLimit(1)
-                            Text("\(src.contentType.label) · \(src.kind.shortBadge)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                            if !library.isPrivateMode, let warning = taskCenter.scanWarnings[src.id.uuidString] {
+                                Text(warning).font(.caption2).foregroundStyle(.orange).lineLimit(2).help(warning)
+                            } else {
+                                Text("\(src.contentType.label) · \(src.kind.shortBadge)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                     .padding(.vertical, 4)
@@ -334,7 +346,6 @@ struct MainContentView: View {
         .buttonStyle(.plain)
         .pointingHandCursor()
         .help("设置 (⌘,)")
-        .keyboardShortcut(",", modifiers: .command)
     }
 
     private var topBarView: some View {

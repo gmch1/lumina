@@ -96,6 +96,9 @@ export function Shell({
               <NavIcon />
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
                 {s.name}
+                {!token && info?.scanWarnings?.[s.id] && (
+                  <small className="scan-warning">{info.scanWarnings[s.id]}</small>
+                )}
               </span>
               <span className="nav-meta">{s.kind}</span>
               <button

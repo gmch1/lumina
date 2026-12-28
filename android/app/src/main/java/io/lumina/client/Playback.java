@@ -54,6 +54,8 @@ final class Playback extends Dialog implements Player.Listener {
         super(activity, android.R.style.Theme_Material_NoActionBar_Fullscreen);
         host = activity;
         preferences = host.getSharedPreferences("player",0);
+        rate = preferences.getFloat("speed",1f);
+        crop = preferences.getBoolean("crop",false);
         autoNext = preferences.getBoolean("autoNext",false);
         Window window = getWindow();
         window.setNavigationBarColor(0xff000000);
@@ -79,8 +81,14 @@ final class Playback extends Dialog implements Player.Listener {
             @Override protected void onMeasure(int w, int h) {
                 int width = MeasureSpec.getSize(w), height = MeasureSpec.getSize(h);
                 int scaledWidth = Math.round(height * aspect), scaledHeight = Math.round(width / aspect);
-                setMeasuredDimension(Math.round(zoom*(crop ? Math.max(width,scaledWidth) : Math.min(width,scaledWidth))),
-                        Math.round(zoom*(crop ? Math.max(height,scaledHeight) : Math.min(height,scaledHeight))));
+                // Keep surface allocation strictly bounded to viewport; apply crop and pinch zoom via View scale
+                // to avoid exceeding GL_MAX_TEXTURE_SIZE or causing GPU OOM.
+                setMeasuredDimension(Math.max(1, Math.min(width, scaledWidth)),
+                        Math.max(1, Math.min(height, scaledHeight)));
+            }
+            @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
+                super.onSizeChanged(w, h, ow, oh);
+                applyScale();
             }
         };
         stage.addView(surface,new FrameLayout.LayoutParams(FULL,FULL, Gravity.CENTER));
@@ -106,6 +114,8 @@ final class Playback extends Dialog implements Player.Listener {
         }));
         controls.addView(top,FULL,WRAP);
         fit = ui.icon(R.drawable.ic_fit,"铺满画面",() -> toggleCrop());
+        fit.setColorFilter(crop ? ACCENT : TEXT);
+        fit.setContentDescription(crop ? "适应画面" : "铺满画面");
         top.addView(fit);
         controls.addView(new View(host), fill());
         var transport = ui.stack(false);
@@ -137,7 +147,7 @@ final class Playback extends Dialog implements Player.Listener {
         clock = ui.label("",13,TEXT);
         clock.setPadding(ui.dp(10),0,0,0);
         row.addView(clock,flex());
-        speed = ui.button("1×",false,this::chooseSpeed);
+        speed = ui.button((rate==Math.floor(rate)?Integer.toString((int)rate):Float.toString(rate))+"×",false,this::chooseSpeed);
         speed.setBackgroundColor(0);
         row.addView(speed);
         mode = ui.button("",false,() -> {
@@ -257,7 +267,7 @@ final class Playback extends Dialog implements Player.Listener {
         var scale=new ScaleGestureDetector(host,new ScaleGestureDetector.SimpleOnScaleGestureListener(){
             @Override public boolean onScale(ScaleGestureDetector detector){
                 zoom=Math.max(1,Math.min(3,zoom*detector.getScaleFactor()));
-                surface.requestLayout();
+                applyScale();
                 return true;
             }
         });
@@ -267,24 +277,43 @@ final class Playback extends Dialog implements Player.Listener {
             scale.onTouchEvent(e);
             int action=e.getActionMasked();
             if(action==MotionEvent.ACTION_POINTER_DOWN){
+                multiTouch=true;
                 var cancel=MotionEvent.obtain(e);
                 cancel.setAction(MotionEvent.ACTION_CANCEL);
                 taps.onTouchEvent(cancel);
                 cancel.recycle();
                 swipeTarget=-1;
             }
-            if(e.getPointerCount()==1)taps.onTouchEvent(e);
+            if(!multiTouch && e.getPointerCount()==1)taps.onTouchEvent(e);
             if(action==MotionEvent.ACTION_CANCEL||action==MotionEvent.ACTION_UP){
+                multiTouch=false;
                 if(boosted&&player!=null)player.setPlaybackSpeed(rate);
                 boosted=false;
                 if(swipeTarget>=0&&action==MotionEvent.ACTION_UP&&player!=null)seekTo(swipeTarget);
                 swipeTarget=-1;
+                handler.removeCallbacks(clearHint);
                 handler.postDelayed(clearHint,600);
+                handler.removeCallbacks(hide);
                 if(controls.isShown() && player!=null && player.isPlaying())handler.postDelayed(hide,3500);
             }
             return true;
         });
         setContentView(stage);
+    }
+
+    private boolean multiTouch;
+    private int compatAudioIndex = -1;
+
+    private void applyScale() {
+        int sw = stage.getWidth(), sh = stage.getHeight();
+        int vw = surface.getWidth(), vh = surface.getHeight();
+        float cropScale = 1f;
+        if (crop && sw > 0 && sh > 0 && vw > 0 && vh > 0) {
+            cropScale = Math.max((float) sw / vw, (float) sh / vh);
+        }
+        float total = cropScale * zoom;
+        surface.setScaleX(total);
+        surface.setScaleY(total);
     }
 
     private View skipButton(int seconds) {
@@ -338,7 +367,7 @@ final class Playback extends Dialog implements Player.Listener {
             auto.setChecked(autoNext);
             auto.setOnCheckedChangeListener((v,value)->{
                 autoNext=value;
-                preferences.edit().putBoolean("autoNext",value).apply();
+                if (server == null || !server.privateSpace) preferences.edit().putBoolean("autoNext",value).apply();
             });
             options.addView(auto);
         }
@@ -356,6 +385,47 @@ final class Playback extends Dialog implements Player.Listener {
     @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void chooseAudio() {
         if (player==null) return;
+        var original=film;
+        if (compat && server != null) {
+            var currentServer = server;
+            host.io.execute(() -> {
+                try {
+                    var arr = currentServer.request("audio-tracks/" + original.id, null).getJSONArray("tracks");
+                    var names = new java.util.ArrayList<String>();
+                    var indices = new java.util.ArrayList<Integer>();
+                    var langs = new java.util.ArrayList<String>();
+                    for (int i = 0; i < arr.length(); i++) {
+                        var obj = arr.getJSONObject(i);
+                        names.add(obj.optString("label", "音轨 " + (i + 1)));
+                        indices.add(obj.optInt("index", i));
+                        langs.add(obj.optString("language", ""));
+                    }
+                    host.runOnUiThread(() -> {
+                        if (player == null || film != original || server != currentServer || !isShowing()) return;
+                        if (names.isEmpty()) { host.toast("未找到可用音轨"); return; }
+                        int sel = compatAudioIndex >= 0 ? indices.indexOf(compatAudioIndex) : 0;
+                        host.present(new AlertDialog.Builder(host).setTitle("兼容模式音轨")
+                                .setSingleChoiceItems(names.toArray(new String[0]), Math.max(0, sel), (d, i) -> {
+                                    if (player != null && film == original) {
+                                        compatAudioIndex = indices.get(i);
+                                        String lang = langs.get(i);
+                                        if (!lang.isEmpty() && !C.LANGUAGE_UNDETERMINED.equalsIgnoreCase(lang)
+                                                && !currentServer.privateSpace) {
+                                            preferences.edit().putString("audioLanguage", lang).apply();
+                                        }
+                                        load(position(), player.getPlayWhenReady());
+                                    }
+                                    d.dismiss();
+                                }).create());
+                    });
+                } catch (Exception e) {
+                    host.runOnUiThread(() -> {
+                        if (film == original && isShowing()) host.toast("音轨列表加载失败");
+                    });
+                }
+            });
+            return;
+        }
         var names=new java.util.ArrayList<String>();
         var tracks=new java.util.ArrayList<TrackSelectionOverride>();
         int selected=-1;
@@ -371,11 +441,20 @@ final class Playback extends Dialog implements Player.Listener {
             }
         }
         if(tracks.isEmpty()){host.toast("未找到可用音轨");return;}
-        var original=film;
-        host.present(new AlertDialog.Builder(host).setTitle(compat?"兼容模式音轨":"音轨")
+        host.present(new AlertDialog.Builder(host).setTitle("音轨")
                 .setSingleChoiceItems(names.toArray(new String[0]),selected,(d,i)->{
-                    if(player!=null && film==original)player.setTrackSelectionParameters(
-                            player.getTrackSelectionParameters().buildUpon().setOverrideForType(tracks.get(i)).build());
+                    if(player!=null && film==original) {
+                        var selectedTrack=tracks.get(i);
+                        var params=player.getTrackSelectionParameters().buildUpon().setOverrideForType(selectedTrack);
+                        String language=selectedTrack.mediaTrackGroup.getFormat(selectedTrack.trackIndices.get(0)).language;
+                        if (language!=null && !language.isEmpty()
+                                && !C.LANGUAGE_UNDETERMINED.equalsIgnoreCase(language)
+                                && (server==null || !server.privateSpace)) {
+                            preferences.edit().putString("audioLanguage",language).apply();
+                            params.setPreferredAudioLanguage(language);
+                        }
+                        player.setTrackSelectionParameters(params.build());
+                    }
                     d.dismiss();
                 }).create());
     }
@@ -383,6 +462,8 @@ final class Playback extends Dialog implements Player.Listener {
     private void switchTo(Server.Film next) {
         if(player==null || next==film || next.downloading || server!=host.server)return;
         save();
+        dragging = false;
+        compatAudioIndex = -1;
         captions.close();
         stage.removeView(captions.view);
         film=next;
@@ -406,6 +487,7 @@ final class Playback extends Dialog implements Player.Listener {
         host.present(new AlertDialog.Builder(host).setTitle("播放速度")
                 .setSingleChoiceItems(labels,selected,(dialog,i) -> {
                     rate = rates[i];
+                    if (server == null || !server.privateSpace) preferences.edit().putFloat("speed",rate).apply();
                     speed.setText(labels[i]);
                     if (player != null) player.setPlaybackSpeed(rate);
                     dialog.dismiss();
@@ -416,9 +498,10 @@ final class Playback extends Dialog implements Player.Listener {
     private void toggleCrop() {
         zoom=1;
         crop = !crop;
+        if (server == null || !server.privateSpace) preferences.edit().putBoolean("crop",crop).apply();
         fit.setColorFilter(crop ? ACCENT : TEXT);
         fit.setContentDescription(crop ? "适应画面" : "铺满画面");
-        surface.requestLayout();
+        applyScale();
         status.setText(crop ? "铺满屏幕 · 裁切边缘" : "适应屏幕 · 保留完整画面");
         handler.removeCallbacks(clearHint);
         handler.postDelayed(clearHint,1200);
@@ -478,6 +561,11 @@ final class Playback extends Dialog implements Player.Listener {
         player.setPlaybackSpeed(rate);
         player.setVolume(volume);
         if (savedTracks != null) player.setTrackSelectionParameters(savedTracks);
+        else if (server==null || !server.privateSpace) {
+            player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                    .setPreferredAudioLanguage(preferences.getString("audioLanguage",null))
+                    .setPreferredTextLanguage(preferences.getString("subtitleLanguage",null)).build());
+        }
         player.setAudioAttributes(AudioAttributes.DEFAULT,true);
         player.setHandleAudioBecomingNoisy(true);
         player.setVideoTextureView(surface);
@@ -493,7 +581,8 @@ final class Playback extends Dialog implements Player.Listener {
         ready = false;
         offset = compat ? ms : 0;
         mode.setText(compat ? "兼容" : "原画");
-        String path = compat ? "transcode/" + film.id + ".mp4?ss=" + ms / 1000.0 + "&q=1080p_6m&sid=" + sid
+        String audioParam = compatAudioIndex >= 0 ? "&audio=" + compatAudioIndex : "";
+        String path = compat ? "transcode/" + film.id + ".mp4?ss=" + ms / 1000.0 + "&q=1080p_6m&sid=" + sid + audioParam
                 : "direct/" + film.id + ".mp4";
         // Always use a progressive extractor, including for MKV and fragmented MP4.
         androidx.media3.datasource.DataSource.Factory factory = server == null
@@ -588,6 +677,8 @@ final class Playback extends Dialog implements Player.Listener {
     void suspend() {
         captions.dismissPicker();
         if (player == null) return;
+        dragging = false;
+        multiTouch = false;
         boosted=false;
         swipeTarget=-1;
         checkpoint = position();

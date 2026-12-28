@@ -18,6 +18,28 @@ final class LibraryPerformanceTests: XCTestCase {
         )
     }
 
+    func testFollowUpSkipsUnavailableEpisodesAndDoesNotLoop() {
+        let src = MediaSource(name: "Show", kind: .local)
+        var items = (1...3).map { make($0, source: src, kind: .episode) }
+        items[0].isWatched = true
+        items[0].lastPlayedAt = Date(timeIntervalSince1970: 1)
+        items[1].probeStatus = .downloading
+        var group = LibraryShelves(sources: [src], items: items).seriesGroups[0]
+        XCTAssertEqual(group.followUp?.episode.id, items[2].id)
+        group.episodes[2].isWatched = true
+        group.episodes[2].lastPlayedAt = Date(timeIntervalSince1970: 2)
+        XCTAssertNil(group.followUp)
+    }
+
+    func testSeriesFromDifferentSourcesStaySeparate() {
+        let sources = ["A", "B"].map { MediaSource(name: $0, kind: .local) }
+        let episodes = sources.map { make(1, source: $0, kind: .episode) }
+        let shelves = LibraryShelves(sources: sources, items: episodes)
+        let web = RemoteWebServer.NormalLibrarySnapshot(dataVersion: 1, sources: sources, items: episodes)
+        XCTAssertEqual(shelves.seriesGroups.map { $0.episodes.count }, [1, 1])
+        XCTAssertEqual(Set(web.mapSeries { $0.id }), Set(episodes.map { $0.seriesGroupID }))
+    }
+
     func testPatchesMatchStableFullRebuild() {
         let films = MediaSource(name: "Cinema", kind: .local)
         let photos = MediaSource(name: "Home", kind: .local, contentType: .homeMedia)

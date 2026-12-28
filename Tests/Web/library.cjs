@@ -152,7 +152,7 @@ async function checkSpaceSwitch(browser) {
   await page.goto('http://localhost/');
   await page.waitForSelector('#consoleBtn.busy');
   await page.locator('#privateKeyBtn').click();
-  await page.waitForSelector('#pinModal.open');
+  await page.waitForSelector('#pinModal .pin-key:not([disabled])');
   await page.keyboard.type('1234');
   await page.waitForSelector('[data-play-id="photo"]');
   const prior = polls.normal;

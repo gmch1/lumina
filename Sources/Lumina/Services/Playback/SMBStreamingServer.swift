@@ -152,8 +152,8 @@ final class SMBStreamingServer {
     private let nfsPoolMaxTotal = 8
     private let nfsPoolIdleTTL: TimeInterval = 20
 
-    /// RAM-only MKV/MP4 Head (256 KB) + Tail (2 MB) metadata edge cache with 5-min TTL & size validation.
-    /// Serves repeated MKV EBML headers / Cues seek tables and MP4 moov atoms in ~0.05ms with ZERO Wi-Fi roundtrips!
+    /// RAM-only metadata cache: 256 KiB head, 256 KiB SMB tail, 2 MiB NFS/WebDAV tail.
+    /// Repeat reads of cached headers and indexes need no NAS round trip.
     private final class FileEdgeCacheEntry {
         let fileSize: Int64
         let cachedAt: Date
@@ -421,6 +421,8 @@ final class SMBStreamingServer {
             key: key,
             isPrivate: isPrivate,
             totalSize: handle.fileSize,
+            // MP4/MKV duration probes often need just the last few KiB.
+            tailCapacity: Int64(Self.edgeHeadSize),
             requestedStart: requestedStart
         ) { off, len in
             try? handle.pread(offset: off, length: len)
@@ -431,6 +433,7 @@ final class SMBStreamingServer {
         key: String,
         isPrivate: Bool,
         totalSize: Int64,
+        tailCapacity: Int64 = SMBStreamingServer.edgeTailSize,
         requestedStart: Int64,
         readSlice: (UInt64, Int) -> Data?
     ) {
@@ -441,7 +444,7 @@ final class SMBStreamingServer {
         let existing = validEdgeEntryLocked(cache: cache, key: key, expectedFileSize: totalSize)
         let needHead = (requestedStart < Int64(Self.edgeHeadSize)) && (existing?.headData == nil)
         // Avoid double-reading small files (<= edgeHeadSize) into both headData and tailData!
-        let tailStart = max(Int64(Self.edgeHeadSize), totalSize - Self.edgeTailSize)
+        let tailStart = max(Int64(Self.edgeHeadSize), totalSize - tailCapacity)
         let needTail = (totalSize > Int64(Self.edgeHeadSize)) && (requestedStart >= tailStart) && (existing?.tailData == nil)
         edgeCacheLock.unlock()
 
@@ -1444,12 +1447,19 @@ final class SMBStreamingServer {
         var activeHandle = handle
         var allowStaleRetry = canRetryStaleHandle
 
-        // First chunk = 1 MB (1 single SMB2 READ PDU = ~4ms on 2.5G LAN, holds an entire 4K keyframe GOP!)
+        // A cached prefix has already supplied the first bytes. On a cold seek,
+        // return a small slice before increasing the sequential read window.
+        guard !cancelled.isSet else {
+            releaseSMBHandle(handle, key: poolKey, isPrivate: isPrivate, healthy: handle.isHealthy)
+            connection.cancel()
+            return
+        }
         let pipeline = ReadAheadPipeline(
             startOffset: startOffset,
             endInclusive: endInclusive,
-            firstChunkSize: isFirstChunk ? (1024 * 1024) : (4 * 1024 * 1024),
-            steadyChunkSize: 4 * 1024 * 1024,
+            firstChunkSize: isFirstChunk ? SMBReadWindow.initial : SMBReadWindow.remainder,
+            steadyChunkSize: SMBReadWindow.limit(slice: handle.maxReadSize),
+            adaptiveSMB: true,
             deliveryQueue: queue,
             readChunk: { offset, length in
                 do {
@@ -1458,7 +1468,7 @@ final class SMBStreamingServer {
                     return data
                 } catch {
                     activeHandle.close()
-                    if allowStaleRetry,
+                    if allowStaleRetry, !cancelled.isSet,
                        let fresh = try? SMBReadHandle(config: config, relativePath: relativePath),
                        let retried = try? fresh.pread(offset: offset, length: length) {
                         activeHandle = fresh
@@ -2644,14 +2654,39 @@ final class SMBStreamingServer {
 
 private typealias ManagedFlag = AtomicFlag
 
+/// Batch sizes for sequential SMB playback, independent of the per-PDU limit.
+/// Budget about 100 ms of NAS data per batch. Hysteresis avoids switching sizes
+/// on every read when bandwidth is close to a boundary.
+enum SMBReadWindow {
+    static let initial: UInt64 = 256 * 1024
+    static let remainder: UInt64 = 1024 * 1024 - initial
+
+    static func limit(slice: UInt32) -> UInt64 {
+        // Never require more than one window of eight negotiated READs.
+        min(8 * 1024 * 1024, max(initial, UInt64(slice) * 8))
+    }
+
+    static func next(size: UInt64, elapsedNS: UInt64, limit: UInt64) -> UInt64 {
+        if elapsedNS > 160_000_000 { return max(initial, size / 2) }
+        // Deliver exactly one MiB across the first two batches on fast links.
+        if elapsedNS <= 30_000_000 {
+            if size == initial { return min(limit, remainder) }
+            if size == remainder { return min(limit, 4 * 1024 * 1024) }
+            return min(limit, size * 4)
+        }
+        if elapsedNS <= 65_000_000 { return min(limit, size * 2) }
+        return size
+    }
+}
+
 /// Single-slot double-buffered read-ahead pipeline for high-throughput LAN streaming.
 /// - Exclusively runs all `readChunk` and `onRelease` calls on its private serial `ioQueue` so non-thread-safe
 ///   C handles (such as `libsmb2`'s `smb2_context`) are NEVER accessed concurrently or freed mid-read.
-/// - Overlaps NAS read of chunk N+1 (up to 4 MB) with TCP/Wi-Fi transmission of chunk N, strictly capped
+/// - Overlaps NAS read of chunk N+1 (up to 8 MiB) with TCP/Wi-Fi transmission of chunk N, strictly capped
 ///   at 1 buffered chunk in RAM per active stream.
 final class ReadAheadPipeline: @unchecked Sendable {
     private let endInclusive: UInt64
-    private let firstChunkSize: UInt64
+    private let adaptiveSMB: Bool
     private let steadyChunkSize: UInt64
     private let deliveryQueue: DispatchQueue
     private let ioQueue: DispatchQueue
@@ -2661,7 +2696,7 @@ final class ReadAheadPipeline: @unchecked Sendable {
 
     // Exclusively mutated on `ioQueue`
     private var currentOffset: UInt64
-    private var isFirstRead = true
+    private var nextReadSize: UInt64
     private var handleReleased = false
     private var handleHealthy = true
 
@@ -2685,6 +2720,7 @@ final class ReadAheadPipeline: @unchecked Sendable {
         endInclusive: UInt64,
         firstChunkSize: UInt64,
         steadyChunkSize: UInt64,
+        adaptiveSMB: Bool = false,
         deliveryQueue: DispatchQueue,
         readChunk: @escaping (UInt64, Int) throws -> Data,
         onCancel: (() -> Void)? = nil,
@@ -2692,8 +2728,9 @@ final class ReadAheadPipeline: @unchecked Sendable {
     ) {
         self.currentOffset = startOffset
         self.endInclusive = endInclusive
-        self.firstChunkSize = max(1, firstChunkSize)
+        self.adaptiveSMB = adaptiveSMB
         self.steadyChunkSize = max(1, steadyChunkSize)
+        self.nextReadSize = max(1, adaptiveSMB ? min(firstChunkSize, steadyChunkSize) : firstChunkSize)
         self.deliveryQueue = deliveryQueue
         self.ioQueue = DispatchQueue(label: "com.lumina.readahead.\(UUID().uuidString.prefix(6))", qos: .userInitiated)
         self.readChunk = readChunk
@@ -2783,9 +2820,9 @@ final class ReadAheadPipeline: @unchecked Sendable {
             return
         }
 
-        let targetSize = isFirstRead ? firstChunkSize : steadyChunkSize
+        let started = adaptiveSMB ? DispatchTime.now().uptimeNanoseconds : 0
         let remaining = endInclusive - currentOffset + 1
-        let toRead = Int(min(targetSize, remaining))
+        let toRead = Int(min(nextReadSize, remaining))
 
         let chunk: Data
         do {
@@ -2801,7 +2838,14 @@ final class ReadAheadPipeline: @unchecked Sendable {
             return
         }
 
-        isFirstRead = false
+        if adaptiveSMB {
+            let elapsed = DispatchTime.now().uptimeNanoseconds - started
+            nextReadSize = chunk.count == toRead
+                ? SMBReadWindow.next(size: nextReadSize, elapsedNS: elapsed, limit: steadyChunkSize)
+                : SMBReadWindow.initial
+        } else {
+            nextReadSize = steadyChunkSize
+        }
         currentOffset += UInt64(chunk.count)
         let reachedEndAfterChunk = currentOffset > endInclusive
 

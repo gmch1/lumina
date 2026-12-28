@@ -15,16 +15,19 @@ function parseAddress(raw) {
   if (!port || !url.hostname) throw Error('无法识别地址')
   const parts = decodeURIComponent(url.pathname).split('/').filter(Boolean)
   const shareOrExport = kind === 'smb' ? parts.shift() || '' : kind === 'nfs' ? '/' + parts.join('/') : ''
-  return {
+  const parsed = {
     kind,
     useTLS,
     host: url.hostname,
     port,
     shareOrExport,
     subpath: kind === 'nfs' ? '' : parts.join('/'),
-    username: decodeURIComponent(url.username),
-    password: decodeURIComponent(url.password),
   }
+  const user = decodeURIComponent(url.username)
+  const pass = decodeURIComponent(url.password)
+  if (user) parsed.username = user
+  if (pass) parsed.password = pass
+  return parsed
 }
 
 export default function SourceForm({ api, modal, close, busy, setBusy, reload, consoleState, toast }) {

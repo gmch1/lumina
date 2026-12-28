@@ -613,9 +613,12 @@ final class MPVPlayerController: ObservableObject {
         setOption("http-proxy", "")
         setOption("stream-lavf-o", "multiple_requests=0,reconnect=1,reconnect_delay_max=3")
 
-        // Subtitle & Audio defaults (restored from UserDefaults)
-        setOption("slang", "zh,chi,zho,chs,cht,sc,tc,en,eng")
-        setOption("alang", "zh,chi,zho,en,eng,ja,jpn")
+        // Subtitle & Audio defaults (restored from UserDefaults, filtering out invalid "und")
+        let defaults = UserDefaults.standard
+        let subLanguage = defaults.string(forKey: "lumina.player.subtitleLanguage").flatMap { $0.lowercased() == "und" ? nil : $0 }
+        let audioLanguage = defaults.string(forKey: "lumina.player.audioLanguage").flatMap { $0.lowercased() == "und" ? nil : $0 }
+        setOption("slang", [subLanguage, "zh,chi,zho,chs,cht,sc,tc,en,eng"].compactMap { $0 }.joined(separator: ","))
+        setOption("alang", [audioLanguage, "zh,chi,zho,en,eng,ja,jpn"].compactMap { $0 }.joined(separator: ","))
         setOption("sub-auto", "fuzzy")
         setOption("sub-font", "PingFang SC")
         setOption("sub-font-size", "\(subFontSize)")
@@ -797,6 +800,7 @@ final class MPVPlayerController: ObservableObject {
         onFallbackToCompatibleStream: ((Double) -> Void)? = nil,
         onSaveProgress: @escaping (Double, Double, Bool) -> Void
     ) {
+        let isNewItem = (itemId != nil && itemId != self.activeItemId)
         self.activeItemId = itemId
         self.progressSaveCallback = onSaveProgress
         self.transcodeFallbackCallback = onFallbackToCompatibleStream
@@ -836,7 +840,7 @@ final class MPVPlayerController: ObservableObject {
 
         if hasRenderContext {
             mpvQueue.async { [weak self] in
-                self?.loadMediaInternal(url: url, startPosition: seekAfterLoad, externalSubtitles: externalSubtitles)
+                self?.loadMediaInternal(url: url, startPosition: seekAfterLoad, externalSubtitles: externalSubtitles, resetTracks: isNewItem)
             }
         } else {
             renderLock.lock()
@@ -847,8 +851,13 @@ final class MPVPlayerController: ObservableObject {
         }
     }
 
-    private func loadMediaInternal(url: String, startPosition: Double, externalSubtitles: [URL]) {
+    private func loadMediaInternal(url: String, startPosition: Double, externalSubtitles: [URL], resetTracks: Bool = false) {
         guard activeMPVHandle() != nil else { return }
+        if resetTracks {
+            // Reset manual numeric track pins when transitioning to a new episode/item so saved alang/slang applies.
+            setProperty("aid", "auto")
+            setProperty("sid", "auto")
+        }
         pendingResumeAfterLoad = startPosition
         if isTranscodedStream {
             // Hard-cap rolling transcode RAM window: 384 MiB forward + 128 MiB backward = 512 MiB max
@@ -1039,6 +1048,19 @@ final class MPVPlayerController: ObservableObject {
             guard let mpv = self?.activeMPVHandle() else { return }
             var s = speed
             mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &s)
+        }
+    }
+
+    func updatePreferredLanguage(_ language: String, key: String) {
+        let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased() != "und" else { return }
+        mpvQueue.async { [weak self] in
+            guard let self else { return }
+            if key == "subtitle" {
+                self.setProperty("slang", "\(trimmed),zh,chi,zho,chs,cht,sc,tc,en,eng")
+            } else if key == "audio" {
+                self.setProperty("alang", "\(trimmed),zh,chi,zho,en,eng,ja,jpn")
+            }
         }
     }
 

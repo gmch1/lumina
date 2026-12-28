@@ -126,6 +126,19 @@ struct LocalThumbnailImage: View {
 
 /// Apple TV style 16:9 widescreen card for movies/videos/episodes.
 /// Single click plays immediately with zero double-tap lag; hover info button opens details.
+private struct SavedVideoActions: View {
+    let id: UUID
+    @ObservedObject private var saved = SavedVideos.shared
+    var body: some View {
+        ForEach(SavedVideos.labels, id: \.0) { entry in
+            let included = saved.lists[entry.0]?.contains(id.uuidString) == true
+            Button((included ? "移出" : "加入") + entry.1, systemImage: entry.0 == "favorites" ? "heart" : "clock") {
+                saved.set(id, list: entry.0, saved: !included)
+            }
+        }
+    }
+}
+
 struct MediaCardView: View {
     @EnvironmentObject private var library: LibraryManager
     let item: MediaItem
@@ -397,6 +410,9 @@ struct MediaCardView: View {
             if !library.isPrivateMode && item.mediaKind != .photo && !item.isIncompleteDownload {
                 Button("投屏…", systemImage: "airplayvideo") { showCast = true }
             }
+            if !library.isPrivateMode && item.mediaKind != .photo {
+                SavedVideoActions(id: item.id)
+            }
             Button("查看详情", systemImage: "info.circle", action: onInspect)
             if item.isInProgress || onToggleWatched != nil {
                 Divider()
@@ -486,19 +502,15 @@ struct SeriesCardView: View {
                     .foregroundStyle(.white.opacity(0.95))
                     .lineLimit(1)
 
-                HStack(spacing: 5) {
-                    if let year = series.year {
-                        Text(String(year))
-                    }
-                    if let secondary = series.secondaryTitle {
-                        Text("· \(secondary)")
-                    } else {
-                        Text("· 剧集")
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.55))
-                .lineLimit(1)
+                let metaParts: [String] = [
+                    series.episodes.first.flatMap { library.source(for: $0)?.name },
+                    series.year.map(String.init),
+                    series.secondaryTitle ?? "剧集"
+                ].compactMap { $0 }
+                Text(metaParts.joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1)
             }
             .padding(.horizontal, 2)
         }

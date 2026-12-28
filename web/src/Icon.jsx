@@ -46,11 +46,11 @@ export default function Icon({ name }) {
           <text
             x="12"
             y="15.5"
-            text-anchor="middle"
+            textAnchor="middle"
             fill="currentColor"
             stroke="none"
-            font-size="7.5"
-            font-weight="700"
+            fontSize="7.5"
+            fontWeight="700"
           >
             10
           </text>
@@ -71,11 +71,11 @@ export default function Icon({ name }) {
           <text
             x="12"
             y="15.5"
-            text-anchor="middle"
+            textAnchor="middle"
             fill="currentColor"
             stroke="none"
-            font-size="7.5"
-            font-weight="700"
+            fontSize="7.5"
+            fontWeight="700"
           >
             10
           </text>

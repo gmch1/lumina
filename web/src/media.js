@@ -37,12 +37,16 @@ export function itemSupportsRemux(item) {
   return !!(item.remuxable || (browserSupportsHEVCFor(item) && item.remuxableHEVC))
 }
 
-export function diagnostics(item, videoEl, q, forceH264Fallback, qualityLabel) {
+export function diagnostics(item, videoEl, q, forceH264Fallback, qualityLabel, customAudio = false) {
   if (!item) return null
 
   const allowHEVC = !forceH264Fallback && browserSupportsHEVCFor(item)
-  const useDirect = q === 'original' && !forceH264Fallback && itemSupportsDirectPlay(item)
-  const useRemux = !useDirect && q === 'original' && !forceH264Fallback && itemSupportsRemux(item)
+  const useDirect = !customAudio && q === 'original' && !forceH264Fallback && itemSupportsDirectPlay(item)
+  const useRemux =
+    !useDirect &&
+    q === 'original' &&
+    !forceH264Fallback &&
+    (itemSupportsRemux(item) || (customAudio && itemSupportsDirectPlay(item)))
   const vc = String(item.videoCodec || '').toUpperCase()
   const ac = String(item.audioCodec || '').toUpperCase()
   const hdr = String(item.hdrType || '').toUpperCase()

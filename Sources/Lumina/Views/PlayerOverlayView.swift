@@ -58,6 +58,14 @@ struct PlayerOverlayView: View {
     @State private var keyMonitor: Any?
     @State private var mouseMonitor: Any?
 
+    private func rememberLanguage(_ track: PlayerTrack, key: String) {
+        guard !library.isPrivateMode, let raw = track.lang?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.lowercased() != "und",
+              raw.range(of: "^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?$", options: .regularExpression) != nil else { return }
+        UserDefaults.standard.set(raw, forKey: "lumina.player.\(key)Language")
+        player.updatePreferredLanguage(raw, key: key)
+    }
+
     private let speeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     var body: some View {
@@ -160,6 +168,7 @@ struct PlayerOverlayView: View {
                         Menu("音轨") {
                             ForEach(player.audioTracks) { track in
                                 Button {
+                                    rememberLanguage(track, key: "audio")
                                     player.selectAudioTrack(track.id)
                                 } label: {
                                     HStack {
@@ -176,6 +185,7 @@ struct PlayerOverlayView: View {
                         if !player.subtitleTracks.isEmpty { Divider() }
                         ForEach(player.subtitleTracks) { track in
                             Button {
+                                rememberLanguage(track, key: "subtitle")
                                 player.selectSubtitleTrack(track.id)
                             } label: {
                                 HStack {
@@ -597,6 +607,7 @@ struct PlayerOverlayView: View {
                     ForEach(player.audioTracks) { track in
                         Button {
                             resetHUDHoverAndReveal()
+                            rememberLanguage(track, key: "audio")
                             player.selectAudioTrack(track.id)
                         } label: {
                             HStack {
@@ -634,6 +645,7 @@ struct PlayerOverlayView: View {
                 ForEach(player.subtitleTracks) { track in
                     Button {
                         resetHUDHoverAndReveal()
+                        rememberLanguage(track, key: "subtitle")
                         player.selectSubtitleTrack(track.id)
                     } label: {
                         HStack {

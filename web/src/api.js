@@ -62,7 +62,9 @@ export function useSession(token, expire) {
         try {
           const options = body === undefined ? { headers } : post(body, headers)
           const url = path === '/library' ? (token ? '/api/private/library' : '/api/library') : prefix + path
-          const data = await json(url, { ...options, signal: signal || lifetime, cache: 'no-store' })
+          const combinedSignal =
+            signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, lifetime]) : signal || lifetime
+          const data = await json(url, { ...options, signal: combinedSignal, cache: 'no-store' })
           lifetime.throwIfAborted()
           return data
         } catch (e) {
@@ -93,6 +95,11 @@ export function useSession(token, expire) {
               await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)))
             }
           }
+        }
+        if (keepalive) {
+          const result = send()
+          writes = Promise.allSettled([writes, result]).then(() => {})
+          return result
         }
         const result = writes.then(send)
         writes = result.catch(() => {})

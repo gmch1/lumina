@@ -2,24 +2,38 @@ package io.lumina.client;
 
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.os.Build;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.util.ArrayDeque;
 import java.util.LinkedHashMap;
-import java.net.Inet4Address;
 import java.util.function.Consumer;
 
 /** Discover only while the connection page is visible. Older Android versions
  * allow only one pending resolution per NsdManager. */
 @SuppressWarnings("deprecation")
 final class Nearby implements NsdManager.DiscoveryListener {
+    private static final class Queued {
+        final NsdServiceInfo service;
+        final int token;
+        Queued(NsdServiceInfo service, int token) { this.service = service; this.token = token; }
+    }
+    private static final class Entry {
+        final int token;
+        TextView row;
+        Entry(int token) { this.token = token; }
+    }
+
     private final MainActivity host;
     private final LinearLayout list;
     private final NsdManager manager;
     private final Consumer<String> choose;
-    private final ArrayDeque<NsdServiceInfo> queue = new ArrayDeque<>();
-    private final LinkedHashMap<String,TextView> devices = new LinkedHashMap<>();
+    private final ArrayDeque<Queued> queue = new ArrayDeque<>();
+    private final LinkedHashMap<String,Entry> devices = new LinkedHashMap<>();
     private boolean stopped, resolving;
+    private int seq;
 
     Nearby(MainActivity host, LinearLayout list, Consumer<String> choose) {
         this.host = host;
@@ -50,10 +64,10 @@ final class Nearby implements NsdManager.DiscoveryListener {
         host.runOnUiThread(() -> {
             if (stopped) return;
             String name = service.getServiceName();
-            queue.removeIf(s -> s.getServiceName().equals(name));
-            TextView row = devices.remove(name);
-            if (row != null) {
-                list.removeView(row);
+            queue.removeIf(q -> q.service.getServiceName().equals(name));
+            Entry entry = devices.remove(name);
+            if (entry != null && entry.row != null) {
+                list.removeView(entry.row);
                 if (list.getChildCount() == 1) list.removeAllViews();
             }
         });
@@ -62,17 +76,30 @@ final class Nearby implements NsdManager.DiscoveryListener {
     public void onServiceFound(NsdServiceInfo service) {
         host.runOnUiThread(() -> {
             if (stopped || devices.containsKey(service.getServiceName())) return;
-            devices.put(service.getServiceName(),null);
-            queue.add(service);
+            int token = ++seq;
+            devices.put(service.getServiceName(), new Entry(token));
+            queue.add(new Queued(service, token));
             resolveNext();
         });
+    }
+
+    private static Inet4Address pickSiteLocalIPv4(NsdServiceInfo info) {
+        if (info == null) return null;
+        if (Build.VERSION.SDK_INT >= 34) {
+            for (InetAddress addr : info.getHostAddresses()) {
+                if (addr instanceof Inet4Address ip && ip.isSiteLocalAddress()) return ip;
+            }
+        }
+        InetAddress hostAddr = info.getHost();
+        return (hostAddr instanceof Inet4Address ip && ip.isSiteLocalAddress()) ? ip : null;
     }
 
     private void resolveNext() {
         if (stopped || resolving || queue.isEmpty()) return;
         resolving = true;
         var current = queue.remove();
-        String name = current.getServiceName();
+        String name = current.service.getServiceName();
+        int token = current.token;
         NsdManager.ResolveListener listener = new NsdManager.ResolveListener() {
             public void onResolveFailed(NsdServiceInfo info,int code) { finish(null); }
             public void onServiceResolved(NsdServiceInfo info) { finish(info); }
@@ -80,23 +107,29 @@ final class Nearby implements NsdManager.DiscoveryListener {
                 host.runOnUiThread(() -> {
                     if (stopped) return;
                     resolving = false;
-                    if (devices.containsKey(name)) {
-                        devices.remove(name);
-                        if (info != null && info.getHost() instanceof Inet4Address ip && ip.isSiteLocalAddress()
-                                && info.getPort() >= 1024 && info.getPort() <= 65535) {
+                    Entry entry = devices.get(name);
+                    if (entry != null && entry.token == token) {
+                        if (entry.row != null) {
+                            list.removeView(entry.row);
+                            entry.row = null;
+                        }
+                        Inet4Address ip = pickSiteLocalIPv4(info);
+                        if (ip != null && info.getPort() >= 1024 && info.getPort() <= 65535) {
                             String address = ip.getHostAddress()+":"+info.getPort();
                             var button = host.ui.button(name+"  ·  "+address,false,()->choose.accept(address));
-                            devices.put(name,button);
+                            entry.row = button;
                             if (list.getChildCount() == 0)
                                 list.addView(host.ui.label("附近的 Mac",15,Ui.ACCENT),Ui.FULL,host.ui.dp(46));
                             list.addView(button, Ui.FULL, Ui.WRAP);
+                        } else {
+                            devices.remove(name);
                         }
                     }
                     resolveNext();
                 });
             }
         };
-        try { manager.resolveService(current,listener); }
-        catch (RuntimeException e) { listener.onResolveFailed(current,0); }
+        try { manager.resolveService(current.service,listener); }
+        catch (RuntimeException e) { listener.onResolveFailed(current.service,0); }
     }
 }

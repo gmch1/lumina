@@ -4,9 +4,7 @@ import { json, post, useKey } from './api'
 import SourceForm from './SourceForm'
 
 export function Pin({ close, unlock }) {
-  const [setup, setSetup] = useState(false),
-    [first, setFirst] = useState(''),
-    [digits, setDigits] = useState(''),
+  const [digits, setDigits] = useState(''),
     [busy, setBusy] = useState(true),
     [error, setError] = useState(''),
     [wait, setWait] = useState(0)
@@ -16,7 +14,7 @@ export function Pin({ close, unlock }) {
     const c = new AbortController()
     json('/api/private/status', { signal: c.signal })
       .then((s) => {
-        setSetup(!s.configured)
+        if (!s.configured) return setError('请先在 Mac 上设置隐私空间密码')
         setWait(s.cooldownSeconds || 0)
         setBusy(false)
       })
@@ -42,24 +40,14 @@ export function Pin({ close, unlock }) {
       return
     }
     setDigits('')
-    if (setup && !first) {
-      setFirst(value)
-      return
-    }
-    if (setup && first !== value) {
-      setFirst('')
-      setError('两次密码不同，请重试')
-      return
-    }
     setBusy(true)
     try {
-      const d = await json('/api/private/' + (setup ? 'setup' : 'unlock'), post({ pin: value }))
+      const d = await json('/api/private/unlock', post({ pin: value }))
       if (!d.token) throw Error('解锁失败')
       if (live.current) unlock(d.token)
       else fetch('/api/private/lock', post({}, { 'X-Lumina-Private-Token': d.token })).catch(() => {})
     } catch (e) {
       setWait(e.cooldown || 0)
-      setFirst('')
       setError(e.message)
       setBusy(false)
     }
@@ -81,8 +69,8 @@ export function Pin({ close, unlock }) {
         <button className="pin-close" onClick={close}>
           ✕
         </button>
-        <div className="pin-title">{setup ? '设置隐私空间密码' : '解锁隐私空间'}</div>
-        <div className="pin-sub">{first ? '再次输入密码' : '输入 4 位数字密码'}</div>
+        <div className="pin-title">解锁隐私空间</div>
+        <div className="pin-sub">输入 4 位数字密码</div>
         <div className="pin-dots">
           {[0, 1, 2, 3].map((i) => (
             <div key={i} className={'pin-box' + (i < digits.length ? ' filled' : '')} />
@@ -182,7 +170,7 @@ function Menu({ anchor, close, id, children }) {
 }
 
 export function Dialog(props) {
-  const { api, modal, open, close, reload, actions, toast, canCast, showCast, setPhoto } = props
+  const { api, lib, modal, open, close, reload, actions, toast, canCast, showCast, setPhoto } = props
   const { type, item, anchor } = modal
   const [items, setItems] = useState(modal.items)
   const mounted = useRef(false)
@@ -282,6 +270,24 @@ export function Dialog(props) {
         {button('cmPlayStartBtn', item.mediaKind === 'photo' ? '查看照片' : '从头播放', () =>
           actions.play(item, true),
         )}
+        {!api.token &&
+          item.mediaKind !== 'photo' &&
+          [
+            ['favorites', '收藏'],
+            ['later', '稍后观看'],
+          ].map(([list, name]) => {
+            const included = lib[list].some((f) => f.id === item.id)
+            return (
+              <button
+                key={list}
+                className="card-menu-item"
+                onClick={() => run(() => api.request('/saved', { item: item.id, list, saved: !included }))}
+              >
+                {included ? '移出' : '加入'}
+                {name}
+              </button>
+            )
+          })}
         {item.isInProgress && button('cmResetProgressBtn', '移出继续观看', reset)}
         {item.mediaKind !== 'photo' && button('cmToggleWatchedBtn', label, watched)}
         {canCast &&

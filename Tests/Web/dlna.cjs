@@ -36,7 +36,7 @@ async function check(browser, width, privateSpace) {
       if (request.action === 'stop') { active = ''; paused = false; }
       return route.fulfill({ json: {
         devices: [{ id: 'device', name: '客厅电视 <4K>', address: '192.168.1.45' }],
-        active, activeDeviceName: active ? '客厅电视 <4K>' : '', compatible, paused,
+        active, activeItem: active ? movie.id : '', recentDevice: 'device', activeDeviceName: active ? '客厅电视 <4K>' : '', compatible, paused,
         title: active ? '旅行' : '', duration: 600, position: request.action === 'seek' ? request.seconds : 0,
         sources: ['library']
       } });
@@ -56,8 +56,10 @@ async function check(browser, width, privateSpace) {
     const device = page.locator('#castDevices button');
     await device.waitFor();
     assert((await device.textContent()).includes('<4K>'));
+    assert((await device.textContent()).includes('上次使用'));
     await device.click();
     await page.locator('#castControls').waitFor();
+    assert.equal(await page.locator('#castTitle').count(),0);
     assert(await page.locator('#webCastPill').isVisible());
     await page.locator('[data-transport=pause]').click();
     await page.locator('[data-transport=play]').click();

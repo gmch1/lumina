@@ -66,6 +66,9 @@ public class ClientTest {
     @Test public void browsePlayAndSync() throws Exception {
         var inst = InstrumentationRegistry.getInstrumentation();
         var prefs = inst.getTargetContext().getSharedPreferences("connection",0);
+        var playbackPrefs = inst.getTargetContext().getSharedPreferences("player",0);
+        var previousPlayer = playbackPrefs.getAll();
+        playbackPrefs.edit().remove("speed").remove("crop").remove("subtitleLanguage").remove("audioLanguage").commit();
         String previous = prefs.getString("server",null);
         prefs.edit().remove("server").commit();
         String id = "AABBCCDD-0102-0304-0506-010203040506";
@@ -221,7 +224,15 @@ public class ClientTest {
                 onView(withText("继续观看")).perform(click());
                 onView(withText("Studio   /   1 部视频")).check(matches(isDisplayed()));
             }
-        } finally { prefs.edit().putString("server",previous).commit(); }
+        } finally {
+            prefs.edit().putString("server",previous).commit();
+            var restore = playbackPrefs.edit().remove("speed").remove("crop").remove("subtitleLanguage").remove("audioLanguage");
+            if (previousPlayer.containsKey("speed")) restore.putFloat("speed",(Float)previousPlayer.get("speed"));
+            if (previousPlayer.containsKey("crop")) restore.putBoolean("crop",(Boolean)previousPlayer.get("crop"));
+            if (previousPlayer.containsKey("subtitleLanguage")) restore.putString("subtitleLanguage",(String)previousPlayer.get("subtitleLanguage"));
+            if (previousPlayer.containsKey("audioLanguage")) restore.putString("audioLanguage",(String)previousPlayer.get("audioLanguage"));
+            restore.commit();
+        }
     }
 
     static androidx.test.espresso.ViewAction clickOnFirst() {

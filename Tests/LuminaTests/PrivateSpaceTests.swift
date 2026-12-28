@@ -133,6 +133,7 @@ final class PrivateSpaceTests: XCTestCase {
         try mgr.setupNewSpace(pin: "4826")
         let generation = try XCTUnwrap(mgr.currentSessionGeneration())
         let state = RemoteAPIStateStore()
+        state.syncConfig(allowWebPrivateAccess: true, activePort: 8096, lanAddresses: [])
         state.insertPrivateToken("first")
         state.insertPrivateToken("second")
         let db = try XCTUnwrap(state.resolvePrivateDatabase(privateGen: generation))
@@ -154,6 +155,7 @@ final class PrivateSpaceTests: XCTestCase {
         try mgr.setupNewSpace(pin: "4826")
         let gen = try XCTUnwrap(mgr.currentSessionGeneration())
         let state = RemoteAPIStateStore()
+        state.syncConfig(allowWebPrivateAccess: true, activePort: 8096, lanAddresses: [])
         state.insertPrivateToken("writer")
         let db = try XCTUnwrap(state.resolvePrivateDatabase(privateGen: gen))
         defer { db.close() }

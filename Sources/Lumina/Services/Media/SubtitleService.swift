@@ -166,10 +166,25 @@ enum SubtitleService {
         let expiresAt: Date
     }
 
+    struct CachedAudioTrack: Sendable {
+        let index: Int
+        let language: String
+        let label: String
+    }
+
+    private struct AudioTracksCacheEntry {
+        let tracks: [CachedAudioTrack]
+        let expiresAt: Date
+    }
+
     private static let cacheLock = NSLock()
     private static var diskSubtitleCache: [String: DiskSubtitleCacheEntry] = [:]
     private static var memorySubtitleCache: [String: MemorySubtitleCacheEntry] = [:]
     private static var embeddedPayloadCache: [String: EmbeddedPayloadCacheEntry] = [:]
+    private static var audioTracksCache: [String: AudioTracksCacheEntry] = [:]
+    private static var activePrivateProbeProcesses: [UUID: Process] = [:]
+    private static let audioProbeQueue = DispatchQueue(label: "com.lumina.audio.probe", qos: .utility, attributes: .concurrent)
+    private static let audioProbeLimit = DispatchSemaphore(value: 3)
     private static let subtitleCacheTTL: TimeInterval = 300
 
     static func purgePrivateCache() {
@@ -177,7 +192,11 @@ enum SubtitleService {
         diskSubtitleCache = diskSubtitleCache.filter { !$0.key.hasPrefix("prv:") }
         memorySubtitleCache = memorySubtitleCache.filter { !$0.key.hasPrefix("prv:") }
         embeddedPayloadCache = embeddedPayloadCache.filter { !$0.key.hasPrefix("prv:") }
+        audioTracksCache = audioTracksCache.filter { !$0.key.hasPrefix("prv:") }
+        let procs = Array(activePrivateProbeProcesses.values)
+        activePrivateProbeProcesses.removeAll()
         cacheLock.unlock()
+        for p in procs where p.isRunning { p.terminate() }
     }
 
     static func purgeItemCache(itemId: UUID) {
@@ -194,6 +213,8 @@ enum SubtitleService {
                 memorySubtitleCache.removeValue(forKey: key)
                 let embPrefix = key + ":s"
                 embeddedPayloadCache = embeddedPayloadCache.filter { !$0.key.hasPrefix(embPrefix) }
+                let audioPrefix = key + ":"
+                audioTracksCache = audioTracksCache.filter { !$0.key.hasPrefix(audioPrefix) }
             }
         }
     }
@@ -386,6 +407,109 @@ enum SubtitleService {
     private static let supportedEmbeddedTextCodecs: Set<String> = [
         "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "utf8"
     ]
+
+    static func discoverAudioTracksInMemory(
+        itemId: UUID,
+        fingerprint: String,
+        input: String,
+        isPrivate: Bool = false,
+        privateGen: UInt64? = nil
+    ) async -> [[String: Any]] {
+        if isPrivate, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            return []
+        }
+        let cacheKey = "\(isPrivate ? "prv" : "pub"):\(itemId.uuidString):\(fingerprint)"
+        let now = Date()
+        let cachedHit: [CachedAudioTrack]? = cacheLock.withLock {
+            guard let hit = audioTracksCache[cacheKey], hit.expiresAt > now else { return nil }
+            return hit.tracks
+        }
+        if let cachedHit {
+            if isPrivate, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                return []
+            }
+            return cachedHit.map { ["index": $0.index, "language": $0.language, "label": $0.label] }
+        }
+
+        // Run off Swift Concurrency's cooperative pool on a bounded GCD queue so slow NAS probes never starve HTTP routes.
+        let probed: [CachedAudioTrack] = await withCheckedContinuation { continuation in
+            audioProbeQueue.async {
+                audioProbeLimit.wait()
+                defer { audioProbeLimit.signal() }
+                if isPrivate, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                    continuation.resume(returning: [])
+                    return
+                }
+                let tracks = probeAudioTracks(input: input, isPrivate: isPrivate, privateGen: privateGen)
+                continuation.resume(returning: tracks)
+            }
+        }
+
+        if isPrivate, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            return []
+        }
+        if !probed.isEmpty {
+            let storeNow = Date()
+            cacheLock.withLock {
+                if audioTracksCache.count > 64 {
+                    audioTracksCache = audioTracksCache.filter { $0.value.expiresAt > storeNow }
+                }
+                audioTracksCache[cacheKey] = AudioTracksCacheEntry(
+                    tracks: probed,
+                    expiresAt: storeNow.addingTimeInterval(subtitleCacheTTL)
+                )
+            }
+            if isPrivate, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                purgePrivateCache()
+                return []
+            }
+        }
+        return probed.map { ["index": $0.index, "language": $0.language, "label": $0.label] }
+    }
+
+    static func audioTracks(input: String) -> [[String: Any]] {
+        probeAudioTracks(input: input, isPrivate: false, privateGen: nil)
+            .map { ["index": $0.index, "language": $0.language, "label": $0.label] }
+    }
+
+    private static func probeAudioTracks(input: String, isPrivate: Bool, privateGen: UInt64?) -> [CachedAudioTrack] {
+        var args = [
+            "-v", "error",
+            "-probesize", "1000000",
+            "-analyzeduration", "1000000",
+            "-select_streams", "a",
+            "-show_entries", "stream=codec_name:stream_tags=language,title",
+            "-of", "json"
+        ]
+        if input.hasPrefix("http://") { args += ["-multiple_requests", "0"] }
+        args.append(input)
+        guard let data = runBoundedProcess(executable: FFmpegLocator.ffprobePath, arguments: args,
+                                           timeout: 6, maxBytes: 512 * 1024,
+                                           trackPrivate: isPrivate, privateGen: privateGen),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let streams = json["streams"] as? [[String: Any]] else { return [] }
+        return streams.prefix(64).enumerated().map { index, stream in
+            var rawLang = ""
+            var rawTitle = ""
+            if let tags = stream["tags"] as? [String: Any] {
+                for (k, v) in tags {
+                    let lk = k.lowercased()
+                    if lk == "language", let s = v as? String {
+                        rawLang = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else if lk == "title", let s = v as? String {
+                        rawTitle = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+            }
+            let cleanRawLang = rawLang.lowercased() == "und" ? "" : rawLang
+            let normalizedLang = normalizeLangHint(language: cleanRawLang, title: rawTitle) ?? cleanRawLang.lowercased()
+            let finalLang = normalizedLang == "und" ? "" : normalizedLang
+            let codec = (stream["codec_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let parts = [rawTitle, cleanRawLang, codec].filter { !$0.isEmpty && $0.lowercased() != "und" }
+            let label = (["音轨 \(index + 1)"] + parts).joined(separator: " · ")
+            return CachedAudioTrack(index: index, language: finalLang, label: label)
+        }
+    }
 
     private static func probeEmbeddedTextSubtitles(inputSource: String) -> [CachedMemorySubtitle] {
         var args: [String] = [
@@ -596,8 +720,13 @@ enum SubtitleService {
         executable: String,
         arguments: [String],
         timeout: TimeInterval,
-        maxBytes: Int
+        maxBytes: Int,
+        trackPrivate: Bool = false,
+        privateGen: UInt64? = nil
     ) -> Data? {
+        if trackPrivate, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+            return nil
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -610,11 +739,27 @@ enum SubtitleService {
         let sem = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in sem.signal() }
 
+        let procId = UUID()
         do {
             try process.run()
         } catch {
             process.terminationHandler = nil
             return nil
+        }
+        if trackPrivate {
+            cacheLock.lock()
+            activePrivateProbeProcesses[procId] = process
+            cacheLock.unlock()
+            if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
+                if process.isRunning { process.terminate() }
+            }
+        }
+        defer {
+            if trackPrivate {
+                cacheLock.lock()
+                activePrivateProbeProcesses.removeValue(forKey: procId)
+                cacheLock.unlock()
+            }
         }
 
         let overflow = AtomicFlag()

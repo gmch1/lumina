@@ -86,11 +86,14 @@ export function useSubtitles({ api, item, video, sid, direct, offset, revision }
         if (c.signal.aborted) return
         const tracks = data.subtitles || []
         setList(tracks)
-        let off = false
+        let off = false,
+          language = 'zh'
         try {
+          if (!api.token) language = localStorage.getItem('lumina.web.subLang') || 'zh'
           off = localStorage.getItem('lumina.web.subOff') === '1'
         } catch {}
-        if (tracks.length && !off) setSelected((tracks.find((t) => t.language === 'zh') || tracks[0]).index)
+        if (tracks.length && !off)
+          setSelected((tracks.find((t) => t.language === language) || tracks[0]).index)
       })
       .catch(() => {})
     return () => c.abort()
@@ -162,6 +165,8 @@ export function useSubtitles({ api, item, video, sid, direct, offset, revision }
     change(index) {
       setSelected(index)
       try {
+        const language = list.find((t) => t.index === index)?.language
+        if (language && language !== 'und' && !api.token) localStorage.setItem('lumina.web.subLang', language)
         localStorage.setItem('lumina.web.subOff', index < 0 ? '1' : '0')
       } catch {}
     },

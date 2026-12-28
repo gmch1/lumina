@@ -538,7 +538,7 @@ struct SettingsSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Picker("设置类别", selection: $taskCenter.autoScanInterval) {
+                    Picker("定时自动检测媒体库", selection: $taskCenter.autoScanInterval) {
                         ForEach(AutoScanInterval.allCases) { opt in
                             Text(opt.label).tag(opt)
                         }

@@ -191,6 +191,9 @@ function ResumeBanner({ item, actions }) {
 
 export const shelves = [
   ['continueWatching', '继续观看'],
+  ['upcoming', '继续追剧'],
+  ['later', '稍后观看'],
+  ['favorites', '收藏'],
   ['sources', '媒体库'],
   ['series', '剧集'],
   ['movies', '电影'],

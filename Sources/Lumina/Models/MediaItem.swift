@@ -61,6 +61,11 @@ struct MediaItem: Identifiable, Hashable, Codable {
     var lastPlayedAt: Date?
     var addedAt: Date
 
+    var seriesGroupID: String {
+        let name = seriesKey ?? seriesName?.lowercased() ?? title.lowercased()
+        return sourceId.uuidString + ":" + name
+    }
+
     var isIncompleteDownload: Bool {
         probeStatus == .downloading || isTempDownloadFile
     }

@@ -41,7 +41,10 @@ export default function Timeline({ api, item, time, duration, buffered, seek, ke
           headers: api.headers,
           signal: c.signal,
         })
-        if (!res.ok) return
+        if (!res.ok) {
+          if (!c.signal.aborted) setLoaded(true)
+          return
+        }
         const blob = await res.blob()
         if (c.signal.aborted) return
         const url = URL.createObjectURL(blob)
@@ -53,7 +56,7 @@ export default function Timeline({ api, item, time, duration, buffered, seek, ke
         }
         setSrc(url)
       } catch {
-        /* Preview is optional and may be cancelled during a drag. */
+        if (!c.signal.aborted) setLoaded(true)
       }
     }, 70)
     return () => {
@@ -90,6 +93,7 @@ export default function Timeline({ api, item, time, duration, buffered, seek, ke
       aria-valuenow={time}
       tabIndex={0}
       onPointerDown={(e) => {
+        if (!e.isPrimary || e.button !== 0) return
         dragging.current = true
         e.currentTarget.setPointerCapture(e.pointerId)
         keep(true)
@@ -109,6 +113,7 @@ export default function Timeline({ api, item, time, duration, buffered, seek, ke
         if (!dragging.current) point(null)
       }}
       onPointerCancel={end}
+      onLostPointerCapture={end}
     >
       <div className="seekbar-bg">
         <div className="seekbar-buf" style={{ width: pct(buffered) }} />

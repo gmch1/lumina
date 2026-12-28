@@ -68,20 +68,7 @@ struct LibraryShelves {
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
 
         let episodes = cinema.filter { $0.mediaKind == .episode }
-        let grouped = Dictionary(grouping: episodes) { item in
-            item.seriesKey ?? item.seriesName?.lowercased() ?? item.title.lowercased()
-        }
-        let sortedSeries: [SeriesGroup] = grouped.compactMap { key, eps -> SeriesGroup? in
-            guard let first = eps.first else { return nil }
-            let sortedEps = eps.sorted {
-                ($0.seasonNumber ?? 1, $0.episodeNumber ?? 0, $0.fileName) <
-                ($1.seasonNumber ?? 1, $1.episodeNumber ?? 0, $1.fileName)
-            }
-            let title = eps.compactMap(\.seriesName).first ?? first.title
-            let secondary = eps.compactMap(\.secondaryTitle).first
-            let year = eps.compactMap(\.year).first
-            return SeriesGroup(id: key, title: title, secondaryTitle: secondary, year: year, episodes: sortedEps)
-        }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        let sortedSeries = SeriesGroup.grouped(episodes)
 
         let hero: MediaItem?
         if let cw = sortedCW.first(where: { !$0.isIncompleteDownload }) {

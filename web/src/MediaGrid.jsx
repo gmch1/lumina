@@ -43,6 +43,7 @@ export default function MediaGrid({ items, actions, children }) {
     ? list.filter((i) => selection.get(i.id) === i.fingerprint && selection.has(i.id))
     : []
   const videos = chosen.filter((i) => i.mediaKind !== 'photo')
+  if (selection && selection.size > 0 && chosen.length === 0) setSelection(null)
   function toggle(i) {
     if (busy) return
     const copy = new Map(selection)

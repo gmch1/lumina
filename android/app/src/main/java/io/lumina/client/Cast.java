@@ -24,11 +24,11 @@ final class Cast {
         var scroll = new ScrollView(host);
         list = host.ui.stack(true);
         compat = new CheckBox(host);
-        compat.setText("兼容模式（黑屏或无声时勾选）");
+        compat.setText("兼容模式");
         int pad = host.ui.dp(16);
-        list.setPadding(pad,pad,pad,pad);
+        list.setPadding(pad,pad/2,pad,pad/2);
         scroll.addView(list);
-        dialog = new AlertDialog.Builder(host).setTitle("投屏").setView(scroll)
+        dialog = new AlertDialog.Builder(host).setTitle(item==null?"投屏遥控器":"投屏").setView(scroll)
                 .setNegativeButton("关闭",null).create();
     }
 
@@ -46,6 +46,7 @@ final class Cast {
         handler.removeCallbacksAndMessages(null);
         boolean silent = "list".equals(action);
         if (!silent) {
+            lastLayout = null;
             list.removeAllViews();
             list.addView(host.ui.label("refresh".equals(action) ? "正在搜索设备…" : "正在连接…",15,DIM));
         }
@@ -79,6 +80,7 @@ final class Cast {
             } catch (Exception e) {
                 host.runOnUiThread(() -> {
                     if (seq != requestSeq || !dialog.isShowing()) return;
+                    lastLayout = null;
                     list.removeAllViews();
                     String msg = e instanceof Server.Failure && e.getMessage() != null && !e.getMessage().isEmpty()
                             ? e.getMessage()
@@ -99,17 +101,39 @@ final class Cast {
     }
 
     private void refresh() { list.addView(host.ui.button("重新搜索",false,() -> send("refresh","")), rowParams()); }
+    private void heading(String title) {
+        var text = host.ui.label(title,14,ACCENT);
+        text.setPadding(0,host.ui.dp(12),0,host.ui.dp(6));
+        list.addView(text,FULL,WRAP);
+    }
+
+    private SeekBar progress;
+    private String lastLayout;
+
     private void render(JSONObject data) {
+        int position = data.optInt("position");
+        data.remove("position");
+        String layout = data.toString();
+        if (layout.equals(lastLayout)) {
+            if (progress != null) progress.setProgress(position);
+            return;
+        }
+        lastLayout = layout;
+        progress = null;
         list.removeAllViews();
         String active = data.optString("active");
         if (!active.isEmpty()) {
-            list.addView(host.ui.label(data.optString("activeDeviceName") + " · " + data.optString("title"),16,TEXT));
+            heading((data.optBoolean("paused") ? "已暂停" : "播放中")+"  ·  "+data.optString("activeDeviceName"));
+            var title = host.ui.label(data.optString("title"),19,TEXT);
+            title.setMaxLines(2);
+            list.addView(title,FULL,WRAP);
             int duration = data.optInt("duration");
             if (duration > 0) {
                 SeekBar slider = new SeekBar(host);
                 slider.setContentDescription("投屏进度");
                 slider.setMax(duration);
-                slider.setProgress(data.optInt("position"));
+                progress = slider;
+                slider.setProgress(position);
                 var clock = host.ui.label("",14,DIM);
                 slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                     public void onStartTrackingTouch(SeekBar bar) {requestSeq++;handler.removeCallbacksAndMessages(null);}
@@ -133,16 +157,22 @@ final class Cast {
                 }),rowParams());
             }
             boolean paused = data.optBoolean("paused");
-            list.addView(host.ui.button(paused ? "继续" : "暂停",true,
-                    () -> send(paused ? "play" : "pause",active)), rowParams());
-            list.addView(host.ui.button("停止投屏",false,() -> send("stop",active)), rowParams());
+            var controls = host.ui.stack(false);
+            var primary = new LinearLayout.LayoutParams(0,WRAP,1);
+            primary.setMarginEnd(host.ui.dp(10));
+            controls.addView(host.ui.button(paused ? "继续" : "暂停",true,
+                    () -> send(paused ? "play" : "pause",active)),primary);
+            controls.addView(host.ui.button("停止投屏",false,() -> send("stop",active)),new LinearLayout.LayoutParams(0,WRAP,1));
+            list.addView(controls,rowParams());
         }
         if(item==null){
             if(active.isEmpty())list.addView(host.ui.label("当前没有投屏，请从影片发起",15,DIM));
             list.addView(host.ui.button("刷新状态",false,()->send("list","")),rowParams());
             return;
         }
-        list.addView(compat);
+        heading(active.isEmpty()?"选择设备":"切换设备");
+        if (active.isEmpty() || !item.id.equals(data.optString("activeItem")))
+            list.addView(host.ui.label(item.title,15,TEXT),FULL,WRAP);
         JSONArray sharedSources = data.optJSONArray("sources");
         boolean unshared = false;
         if (sharedSources != null && !item.sourceId.isEmpty()) {
@@ -162,9 +192,25 @@ final class Cast {
             list.addView(empty, rowParams());
         } else for (int i = 0; i < devices.length(); i++) {
             var device = devices.optJSONObject(i);
-            if (device != null) list.addView(host.ui.button(device.optString("name"),false,
-                    () -> send("cast",device.optString("id"))), rowParams());
+            if (device == null) continue;
+            String id=device.optString("id");
+            var row=host.ui.stack(false);
+            boolean playing=id.equals(active);
+            row.setBackground(host.ui.box(playing?0xff153833:PANEL,14));
+            var name=host.ui.button(device.optString("name"),false,()->send("cast",id));
+            name.setGravity(android.view.Gravity.START|android.view.Gravity.CENTER_VERTICAL);
+            name.setBackgroundColor(0);
+            row.addView(name,flex());
+            var tag=host.ui.label(playing?"投屏中":id.equals(data.optString("recentDevice"))?"上次使用":"投屏  ›",13,ACCENT);
+            tag.setPadding(0,0,host.ui.dp(14),0);
+            row.addView(tag);
+            row.setOnClickListener(v->name.performClick());
+            list.addView(row,rowParams());
         }
         refresh();
+        if (!unshared && devices != null && devices.length()>0) {
+            list.addView(compat,rowParams());
+            list.addView(host.ui.label("黑屏或没有声音时，开启后重新投屏",13,DIM));
+        }
     }
 }

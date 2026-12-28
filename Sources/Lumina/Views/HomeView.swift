@@ -3,6 +3,7 @@ import SwiftUI
 struct HomeView: View {
     @EnvironmentObject private var library: LibraryManager
 
+    @ObservedObject private var saved = SavedVideos.shared
     let onAddSource: () -> Void
     let onOpenSource: (MediaSource) -> Void
     let onPlay: (MediaItem, Bool) -> Void
@@ -27,6 +28,21 @@ struct HomeView: View {
                     let remaining = queue.filter { $0.id != resumeID }
                     if !remaining.isEmpty {
                         horizontalMediaShelf(title: "继续观看", items: remaining)
+                    }
+
+                    let upcoming = library.seriesGroups.compactMap { $0.followUp }.sorted { $0.date > $1.date }
+                    if !upcoming.isEmpty {
+                        horizontalMediaShelf(title: "继续追剧", items: upcoming.map { $0.episode })
+                    }
+                    if !library.isPrivateMode {
+                        ForEach(SavedVideos.labels, id: \.0) { entry in
+                            let items = (saved.lists[entry.0] ?? []).compactMap { raw in
+                                UUID(uuidString: raw).flatMap { library.item(id: $0) }
+                            }
+                            if !items.isEmpty {
+                                horizontalMediaShelf(title: entry.1, items: items)
+                            }
+                        }
                     }
 
                     if library.sources.count == 1, let source = library.sources.first {

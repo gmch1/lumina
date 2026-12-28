@@ -36,7 +36,8 @@ final class Privacy {
                     if (ticket != generation || host.server != current) return;
                     int seconds = status.optInt("cooldownSeconds");
                     if (seconds > 0) host.toast("请等待 " + seconds + " 秒再试");
-                    else prompt(current, !status.optBoolean("configured",true));
+                    else if (!status.optBoolean("configured",true)) host.toast("请先在 Mac 上设置隐私空间密码");
+                    else prompt(current);
                 });
             } catch (Exception e) {
                 host.runOnUiThread(() -> {
@@ -46,36 +47,34 @@ final class Privacy {
         });
     }
 
-    private void prompt(Server current, boolean setup) {
+    private void prompt(Server current) {
         var fields = host.ui.stack(true);
         int pad = host.ui.dp(20);
         fields.setPadding(pad,pad,pad,pad);
-        EditText pin = field("4 位数字密码"), confirm = field("再次输入密码");
+        EditText pin = field("4 位数字密码");
         fields.addView(pin);
-        if (setup) fields.addView(confirm);
         AlertDialog dialog = new AlertDialog.Builder(host)
-                .setTitle(setup ? "设置隐私空间密码" : "解锁隐私空间")
+                .setTitle("解锁隐私空间")
                 .setMessage(current.base + "\n密码和媒体通过明文 HTTP 传输，请确认地址并只在可信网络使用。")
-                .setView(fields).setPositiveButton(setup ? "设置并进入" : "解锁",null)
+                .setView(fields).setPositiveButton("解锁",null)
                 .setNegativeButton("取消",null).create();
         dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         if (!host.present(dialog)) return;
         var submit = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
         submit.setOnClickListener(v -> {
             String value = pin.getText().toString();
-            if (!value.matches("[0-9]{4}") || setup && !value.contentEquals(confirm.getText())) {
-                host.toast("请输入 4 位数字，设置时两次输入须一致");
+            if (!value.matches("[0-9]{4}")) {
+                host.toast("请输入 4 位数字");
                 return;
             }
             pin.setText("");
-            confirm.setText("");
             submit.setEnabled(false);
             submit.setText("正在连接…");
             int ticket = ++generation;
             host.io.execute(() -> {
                 Server session = null;
                 try {
-                    session = current.unlock(value,setup);
+                    session = current.unlock(value);
                     Server next = session;
                     host.runOnUiThread(() -> {
                         if (ticket != generation || current != host.server || !dialog.isShowing()) next.close();

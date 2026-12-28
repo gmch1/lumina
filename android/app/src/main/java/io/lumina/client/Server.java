@@ -75,9 +75,9 @@ final class Server {
         }).build();
     }
 
-    Server unlock(String pin, boolean setup) throws IOException, JSONException {
+    Server unlock(String pin) throws IOException, JSONException {
         if (privateSpace) throw new IOException("已解锁");
-        String token = request(setup ? "private/setup" : "private/unlock",
+        String token = request("private/unlock",
                 new JSONObject().put("pin", pin)).getString("token");
         if (token.isEmpty()) throw new IOException("会话无效");
         Server session = new Server(base, token);
@@ -121,7 +121,9 @@ final class Server {
         final long size;
         long duration, position;
         java.io.File local;
-        boolean watched;
+        boolean watched, favorite, later;
+        int favoriteRank = Integer.MAX_VALUE, laterRank = Integer.MAX_VALUE;
+        double lastPlayed;
         Film(JSONObject obj) throws JSONException {
             id = obj.getString("id");
             if (!ID.matcher(id).matches()) throw new JSONException("无效的媒体编号");
@@ -144,6 +146,7 @@ final class Server {
             details = photo ? cardInfo : (cardInfo + "  " + obj.optString("formattedDuration")).trim();
             duration = (long)(obj.optDouble("duration", 0) * 1000);
             position = obj.optBoolean("isInProgress") ? (long)(obj.optDouble("playbackPosition", 0) * 1000) : 0;
+            lastPlayed = obj.optDouble("lastPlayedAt",0);
             watched = obj.optBoolean("isWatched");
             downloading = obj.optBoolean("isDownloading");
             needsFix = obj.optBoolean("needsTimelineFix");
@@ -153,6 +156,7 @@ final class Server {
 
     String name;
     boolean canCast, canUnlock;
+    JSONObject scanWarnings;
     JSONArray sources = new JSONArray();
     final List<Film> films = new ArrayList<>();
     final List<Film> resume = new ArrayList<>();
@@ -168,6 +172,17 @@ final class Server {
             var obj = all.getJSONObject(i);
             Film item = new Film(obj);
             byId.put(item.id, item);
+        }
+        var saved = info == null ? null : info.optJSONObject("saved");
+        if (saved != null) for (String key : Arrays.asList("favorites","later")) {
+            var ids = saved.optJSONArray(key);
+            if (ids == null) continue;
+            for (int i=0;i<ids.length();i++) {
+                var film = byId.get(ids.optString(i));
+                if (film == null) continue;
+                if (key.equals("favorites")) { film.favorite=true; film.favoriteRank=i; }
+                else { film.later=true; film.laterRank=i; }
+            }
         }
         // Keep editions on different shares separate, even when their show IDs match.
         Map<String,List<Film>> shows = new HashMap<>();
@@ -197,6 +212,7 @@ final class Server {
         return () -> {
             if (info != null) {
                 name = info.optString("hostName","Mac");
+                scanWarnings = info.optJSONObject("scanWarnings");
                 canCast = info.optBoolean("castEnabled");
                 canUnlock = info.optBoolean("webPrivateEnabled");
             }
@@ -226,6 +242,10 @@ final class Server {
         }
     }
 
+    synchronized void afterWrites(Runnable action) {
+        if (!closed) writes.execute(action);
+    }
+
     synchronized void updateHistory(Film film,String action, java.util.function.Consumer<Boolean> done) {
         if (closed) { done.accept(false); return; }
         writes.execute(() -> {
@@ -239,6 +259,7 @@ final class Server {
     synchronized void save(Film film, long ms, Runnable failure) {
         if (closed) return;
         long duration = film.duration;
+        film.lastPlayed = System.currentTimeMillis()/1000.0;
         film.watched = duration > 10000 && ms >= duration * .94;
         film.position = film.watched ? 0 : ms;
         resume.remove(film);

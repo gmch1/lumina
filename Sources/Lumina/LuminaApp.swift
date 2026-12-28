@@ -2,6 +2,11 @@ import SwiftUI
 import AppKit
 import Darwin
 
+extension Notification.Name {
+    static let luminaOpenSettings = Notification.Name("com.lumina.openSettings")
+    static let luminaLibraryWindowClosing = Notification.Name("com.lumina.libraryWindowClosing")
+}
+
 @main
 struct LuminaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -27,6 +32,12 @@ struct LuminaApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .appSettings) {
+                Button("设置…") {
+                    NotificationCenter.default.post(name: .luminaOpenSettings, object: nil)
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
         }
         MenuBarExtra("Lumina", systemImage: "play.tv", isInserted: .constant(keepServing && (webEnabled || dlnaEnabled))) {
             ServiceStatus()
@@ -73,6 +84,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         let keepServing = UserDefaults.standard.object(forKey: "lumina.keepServing") as? Bool ?? true
         guard keepServing && (RemoteWebServer.shared.isEnabledPreference || DLNAHost.shared.enabled) else { return true }
+        // Synchronously flush progress & tear down active MPV playback BEFORE hiding or locking Private Space
+        ActivePlayerRegistry.shared.shutdownAllForTermination()
+        NotificationCenter.default.post(name: .luminaLibraryWindowClosing, object: nil)
         if library?.isPrivateMode == true { library?.exitPrivateMode() }
         return false
     }

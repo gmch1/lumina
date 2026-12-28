@@ -131,7 +131,7 @@ public class SpaceTest {
 
     @Test public void lockWaitsForBriefFinalProgress() throws Exception {
         var normal = new Server(prefs.getString("server",""));
-        var session = normal.unlock("1234",false);
+        var session = normal.unlock("1234");
         try {
             var item = new Server.Film(new org.json.JSONObject().put("id",id)
                     .put("mediaKind","movie").put("fingerprint","a"));
@@ -158,7 +158,7 @@ public class SpaceTest {
 
     private void checkLockDeadline(boolean stallPrivate) throws Exception {
         var normal = new Server(prefs.getString("server",""));
-        var session = normal.unlock("1234",false);
+        var session = normal.unlock("1234");
         try {
             var item = new Server.Film(new org.json.JSONObject().put("id",id)
                     .put("mediaKind","movie").put("fingerprint","a"));

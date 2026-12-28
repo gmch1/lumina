@@ -472,6 +472,9 @@ final class LibraryManager: ObservableObject {
             }
             throw error
         }
+        if !database.isPrivate && scan != nil {
+            BackgroundTaskCenter.shared.recordScan(saved, error: nil)
+        }
         if previous?.hasSameLocation(as: source) == false {
             RemoteWebServer.shared.retireSource(source.id, itemIDs: retiredIDs, isPrivate: database.isPrivate)
         } else {
@@ -891,6 +894,7 @@ final class LibraryManager: ObservableObject {
                 // Rebuild once after a multi-source refresh, even if a later source fails.
                 queuedReload = cancellation
             }
+            if !capturedPrivate { center.recordScan(source, error: nil) }
             let unit = source.contentType == .homeMedia ? "个文件" : "个视频"
             let summary = "共索引 \(scannedItems.items.count) \(unit)" + scannedItems.summarySuffix
             center.finishTask(id: taskId, isPrivate: capturedPrivate, status: .completed, detail: summary)
@@ -901,6 +905,7 @@ final class LibraryManager: ObservableObject {
                               detail: cancelled ? "已取消" : error.localizedDescription)
             guard revision == spaceRevision else { return }
             statusBanner = nil
+            if !cancelled && !capturedPrivate { center.recordScan(source, error: error) }
             if !cancelled { errorBanner = "扫描「\(source.name)」失败：\(error.localizedDescription)" }
         }
     }
@@ -1462,8 +1467,8 @@ final class LibraryManager: ObservableObject {
     }
 
     func nextEpisode(after item: MediaItem) -> MediaItem? {
-        guard item.mediaKind == .episode, let key = item.seriesKey,
-              let group = seriesGroups.first(where: { $0.id == key }) else {
+        guard item.mediaKind == .episode,
+              let group = seriesGroups.first(where: { $0.id == item.seriesGroupID }) else {
             return nil
         }
         let ordered = group.episodes
@@ -1488,6 +1493,45 @@ final class LibraryManager: ObservableObject {
                     activeSecurityScopedURLs[src.id] = url
                 }
             }
+        }
+    }
+}
+
+/// Normal-space lists contain stable item IDs only. All clients use the Mac's lists.
+@MainActor
+final class SavedVideos: ObservableObject {
+    static let shared = SavedVideos()
+    static let labels = [("favorites", "收藏"), ("later", "稍后观看")]
+    @Published private(set) var lists: [String: [String]]
+
+    private init() {
+        lists = UserDefaults.standard.dictionary(forKey: "lumina.savedVideos") as? [String: [String]] ?? [:]
+    }
+
+    func set(_ id: UUID, list: String, saved: Bool) {
+        guard Self.labels.contains(where: { $0.0 == list }) else { return }
+        var ids = lists[list] ?? []
+        ids.removeAll { $0 == id.uuidString }
+        if saved { ids.insert(id.uuidString, at: 0) }
+        lists[list] = ids
+        UserDefaults.standard.set(lists, forKey: "lumina.savedVideos")
+    }
+
+    func remove(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let removedStrings = Set(ids.map(\.uuidString))
+        var changed = false
+        var updated = lists
+        for (k, arr) in lists {
+            let filtered = arr.filter { !removedStrings.contains($0) }
+            if filtered.count != arr.count {
+                updated[k] = filtered
+                changed = true
+            }
+        }
+        if changed {
+            lists = updated
+            UserDefaults.standard.set(lists, forKey: "lumina.savedVideos")
         }
     }
 }

@@ -34,6 +34,7 @@ public final class MainActivity extends Activity {
         if (started && server == null && devices != null && nearby == null) {
             nearby = new Nearby(this, devices, address -> {
                 connectionAddress.setText(address);
+                connectionMessage.setText("正在连接…");
                 connect(address,connectionMessage);
             });
             nearby.start();
@@ -81,6 +82,9 @@ public final class MainActivity extends Activity {
     private static final String[] SORTS = {"最近添加","名称","时长","未看优先"};
     private Playback playback;
     private int layout = -1;
+    private boolean tallLayout;
+    private LinearLayout warningSlot;
+    private int tabScrollX;
 
     private int windowMode() {
         int width = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
@@ -95,13 +99,34 @@ public final class MainActivity extends Activity {
         root.setBackgroundColor(BG);
         getWindow().setNavigationBarColor(BG);
         root.setOnApplyWindowInsetsListener((v, insets) -> {
-            v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            if (Build.VERSION.SDK_INT >= 30) {
+                var pad = insets.getInsets(android.view.WindowInsets.Type.systemBars()
+                        | android.view.WindowInsets.Type.displayCutout());
+                v.setPadding(pad.left, pad.top, pad.right, pad.bottom);
+            } else if (Build.VERSION.SDK_INT >= 28) {
+                var cut = insets.getDisplayCutout();
+                v.setPadding(Math.max(insets.getSystemWindowInsetLeft(), cut == null ? 0 : cut.getSafeInsetLeft()),
+                        Math.max(insets.getSystemWindowInsetTop(), cut == null ? 0 : cut.getSafeInsetTop()),
+                        Math.max(insets.getSystemWindowInsetRight(), cut == null ? 0 : cut.getSafeInsetRight()),
+                        Math.max(insets.getSystemWindowInsetBottom(), cut == null ? 0 : cut.getSafeInsetBottom()));
+            } else {
+                v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            }
             return insets;
         });
         root.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
-            if (server != null && playback == null && windowMode() != layout) v.post(() -> {
+            if (server == null || playback != null) return;
+            int nextMode = windowMode();
+            boolean nextTall = root.getHeight() >= ui.dp(660);
+            if (nextMode != layout) v.post(() -> {
                 if (server != null && playback == null && !isDestroyed() && windowMode() != layout) render(windowMode());
+            });
+            else if (nextTall != tallLayout) v.post(() -> {
+                if (server != null && playback == null && !isDestroyed() && grid != null && windowMode() == layout) {
+                    tallLayout = root.getHeight() >= ui.dp(660);
+                    filter(false);
+                }
             });
         });
         setContentView(root);
@@ -127,6 +152,7 @@ public final class MainActivity extends Activity {
         details = null;
         nav = null;
         resumeSlot = null;
+        warningSlot = null;
         count = null;
         root.removeAllViews();
         ScrollView scroll = new ScrollView(this);
@@ -308,6 +334,13 @@ public final class MainActivity extends Activity {
     void refresh() {
         int token = ++attempt;
         Server current = server;
+        current.afterWrites(() -> runOnUiThread(() -> {
+            if (token != attempt || server != current || !started) return;
+            loadLibrary(token, current);
+        }));
+    }
+
+    private void loadLibrary(int token, Server current) {
         io.execute(() -> {
             try {
                 Runnable install = current.load();
@@ -370,6 +403,8 @@ public final class MainActivity extends Activity {
         }));
         header.addView(ui.icon(R.drawable.ic_more,"更多",this::menu));
         body.addView(header,FULL,ui.dp(66));
+        warningSlot = ui.stack(true);
+        body.addView(warningSlot,FULL,WRAP);
         EditText search = ui.input("搜索标题、剧集或媒体库");
         var glass = getDrawable(R.drawable.ic_search).mutate();
         glass.setTint(DIM);
@@ -390,6 +425,8 @@ public final class MainActivity extends Activity {
             var tabs = new HorizontalScrollView(this);
             tabs.setHorizontalScrollBarEnabled(false);
             tabs.addView(nav);
+            tabs.setOnScrollChangeListener((v, sx, sy, osx, osy) -> tabScrollX = sx);
+            tabs.post(() -> tabs.scrollTo(tabScrollX, 0));
             body.addView(tabs,FULL,WRAP);
         }
         resumeSlot = ui.stack(true);
@@ -444,9 +481,14 @@ public final class MainActivity extends Activity {
         grid.setAdapter(new Covers());
         grid.setOnItemClickListener((parent,v,i,id) -> {
             selected = visible.get(i);
-            if (grouped(selected)) Episodes.show(this,selected,this::play);
-            else if (details == null) play(selected);
-            else { showSelection(); ((Covers)grid.getAdapter()).notifyDataSetChanged(); }
+            if (details != null) {
+                showSelection();
+                ((Covers)grid.getAdapter()).notifyDataSetChanged();
+            } else if (grouped(selected)) {
+                Episodes.show(this,selected,this::play);
+            } else {
+                play(selected);
+            }
         });
         grid.setOnItemLongClickListener((parent,v,i,id) -> {
             if (grouped(visible.get(i))) Episodes.show(this,visible.get(i),this::play);
@@ -464,12 +506,18 @@ public final class MainActivity extends Activity {
         if (film.photo) { play(film); return; }
         List<String> options = new ArrayList<>(Arrays.asList("播放","从头播放"));
         if (server.canCast) options.add("投屏");
+        if (!server.privateSpace) {
+            options.add(film.favorite ? "移出收藏" : "加入收藏");
+            options.add(film.later ? "移出稍后观看" : "加入稍后观看");
+        }
         if (!server.privateSpace) options.add("下载原画");
         options.add(film.watched ? "标为未看" : "标为已看");
         if (film.position > 0) options.add("重置进度");
         present(new AlertDialog.Builder(this).setTitle(film.title)
                 .setItems(options.toArray(new String[0]),(d,which) -> {
                     switch (options.get(which)) {
+                        case "加入收藏","移出收藏" -> saveToList(film,"favorites",!film.favorite);
+                        case "加入稍后观看","移出稍后观看" -> saveToList(film,"later",!film.later);
                         case "投屏" -> new Cast(this,film,film.position,()->{}).show();
                         case "下载原画" -> offline.save(film);
                         case "标为已看","标为未看" -> updateHistory(film,"watched");
@@ -477,6 +525,19 @@ public final class MainActivity extends Activity {
                         default -> play(film, which == 1 ? 0 : film.position);
                     }
                 }).create());
+    }
+
+    private void saveToList(Film film, String key, boolean saved) {
+        Server current = server;
+        if (current.privateSpace) return;
+        current.afterWrites(() -> {
+            try {
+                current.request("saved",new org.json.JSONObject().put("item",film.id).put("list",key).put("saved",saved));
+                runOnUiThread(() -> { if (server==current && started) refresh(); });
+            } catch (Exception error) {
+                runOnUiThread(() -> { if (server==current && started) toast("列表更新失败，请检查 Mac 连接和版本"); });
+            }
+        });
     }
 
     private void updateHistory(Film film,String action) {
@@ -492,8 +553,9 @@ public final class MainActivity extends Activity {
         nav.removeAllViews();
         int pad = ui.dp(8);
         nav.setPadding(layout>0 ? pad : 0,layout>0 ? ui.dp(32) : ui.dp(10),0,0);
-        String[] titles = {"全部","继续观看","电影","剧集","家庭视频","照片"};
+        String[] titles = {"全部","继续观看","电影","剧集","家庭视频","照片","继续追剧","收藏","稍后观看"};
         for (int i = 0; i < titles.length; i++) {
+            if (i >= 7 && server.privateSpace) break;
             int index = i;
             var params = new LinearLayout.LayoutParams(layout > 0 ? FULL : WRAP, WRAP);
             params.setMargins(0,0,pad,layout > 0 ? pad : 0);
@@ -549,6 +611,21 @@ public final class MainActivity extends Activity {
         }
         String key = query.trim().toLowerCase(Locale.ROOT);
         visible.clear();
+        Set<Film> upcoming = new HashSet<>();
+        if (category == 6 || category == 0) {
+            for (Film first : server.films) {
+                if (first.episodes.isEmpty() || first.episodes.get(0) != first) continue;
+                Film latest = Collections.max(first.episodes, Comparator.comparingDouble(ep -> ep.lastPlayed));
+                if (!latest.watched || latest.lastPlayed <= 0) continue;
+                for (int i=first.episodes.indexOf(latest)+1; i<first.episodes.size(); i++) {
+                    Film next = first.episodes.get(i);
+                    if (!next.downloading && !next.watched && next.position == 0) {
+                        upcoming.add(next);
+                        break;
+                    }
+                }
+            }
+        }
         for (Film f : category == 1 ? server.resume : server.films) {
             if (!sourceId.isEmpty() && !sourceId.equals(f.sourceId)) continue;
             if (grouped(f) && f.episodes.get(0) != f) continue;
@@ -557,20 +634,50 @@ public final class MainActivity extends Activity {
                 case 3 -> f.kind.equals("episode");
                 case 4 -> f.kind.equals("video");
                 case 5 -> f.photo;
+                case 6 -> upcoming.contains(f);
+                case 7 -> f.favorite;
+                case 8 -> f.later;
                 default -> true;
             };
             if (include && f.keywords.contains(key)) visible.add(f);
         }
+        if (warningSlot != null) {
+            warningSlot.removeAllViews();
+            if (!server.privateSpace && server.scanWarnings != null) {
+                for (int i=0; i<server.sources.length(); i++) {
+                    var source=server.sources.optJSONObject(i);
+                    if (source==null) continue;
+                    String id=source.optString("id");
+                    if (!sourceId.isEmpty() && !sourceId.equals(id)) continue;
+                    String warning=server.scanWarnings.optString(id);
+                    if (warning.isEmpty()) continue;
+                    var notice=ui.label(source.optString("name")+" · "+warning,13,0xffffcb89);
+                    notice.setMaxLines(2);
+                    notice.setPadding(0,0,0,ui.dp(8));
+                    notice.setOnClickListener(v -> new Sources(this).show());
+                    warningSlot.addView(notice,FULL,WRAP);
+                    break;
+                }
+            }
+        }
         switch (sort) {
-            case 1 -> visible.sort(Comparator.comparing(f -> f.title,String.CASE_INSENSITIVE_ORDER));
+            case 0 -> {
+                if (category == 6) visible.sort(Comparator.comparingDouble((Film f) ->
+                        f.episodes.stream().mapToDouble(e -> e.lastPlayed).max().orElse(f.lastPlayed)).reversed());
+                else if (category == 7) visible.sort(Comparator.comparingInt(f -> f.favoriteRank));
+                else if (category == 8) visible.sort(Comparator.comparingInt(f -> f.laterRank));
+            }
+            case 1 -> visible.sort(Comparator.comparing(f -> grouped(f) ? Episodes.name(f) : f.title,String.CASE_INSENSITIVE_ORDER));
             case 2 -> visible.sort(Comparator.comparingLong((Film f) -> f.duration).reversed());
             case 3 -> visible.sort(Comparator.comparing(f -> f.watched));
         }
+        tallLayout = root.getHeight() >= ui.dp(660);
         resumeSlot.removeAllViews();
         int resultCount = visible.size();
-        if (layout != 2 && sourceId.isEmpty() && key.isEmpty() && category == 0 && !server.resume.isEmpty()
-                && root.getHeight() >= ui.dp(660)) {
+        if (layout != 2 && sourceId.isEmpty() && key.isEmpty() && category == 0 && tallLayout) {
             var film = server.resume.stream().filter(f -> !f.downloading).findFirst().orElse(null);
+            if (film == null && !upcoming.isEmpty()) film = Collections.max(upcoming,
+                    Comparator.comparingDouble(ep -> ep.episodes.stream().mapToDouble(e -> e.lastPlayed).max().orElse(0)));
             if (film != null) {
                 showResume(film);
                 if (!grouped(film)) visible.remove(film);
@@ -578,7 +685,7 @@ public final class MainActivity extends Activity {
         }
         if (!visible.contains(selected)) selected = visible.isEmpty() ? null : visible.get(0);
         boolean photos = category == 5 || visible.stream().anyMatch(f -> f.photo);
-        String summary = resultCount == 0 ? (photos ? "暂无匹配的照片" : "暂无匹配的视频")
+        String summary = resultCount == 0 ? (category==6 ? "暂无待追剧集" : category==7 ? "暂无收藏" : category==8 ? "暂无稍后观看的影片" : photos ? "暂无匹配的照片" : "暂无匹配的视频")
                 : resultCount + (photos ? " 项媒体" : " 部视频");
         count.setText(location + "   /   " + summary);
         ((Covers)grid.getAdapter()).notifyDataSetChanged();
@@ -600,7 +707,7 @@ public final class MainActivity extends Activity {
         var info = ui.stack(true);
         info.setPadding(ui.dp(12),0,0,0);
         String remaining = film.duration > film.position ? "还剩 " + time(film.duration-film.position) : "已看 " + time(film.position);
-        info.addView(ui.label("上次播放  ·  "+remaining,12,ACCENT));
+        info.addView(ui.label(film.position==0 ? "继续追剧" : "上次播放  ·  "+remaining,12,ACCENT));
         info.addView(ui.label(film.title,16,TEXT),FULL,ui.dp(32));
         card.addView(info,flex());
         var arrow = ui.icon(R.drawable.ic_play,"继续播放",() -> play(film));
@@ -648,7 +755,11 @@ public final class MainActivity extends Activity {
         };
         if (f.position > 0) addSecondary.accept("从头播放", () -> play(f,0));
         if (server.canCast) addSecondary.accept("投屏", () -> new Cast(this,f,f.position,()->{}).show());
-        if (!server.privateSpace) addSecondary.accept("下载原画", () -> offline.save(f));
+        if (!server.privateSpace) {
+            addSecondary.accept(f.favorite ? "移出收藏" : "加入收藏", () -> saveToList(f,"favorites",!f.favorite));
+            addSecondary.accept(f.later ? "移出稍后观看" : "加入稍后观看", () -> saveToList(f,"later",!f.later));
+            addSecondary.accept("下载原画", () -> offline.save(f));
+        }
         addSecondary.accept(f.watched ? "标为未看" : "标为已看", () -> updateHistory(f,"watched"));
         if (f.position > 0) addSecondary.accept("重置进度", () -> updateHistory(f,"reset-progress"));
     }

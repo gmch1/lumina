@@ -239,12 +239,15 @@ final class RemoteWebServerTests: XCTestCase {
 
         let server = RemoteWebServer.shared
         let prevSleepPref = server.preventSystemSleep
+        let prevWebPrivatePref = server.allowWebPrivateAccess
         server.preventSystemSleep = true
+        server.allowWebPrivateAccess = true
         let testPort: UInt16 = 18096
         server.start(port: testPort)
         defer {
             server.stop()
             server.preventSystemSleep = prevSleepPref
+            server.allowWebPrivateAccess = prevWebPrivatePref
         }
 
         // Wait briefly for NWListener .ready
@@ -487,6 +490,58 @@ final class RemoteWebServerTests: XCTestCase {
         let brokenHEVC = makeItem(fileName: "Broken.mp4", codec: "HEVC", audio: "AAC", needsFix: true)
         XCTAssertFalse(RemoteWebServer.isBrowserDirectPlayable(item: brokenHEVC, supportsHEVC: true))
         XCTAssertFalse(RemoteWebServer.isBrowserVideoRemuxable(item: brokenHEVC, supportsHEVC: true))
+    }
+
+    func testSMBReadWindowRampsUpAndBacksOff() {
+        let mib: UInt64 = 1024 * 1024
+        let limit = SMBReadWindow.limit(slice: 1_048_576)
+        XCTAssertEqual(limit, 8 * mib)
+        XCTAssertEqual(SMBReadWindow.limit(slice: 65_536), 512 * 1024)
+        var size = SMBReadWindow.initial
+        XCTAssertEqual(size, mib / 4)
+        size = SMBReadWindow.next(size: size, elapsedNS: 4_000_000, limit: limit)
+        XCTAssertEqual(size + SMBReadWindow.initial, mib)
+        for (ms, expected) in [(15, 4), (55, 8), (100, 8), (180, 4), (95, 4)] {
+            size = SMBReadWindow.next(size: size, elapsedNS: UInt64(ms) * 1_000_000, limit: limit)
+            XCTAssertEqual(size, UInt64(expected) * mib)
+        }
+    }
+
+    func testSMBReadAheadClampsRangeAndRecoversFromShortRead() {
+        let start: UInt64 = 5_000_000_000
+        let length = 1_600_003
+        let end = start + UInt64(length) - 1
+        let done = expectation(description: "Read range")
+        let releases = AtomicCounter()
+        var cursor = start
+        var received = 0
+        let pipeline = ReadAheadPipeline(
+            startOffset: start, endInclusive: end,
+            firstChunkSize: SMBReadWindow.initial, steadyChunkSize: 8 * 1024 * 1024,
+            adaptiveSMB: true, deliveryQueue: .main,
+            readChunk: { offset, size in
+                XCTAssertEqual(offset, cursor)
+                XCTAssertLessThanOrEqual(offset + UInt64(size) - 1, end)
+                if offset == start || offset == start + 17 { XCTAssertEqual(size, 256 * 1024) }
+                let count = offset == start ? 17 : size
+                cursor += UInt64(count)
+                return Data(repeating: 1, count: count)
+            }, onRelease: { healthy in
+                XCTAssertTrue(healthy)
+                releases.increment()
+            })
+        func pull() {
+            pipeline.nextChunk { chunk in
+                guard let chunk else { done.fulfill(); return }
+                received += chunk.count
+                pull()
+            }
+        }
+        pull()
+        wait(for: [done], timeout: 3)
+        XCTAssertTrue(pipeline.didFinishCleanly)
+        XCTAssertEqual(received, length)
+        XCTAssertEqual(releases.value, 1)
     }
 
     func testReadAheadPipelineOrderingAndThreadSafeSingleReleaseOnCancel() {

@@ -31,7 +31,7 @@ function startPosition(item, start) {
 
 export default function Player(props) {
   const [auto, setAuto] = useState(() => read('autoNext', '0') === '1')
-  const [crop, setCrop] = useState(false)
+  const [crop, setCrop] = useState(() => read('crop', '0') === '1')
   return (
     <div className="player-overlay open" id="playerOverlay">
       <Session key={props.playing.item.id} {...props} {...{ auto, setAuto, crop, setCrop }} />
@@ -58,12 +58,13 @@ function Session({
     [sid] = useState(tabId)
   const [stream, setStream] = useState(() => ({
     from: startPosition(item, start),
+    audioIndex: -1,
     quality: 'original',
     fallback: false,
     revision: 0,
   }))
   const { from, quality, fallback, revision } = stream
-  const direct = quality === 'original' && !fallback && itemSupportsDirectPlay(item)
+  const direct = stream.audioIndex < 0 && quality === 'original' && !fallback && itemSupportsDirectPlay(item)
   const offset = direct ? 0 : from
   const [status, setStatus] = useState('loading'),
     [paused, pause] = useState(true)
@@ -82,12 +83,55 @@ function Session({
   const timers = useRef({}),
     pending = useRef(null),
     touch = useRef({}),
-    hold = useRef(false)
-  const position = () => offset + (video.current?.currentTime || 0)
+    hold = useRef(false),
+    appliedFrom = useRef(false)
+  const position = () =>
+    direct && !appliedFrom.current ? from : offset + (video.current?.currentTime || 0)
   const duration =
     item.duration > 1 ? item.duration : Number.isFinite(video.current?.duration) ? video.current.duration : 0
   const subtitles = useSubtitles({ api, item, video, sid, direct, offset, revision })
   const [panel, setPanel] = useState(false)
+  const [audioTracks, setAudioTracks] = useState(null)
+  const [audioFailed, setAudioFailed] = useState(false)
+  const [wantAudio, setWantAudio] = useState(() => Boolean(!api.token && read('audioLanguage', '')))
+  const preferredAudio = useRef(api.token ? '' : read('audioLanguage', ''))
+  const currentPos = useEvent(() => pending.current ?? position())
+  useLayoutEffect(() => {
+    if (panel && (audioTracks === null || audioFailed)) {
+      setAudioFailed(false)
+      setWantAudio(true)
+    }
+  }, [panel, audioTracks, audioFailed])
+  useLayoutEffect(() => {
+    if (!wantAudio || audioTracks !== null) return
+    const controller = new AbortController()
+    api
+      .request('/audio-tracks/' + item.id, undefined, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return
+        const tracks = data.tracks || []
+        setAudioTracks(tracks)
+        setAudioFailed(false)
+        const pref = preferredAudio.current.toLowerCase()
+        const normLang = (l) => {
+          const s = String(l || '').toLowerCase()
+          if (['chi', 'zho', 'zh', 'chs', 'cht'].includes(s)) return 'zh'
+          if (['eng', 'en'].includes(s)) return 'en'
+          if (['jpn', 'ja'].includes(s)) return 'ja'
+          if (['kor', 'ko'].includes(s)) return 'ko'
+          return s
+        }
+        const match = pref && tracks.find((t) => t.language && normLang(t.language) === normLang(pref))
+        if (match && match.index > 0) restart(currentPos(), { audioIndex: match.index })
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setAudioFailed(true)
+          setWantAudio(false)
+        }
+      })
+    return () => controller.abort()
+  }, [api, item.id, wantAudio, audioTracks])
   const gesture = useRef()
   const episodes = useMemo(
     () => lib.series.find((s) => s.id === item.seriesKey)?.episodes || [],
@@ -149,12 +193,15 @@ function Session({
       q.set('ss', from.toFixed(1))
       q.set('q', fallback && quality === 'original' ? 'auto' : quality)
       q.set('sid', sid)
+      if (stream.audioIndex >= 0) q.set('audio', stream.audioIndex)
       if (!fallback && browserSupportsHEVCFor(item)) q.set('hevc', '1')
     }
     if (api.token) q.set('pt', api.token)
+    appliedFrom.current = false
     const loaded = () => {
       if (direct && from > 0.5)
         v.currentTime = Number.isFinite(v.duration) ? Math.min(from, Math.max(0, v.duration - 1)) : from
+      appliedFrom.current = true
     }
     v.addEventListener('loadedmetadata', loaded, { once: true })
     setStatus('loading')
@@ -357,8 +404,16 @@ function Session({
     after('tap', toggle, 250)
   }
   const diag = useMemo(
-    () => diagnostics(item, stats || menu ? video.current : null, quality, fallback, qualities[quality]),
-    [item, quality, fallback, stats, menu, stats ? Math.floor(time) : 0],
+    () =>
+      diagnostics(
+        item,
+        stats || menu ? video.current : null,
+        quality,
+        fallback,
+        qualities[quality],
+        stream.audioIndex >= 0,
+      ),
+    [item, quality, fallback, stream.audioIndex, stats, menu, stats ? Math.floor(time) : 0],
   )
   const rows =
     stats || menu
@@ -420,11 +475,13 @@ function Session({
         playsInline
         crossOrigin="anonymous"
         onPlaying={() => {
+          appliedFrom.current = true
           setStatus('')
           setBackdrop('')
           pause(false)
           reveal()
         }}
+        onCanPlay={() => setStatus((s) => (s === 'loading' ? '' : s))}
         onPause={() => {
           pause(true)
           update()
@@ -434,11 +491,12 @@ function Session({
         onTimeUpdate={hud || paused || stats ? update : undefined}
         onProgress={hud || paused || stats ? update : undefined}
         onSeeked={() => {
+          setStatus((s) => (s === 'loading' ? '' : s))
           update()
           subtitles.seeked()
           report()
         }}
-        onWaiting={() => setStatus('loading')}
+        onWaiting={() => setStatus((s) => (s ? s : 'loading'))}
         onEnded={() => {
           report()
           if (auto && next) chooseEpisode(next)
@@ -641,7 +699,38 @@ function Session({
             <h2>播放设置</h2>
             <button onClick={() => setPanel(false)}>关闭</button>
           </div>
-          <button aria-pressed={crop} onClick={() => setCrop(!crop)}>
+          <label>
+            音轨
+            <select
+              id="audioSelect"
+              className="hud-select"
+              value={stream.audioIndex}
+              disabled={!audioTracks?.length}
+              onChange={(e) => {
+                const audioIndex = Number(e.target.value)
+                const language = audioTracks.find((t) => t.index === audioIndex)?.language
+                if (!api.token) preference('audioLanguage', language && language !== 'und' ? language : '')
+                restart(position(), { audioIndex })
+              }}
+            >
+              <option value="-1">
+                {audioTracks === null ? (audioFailed ? '读取失败，请重开设置重试' : '正在读取…') : audioTracks.length ? '默认音轨' : '没有可选音轨'}
+              </option>
+              {audioTracks?.map((t) => (
+                <option key={t.index} value={t.index}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {stream.audioIndex >= 0 && <p>所选音轨由 Mac 转换后播放</p>}
+          <button
+            aria-pressed={crop}
+            onClick={() => {
+              preference('crop', crop ? '0' : '1')
+              setCrop(!crop)
+            }}
+          >
             {crop ? '恢复完整画面' : '铺满屏幕（裁切边缘）'}
           </button>
           {subtitles.selected >= 0 && (

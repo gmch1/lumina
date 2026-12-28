@@ -1,4 +1,4 @@
-export function hydrateLibrary(raw) {
+export function hydrateLibrary(raw, saved) {
   raw = raw || {}
   const allItems = raw.allItems || []
   const byId = new Map()
@@ -20,6 +20,13 @@ export function hydrateLibrary(raw) {
 
   return {
     ...raw,
+    favorites: resolveList(saved?.favorites),
+    later: resolveList(saved?.later),
+    upcoming: series
+      .filter((s) => s.followUpId)
+      .sort((a, b) => b.followUpDate - a.followUpDate)
+      .map((s) => byId.get(s.followUpId))
+      .filter(Boolean),
     sources: raw.sources || [],
     allItems,
     byId,

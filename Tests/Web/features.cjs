@@ -26,6 +26,7 @@ async function check(b, width) {
     ...['a', 'b'].map((id) => ({ ...movie, id, title: 'Photo ' + id, mediaKind: 'photo' })),
   ]
   let deletion = false
+  const saved = {favorites:[],later:[]}
   let polls = -1,
     tries = 0
   await p.route('**/*', (r) => {
@@ -34,7 +35,12 @@ async function check(b, width) {
     if (!u.startsWith('/api/'))
       return r.fulfill({ path: path.join(web, u.startsWith('/assets/') ? path.basename(u) : 'index.html') })
     if (req.method() === 'POST') writes.push([u, req.postDataJSON()])
-    if (u === '/api/info') return r.fulfill({ json: { allowFileDeletion: deletion } })
+    if (u === '/api/info') return r.fulfill({ json: { allowFileDeletion: deletion, saved, scanWarnings: {s:'登录失败，请检查账号和密码'} } })
+    if (u === '/api/saved') {
+      const change=req.postDataJSON()
+      saved[change.list]=change.saved?[change.item]:[]
+      return r.fulfill({json:{ok:true}})
+    }
     if (u === '/api/scan') polls = 0
     if (u === '/api/console' && polls >= 0) {
       polls++
@@ -79,6 +85,16 @@ async function check(b, width) {
   await banner.getByRole('button', { name: '更多操作' }).click()
   await p.locator('#cmDetailsBtn').waitFor()
   await p.keyboard.press('Escape')
+  await p.locator('.scan-warning').waitFor({state:'attached'})
+  for (const [key, label] of [['favorites','收藏'],['later','稍后观看']]) {
+    await click('[data-more-id="1"]')
+    await button('加入'+label)
+    await p.locator('[data-section='+key+']').waitFor()
+    assert.deepEqual(saved[key], ['1'])
+    await click('[data-more-id="1"]')
+    await button('移出'+label)
+    await p.locator('[data-section='+key+']').waitFor({state:'detached'})
+  }
   await p.evaluate(() => window.dispatchEvent(new Event('offline')))
   await p.locator('.reconnect').waitFor()
   await p.evaluate(() => window.dispatchEvent(new Event('online')))
