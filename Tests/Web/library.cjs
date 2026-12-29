@@ -137,6 +137,10 @@ async function checkSpaceSwitch(browser) {
     if (url.endsWith('/console')) {
       const space = url.includes('/private/') ? 'private' : 'normal';
       polls[space]++;
+      // Keep the normal queue idle after locking. A fresh active reply would
+      // legitimately make the button busy before the isolation assertion.
+      if (space === 'normal' && polls.private > 0)
+        return route.fulfill({ json: { hasActiveTasks: false, tasks: [] } });
       return route.fulfill({ json: { hasActiveTasks: true, tasks: [{ isActive: true, shortLabel: space }] } });
     }
     if (url.endsWith('/sources')) {
@@ -174,6 +178,7 @@ async function checkSpaceSwitch(browser) {
     await request;
   }
   await submit();
+  assert.equal(await page.locator('#consoleBtnLabel').textContent(), 'private');
   await page.keyboard.press('Control+Shift+L');
   await page.waitForSelector('#privateKeyBtn');
   assert(!await page.locator('#consoleBtn').evaluate(el => el.classList.contains('busy')));

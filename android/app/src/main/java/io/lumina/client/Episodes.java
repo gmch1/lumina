@@ -31,7 +31,7 @@ final class Episodes {
         scroll.addView(tabs);
         column.addView(scroll,FULL,WRAP);
         var episodes = new ListView(host);
-        column.addView(episodes,FULL,host.ui.dp(310));
+        column.addView(episodes,FULL,WRAP);
         var dialog = new AlertDialog.Builder(host).setTitle(name(item)).setView(column)
                 .setNegativeButton("关闭",null).create();
         Server.Film resume = host.server.resume.stream().filter(item.episodes::contains).findFirst().orElse(item);
@@ -41,7 +41,7 @@ final class Episodes {
             TextView tab = host.ui.button("第 "+season+" 季",false,()->{
                 for(int i=0;i<tabs.getChildCount();i++){
                     var button=(TextView)tabs.getChildAt(i);
-                    button.setTextColor(Integer.valueOf(season).equals(button.getTag())?ACCENT:TEXT);
+                    host.ui.styleTab(button,Integer.valueOf(season).equals(button.getTag()));
                 }
                 List<String> labels=new ArrayList<>();
                 for(var film:rows) {
@@ -58,7 +58,9 @@ final class Episodes {
                 });
             });
             tab.setTag(season);
-            tabs.addView(tab);
+            var params = new LinearLayout.LayoutParams(WRAP,WRAP);
+            params.setMarginEnd(host.ui.dp(GAP));
+            tabs.addView(tab,params);
         }
         tabs.findViewWithTag(resume.season).performClick();
         host.present(dialog);

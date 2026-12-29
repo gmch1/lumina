@@ -181,6 +181,56 @@ final class PrivateSpaceTests: XCTestCase {
         XCTAssertFalse(state.isCurrent(session))
     }
 
+    func testStreamTargetCannotSurviveLockOrBeCreatedWhileLocked() throws {
+        let mgr = PrivateSpaceManager.shared
+        mgr.resetAndEraseSpace()
+        try mgr.setupNewSpace(pin: "4826")
+        func target() -> SMBStreamingServer.StreamTarget {
+            .init(localPath: "/test.mp4", fileName: "test.mp4", isPrivate: true)
+        }
+        let old = target()
+        let key = old.cacheKey("test")
+        XCTAssertTrue(key.isCurrent)
+        mgr.lock()
+        let locked = target()
+        XCTAssertFalse(old.isCurrent)
+        XCTAssertFalse(key.isCurrent)
+        XCTAssertNil(locked.privateGeneration)
+        XCTAssertFalse(locked.isCurrent)
+        try mgr.unlock(pin: "4826")
+        XCTAssertFalse(key.isCurrent)
+        XCTAssertFalse(locked.isCurrent)
+        XCTAssertTrue(target().isCurrent)
+        XCTAssertNotEqual(target().cacheKey("test"), key)
+    }
+
+    func testPrivateSMBRescanRechecksUnchangedDownloadingItem() throws {
+        let mgr = PrivateSpaceManager.shared
+        mgr.resetAndEraseSpace()
+        try mgr.setupNewSpace(pin: "4826")
+        let db = DatabaseManager(baseDirectory: mgr.privateRootDirectory, dbFileName: "rescan.sqlite", isPrivate: true)
+        defer { db.close() }
+        let source = MediaSource(name: "NAS", kind: .smb, smbHost: "test", smbShare: "share")
+        let entry = MediaFileEntry(relativePath: "Done.mkv", name: "Done.mkv", isDirectory: false,
+                                 size: 2_000_000, modifiedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        let scan = try LibraryManager.scannedItems(for: source, entries: [entry])
+        var old = try XCTUnwrap(scan.first)
+        old.probeStatus = .downloading
+        old.playbackPosition = 120
+        XCTAssertTrue(db.upsertScannedItems(sourceId: source.id, items: [old], saving: source))
+        let before = try XCTUnwrap(db.fetchAllItems().first)
+        XCTAssertEqual(before.probeStatus, .downloading)
+
+        // Same size and mtime, ordinary scan, no force refresh.
+        XCTAssertTrue(db.upsertScannedItems(sourceId: source.id, items: scan))
+        let after = try XCTUnwrap(db.fetchAllItems().first)
+        XCTAssertEqual(after.id, before.id)
+        XCTAssertEqual(after.fileFingerprint, before.fileFingerprint)
+        XCTAssertEqual(after.playbackPosition, 120)
+        XCTAssertEqual(after.probeStatus, .pending)
+        XCTAssertFalse(after.isIncompleteDownload)
+    }
+
     func testLockedProbeAndFailedCredentialReplacement() async throws {
         let mgr = PrivateSpaceManager.shared
         mgr.resetAndEraseSpace()

@@ -209,8 +209,8 @@ export function Dialog(props) {
         <div className="info-card">
           <div className="info-head">
             管理媒体库
-            <button className="btn-secondary" onClick={close}>
-              关闭
+            <button className="btn-secondary close-icon" aria-label="关闭" onClick={close}>
+              ✕
             </button>
           </div>
           {props.lib?.sources?.map((s) => (
@@ -335,7 +335,7 @@ export function Dialog(props) {
         <div className="info-card">
           <div className="info-head">
             <div className="info-title">{item.title}</div>
-            <button className="btn-secondary" onClick={close}>
+            <button className="btn-secondary close-icon" aria-label="关闭" onClick={close}>
               ✕
             </button>
           </div>

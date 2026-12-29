@@ -219,14 +219,14 @@ enum SubtitleService {
         }
     }
 
-    private static func findRemoteSubtitleCandidates(item: MediaItem, access: RemoteSourceAccess) -> [SMBFileEntry] {
+    private static func findRemoteSubtitleCandidates(item: MediaItem, access: RemoteSourceAccess) -> [MediaFileEntry] {
         let parentRelDir = (item.relativePath as NSString).deletingLastPathComponent
         guard let sameDirEntries = try? access.listDirectory(relativeDir: parentRelDir) else {
             return []
         }
         let videoCountInDir = sameDirEntries.filter { !$0.isDirectory && FilenameParser.isVideoFile($0.name) }.count
 
-        var candidates: [(entry: SMBFileEntry, score: Int)] = []
+        var candidates: [(entry: MediaFileEntry, score: Int)] = []
         for entry in sameDirEntries where !entry.isDirectory && FilenameParser.isSubtitleFile(entry.name) {
             let s = scoreSubtitleMatch(subName: entry.name, item: item, singleVideoInDir: videoCountInDir == 1)
             if s > 0 { candidates.append((entry, s)) }

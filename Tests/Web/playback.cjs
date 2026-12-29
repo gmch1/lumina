@@ -101,6 +101,31 @@ async function check(browser, privateSpace) {
   await page.waitForFunction(() =>
     [...document.querySelector('video').textTracks].some((t) => t.mode === 'showing' && t.cues?.length),
   )
+  const transport = await page.locator('.transport button').evaluateAll(buttons => buttons.map(b => {
+    const {x,y,width,height}=b.getBoundingClientRect()
+    return {x:x+width/2,y,width,height}
+  }))
+  const [back,center,forward]=transport
+  assert(transport.every(b=>b.width===b.height && b.width===center.width && b.y===center.y))
+  if(privateSpace){
+    const width=page.viewportSize().width
+    assert(Math.abs(center.x - width/2)<1)
+    assert(back.x < width/4 && forward.x > width*0.75)
+  }
+  if (privateSpace) {
+    const main = page.locator('#playPauseBtn')
+    const background = await main.evaluate(el => getComputedStyle(el).backgroundColor)
+    await main.hover()
+    assert.equal(await main.evaluate(el => getComputedStyle(el).backgroundColor), background)
+    assert.equal(await main.locator('svg').evaluate(el => el.getBoundingClientRect().width), 28)
+    await page.locator('#seekbarWrap').hover()
+    const preview = await page.locator('.seekbar-preview').boundingBox()
+    assert(preview && preview.y + preview.height <= center.y, 'Preview overlaps playback buttons')
+    for (const w of [880, 390]) {
+      await page.setViewportSize({ width: w, height: w === 880 ? 1100 : 810 })
+      assert(await page.locator('.player-hud-top').evaluate(el => el.scrollWidth <= el.clientWidth))
+    }
+  }
   await page.focus('#speedSelect')
   await page.selectOption('#speedSelect', '1.25')
   await page.keyboard.press('m')

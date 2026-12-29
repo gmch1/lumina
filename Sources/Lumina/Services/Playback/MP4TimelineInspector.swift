@@ -10,7 +10,6 @@ enum MP4TimelineInspectResult: Equatable {
 protocol RandomAccessByteReader {
     var totalSize: Int64 { get }
     var allocatedSize: Int64? { get }
-    var isSparseFile: Bool { get }
     var isHealthy: Bool { get }
     func read(at offset: Int64, count: Int) -> Data?
     func readBatch(offsets: [Int64], count: Int) -> [Data?]
@@ -18,7 +17,6 @@ protocol RandomAccessByteReader {
 
 extension RandomAccessByteReader {
     var allocatedSize: Int64? { nil }
-    var isSparseFile: Bool { false }
     var isHealthy: Bool { true }
     func readBatch(offsets: [Int64], count: Int) -> [Data?] {
         offsets.map { read(at: $0, count: count) }
@@ -66,19 +64,11 @@ final class LocalFileByteReader: RandomAccessByteReader {
 
 final class SMBFileByteReader: RandomAccessByteReader {
     private let handle: SMBReadHandle
-    private var cachedAllocatedSize: Int64?
-    private var didQueryAllocatedSize = false
 
+    // SMB allocation is server-dependent and may differ from the downloaded
+    // byte count even for a complete file. Use the same nil default as WebDAV.
     var totalSize: Int64 { handle.fileSize }
-    var isSparseFile: Bool { handle.isSparseAttribute }
     var isHealthy: Bool { handle.isHealthy }
-    var allocatedSize: Int64? {
-        if !didQueryAllocatedSize {
-            didQueryAllocatedSize = true
-            cachedAllocatedSize = handle.queryAllocatedSize()
-        }
-        return cachedAllocatedSize
-    }
 
     init?(config: SMBConfig, relativePath: String) {
         guard let h = try? SMBReadHandle(config: config, relativePath: relativePath),

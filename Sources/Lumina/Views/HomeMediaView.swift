@@ -35,7 +35,7 @@ struct HomeMediaView: View {
                             Label("上一级", systemImage: "chevron.left")
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
+                                .frame(height: LuminaUI.Control.topBarButton)
                                 .background(.white.opacity(0.12), in: Capsule())
                         }
                         .buttonStyle(.plain)
@@ -69,7 +69,7 @@ struct HomeMediaView: View {
                         Label("更新媒体信息", systemImage: "sparkles")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
+                            .frame(height: LuminaUI.Control.topBarButton)
                             .background(.white.opacity(0.12), in: Capsule())
                             .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.7))
                     }

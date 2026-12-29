@@ -1,5 +1,30 @@
 import Foundation
 
+struct MediaFileEntry: Sendable {
+    let relativePath: String
+    let name: String
+    let isDirectory: Bool
+    let size: Int64
+    let modifiedAt: Date
+    let allocatedSize: Int64?
+
+    init(
+        relativePath: String,
+        name: String,
+        isDirectory: Bool,
+        size: Int64,
+        modifiedAt: Date,
+        allocatedSize: Int64? = nil
+    ) {
+        self.relativePath = relativePath
+        self.name = name
+        self.isDirectory = isDirectory
+        self.size = size
+        self.modifiedAt = modifiedAt
+        self.allocatedSize = allocatedSize
+    }
+}
+
 struct ScanSnapshot: Sendable {
     let items: [MediaItem]
     let skipped: Set<String>
@@ -39,14 +64,14 @@ enum RemoteDirectoryWalk {
         maxDepth: Int = depthLimit,
         maxDirectories: Int = 250_000,
         onSkipped: ((String) -> Void)? = nil,
-        list: (String) throws -> ([String], [SMBFileEntry])
-    ) throws -> [SMBFileEntry] {
+        list: (String) throws -> ([String], [MediaFileEntry])
+    ) throws -> [MediaFileEntry] {
         var pending = [("", 0)]
         var visited: Set<String> = [""]
-        var files: [SMBFileEntry] = []
+        var files: [MediaFileEntry] = []
         while let (path, depth) = pending.popLast() {
             try Task.checkCancellation()
-            let listing: ([String], [SMBFileEntry])
+            let listing: ([String], [MediaFileEntry])
             do {
                 listing = try list(path)
             } catch {
@@ -144,7 +169,7 @@ enum ProtocolErrorTranslator {
         let lower = raw.lowercased()
         if lower.contains("certificate") || lower.contains("ssl") || lower.contains("tls")
             || lower.contains("secure connection") || lower.contains("-1200") || lower.contains("-1202") {
-            return "HTTPS 证书校验失败：局域网 NAS 请开启「允许局域网自签名证书」，或关闭 HTTPS 改用 HTTP"
+            return "HTTPS 证书验证失败，请检查 NAS 的证书及访问域名。"
         }
         if let net = translateNetwork(raw, protocolLabel: "WebDAV") {
             return net
@@ -159,7 +184,7 @@ enum ProtocolErrorTranslator {
         case 9:
             return "FTP 目录不存在或无访问权限：请检查「远程目录」路径，或留空测试根目录"
         case 35, 51, 58, 60:
-            return "FTPS 加密握手或证书失败：请开启「允许局域网自签名证书」；若 NAS 仅支持明文 FTP，请切换至 FTP 协议"
+            return "FTPS 连接失败，请检查端口、加密模式和服务器证书。"
         case 7:
             return "连接被拒绝：请确认 NAS 已开启 FTP/FTPS 服务且端口号（常见为 21）正确"
         case 21:
@@ -256,7 +281,7 @@ enum RemoteSourceAccess: Sendable {
                 subpath: source.smbSubpath,
                 username: source.smbUsername,
                 password: passwordOverride,
-                useTLS: source.kind == .ftps || source.useTLS,
+                useTLS: source.kind == .ftps,
                 allowInsecureTLS: source.allowInsecureTLS
             ))
         case .nfs:
@@ -287,7 +312,7 @@ enum RemoteSourceAccess: Sendable {
         }
     }
 
-    func listDirectory(relativeDir: String) throws -> [SMBFileEntry] {
+    func listDirectory(relativeDir: String) throws -> [MediaFileEntry] {
         switch self {
         case .local(let rootPath):
             let dirURL = relativeDir.isEmpty
@@ -302,7 +327,7 @@ enum RemoteSourceAccess: Sendable {
                 let vals = try? u.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
                 let name = u.lastPathComponent
                 let rel = relativeDir.isEmpty ? name : "\(relativeDir)/\(name)"
-                return SMBFileEntry(
+                return MediaFileEntry(
                     relativePath: rel,
                     name: name,
                     isDirectory: vals?.isDirectory ?? false,
@@ -321,14 +346,14 @@ enum RemoteSourceAccess: Sendable {
         }
     }
 
-    func listFilesRecursive(maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [SMBFileEntry] {
+    func listFilesRecursive(includePhotos: Bool = true, maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [MediaFileEntry] {
         switch self {
         case .local:
             return []
         case .smb(let cfg):
             return try SMBClient.listFilesRecursive(cfg, maxDepth: maxDepth, onSkipped: onSkipped)
         case .webdav(let cfg):
-            return try WebDAVClient.listFilesRecursive(cfg, maxDepth: maxDepth, onSkipped: onSkipped)
+            return try WebDAVClient.listFilesRecursive(cfg, includePhotos: includePhotos, maxDepth: maxDepth, onSkipped: onSkipped)
         case .ftp(let cfg):
             return try FTPClient.listFilesRecursive(cfg, maxDepth: maxDepth, onSkipped: onSkipped)
         case .nfs(let cfg):
@@ -340,8 +365,9 @@ enum RemoteSourceAccess: Sendable {
         switch self {
         case .local(let rootPath):
             let url = URL(fileURLWithPath: rootPath).appendingPathComponent(relativePath)
-            let data = try Data(contentsOf: url)
-            return data.count > maxBytes ? data.prefix(maxBytes) : data
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            return try file.read(upToCount: max(0, maxBytes)) ?? Data()
         case .smb(let cfg):
             return try SMBClient.readSmallFile(cfg, relativePath: relativePath, maxBytes: maxBytes)
         case .webdav(let cfg):
@@ -371,30 +397,108 @@ enum RemoteSourceAccess: Sendable {
 
     /// Validates a library-relative file path against empty strings, control chars, and `..`/`.` traversal segments.
     static func validateRelativeFilePath(_ relativePath: String) throws -> String {
-        guard !relativePath.contains("\0"),
-              !relativePath.contains("\r"),
-              !relativePath.contains("\n") else {
+        guard relativePath.rangeOfCharacter(from: .controlCharacters) == nil else {
             throw NSError(
                 domain: "LuminaDelete",
                 code: 400,
                 userInfo: [NSLocalizedDescriptionKey: "目标文件路径包含非法控制字符，已拦截删除"]
             )
         }
-        let rawSegments = relativePath
-            .replacingOccurrences(of: "\\", with: "/")
-            .split(separator: "/", omittingEmptySubsequences: false)
-            .map(String.init)
-        let nonEmpty = rawSegments.filter { !$0.isEmpty }
-        guard !nonEmpty.isEmpty,
-              !nonEmpty.contains("."),
-              !nonEmpty.contains("..") else {
-            throw NSError(
-                domain: "LuminaDelete",
-                code: 403,
-                userInfo: [NSLocalizedDescriptionKey: "目标文件路径非法或试图越界，已拦截删除"]
-            )
+        let segments = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard !relativePath.contains("\\"),
+              !segments.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            throw NSError(domain: "LuminaDelete", code: 403,
+                          userInfo: [NSLocalizedDescriptionKey: "文件路径有歧义，已取消删除"])
         }
-        return nonEmpty.joined(separator: "/")
+        return relativePath
+    }
+
+    private static func accessibleRoot(_ root: String) throws -> URL {
+        let unavailable = NSError(domain: "LuminaDelete", code: 409, userInfo: [
+            NSLocalizedDescriptionKey: "媒体库目录不可用，请检查磁盘连接后重试"
+        ])
+        guard !root.isEmpty, let resolved = realpath(root, nil) else { throw unavailable }
+        defer { free(resolved) }
+        var info = stat()
+        guard stat(resolved, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { throw unavailable }
+        return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+    }
+
+    // Walk parents individually so a dangling symlink cannot look like an absent leaf.
+    static func localDeletionURL(root: String, relativePath: String) throws -> URL {
+        let path = try validateRelativeFilePath(relativePath)
+        let base = try accessibleRoot(root)
+        let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
+        let components = path.split(separator: "/")
+        var parent = base
+        for part in components.dropLast() {
+            let next = parent.appendingPathComponent(String(part), isDirectory: true)
+            var st = stat()
+            if lstat(next.path, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK {
+                    guard let resolved = realpath(next.path, nil) else { throw CocoaError(.fileReadNoPermission) }
+                    defer { free(resolved) }
+                    parent = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+                } else { parent = next }
+            } else if errno == ENOENT { parent = next }
+            else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            guard parent.path == base.path || parent.path.hasPrefix(prefix) else {
+                throw NSError(domain: "LuminaDelete", code: 403, userInfo: [
+                    NSLocalizedDescriptionKey: "目标路径超出媒体库，已取消删除"
+                ])
+            }
+        }
+        return parent.appendingPathComponent(String(components.last!))
+    }
+
+    /// Check the current object rather than comparing two copies of the same index.
+    /// Only deletion pays for a fresh metadata request. A path-based unlink can
+    /// still race a replacement after this check on protocols without conditional deletes.
+    func deleteMedia(_ item: MediaItem, isPrivate: Bool, authorized: () -> Bool) throws {
+        let path = try Self.validateRelativeFilePath(item.relativePath)
+        func checkAuthorization() throws {
+            guard !Task.isCancelled, authorized() else { throw CancellationError() }
+        }
+        try checkAuthorization()
+        let changed = NSError(domain: "LuminaDelete", code: 409, userInfo: [
+            NSLocalizedDescriptionKey: "文件已变化或无法核实，请重新扫描后再删除"
+        ])
+        let size: Int64
+        let modified: Date
+        if case .local(let root) = self {
+            let url = try Self.localDeletionURL(root: root, relativePath: path)
+            let attrs: [FileAttributeKey: Any]
+            do { attrs = try FileManager.default.attributesOfItem(atPath: url.path) }
+            catch where ScanSnapshot.isMissing(error) {
+                _ = try Self.accessibleRoot(root)
+                try checkAuthorization()
+                return
+            }
+            guard attrs[.type] as? FileAttributeType == .typeRegular,
+                  let bytes = attrs[.size] as? NSNumber, let date = attrs[.modificationDate] as? Date else { throw changed }
+            size = bytes.int64Value
+            modified = date
+        } else {
+            let parent = path.split(separator: "/").dropLast().joined(separator: "/")
+            let entries: [MediaFileEntry]
+            if case .webdav(let config) = self {
+                entries = try WebDAVClient.listDirectory(config, relativeDir: parent, sizes: .deletion(path))
+            } else {
+                entries = try listDirectory(relativeDir: parent)
+            }
+            try checkAuthorization()
+            let matches = entries.filter { $0.relativePath == path }
+            if matches.isEmpty { return }
+            guard matches.count == 1, let current = matches.first, !current.isDirectory,
+                  current.relativePath.utf8.elementsEqual(path.utf8),
+                  current.modifiedAt.timeIntervalSince1970 != 0 else { throw changed }
+            size = current.size
+            modified = current.modifiedAt
+        }
+        guard size == item.fileSize, Int(modified.timeIntervalSince1970) == Int(item.modifiedAt.timeIntervalSince1970)
+        else { throw changed }
+        try checkAuthorization()
+        try deleteFile(relativePath: path, isPrivate: isPrivate)
     }
 
     /// Deletes a single media file on disk or NAS.
@@ -408,24 +512,13 @@ enum RemoteSourceAccess: Sendable {
         let safeRel = try Self.validateRelativeFilePath(relativePath)
         switch self {
         case .local(let rootPath):
-            let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true).standardizedFileURL
-            let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL
-            let targetURL = rootURL.appendingPathComponent(safeRel).standardizedFileURL
-            // Resolve parent directory symlinks (keeping leaf unresolved so deleting a leaf symlink removes only the link)
-            let resolvedParent = targetURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
-            let resolvedRootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : (resolvedRoot.path + "/")
-            let insideRoot = (resolvedParent.path == resolvedRoot.path) || resolvedParent.path.hasPrefix(resolvedRootPrefix)
-            guard insideRoot, targetURL.path != rootURL.path, targetURL.path != resolvedRoot.path else {
-                throw NSError(
-                    domain: "LuminaDelete",
-                    code: 403,
-                    userInfo: [NSLocalizedDescriptionKey: "目标文件路径超出媒体库根目录或经符号链接越界，已拦截删除"]
-                )
-            }
-            let safeTargetURL = resolvedParent.appendingPathComponent(targetURL.lastPathComponent)
+            let safeTargetURL = try Self.localDeletionURL(root: rootPath, relativePath: safeRel)
             var st = stat()
             if lstat(safeTargetURL.path, &st) != 0 {
-                if errno == ENOENT { return }
+                if errno == ENOENT {
+                    _ = try Self.accessibleRoot(rootPath)
+                    return
+                }
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
             // Refuse to delete directories via single-file delete API
@@ -440,7 +533,10 @@ enum RemoteSourceAccess: Sendable {
             do {
                 try trash(safeTargetURL)
             } catch {
-                if ScanSnapshot.isMissing(error), lstat(safeTargetURL.path, &st) != 0, errno == ENOENT { return }
+                if ScanSnapshot.isMissing(error), lstat(safeTargetURL.path, &st) != 0, errno == ENOENT {
+                    _ = try Self.accessibleRoot(rootPath)
+                    return
+                }
                 throw NSError(domain: "LuminaDelete", code: 500, userInfo: [
                     NSLocalizedDescriptionKey: "无法移至废纸篓，请检查磁盘是否支持废纸篓以及文件权限。未执行永久删除。",
                     NSUnderlyingErrorKey: error

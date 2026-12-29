@@ -11,6 +11,8 @@ class Ui {
     static final int BG = 0xff090e16, PANEL = 0xff17212e, TEXT = 0xfff5f7fc,
             DIM = 0xff9aabc0, ACCENT = 0xff55e6cb;
     static final int FULL = -1, WRAP = -2;
+    // Shared sizes in dp. Layouts decide spacing, controls own their hit targets.
+    static final int CONTROL = 48, GLYPH = 24, TRANSPORT = 56, GAP = 8, CORNER = 12;
     final Context context;
     Ui(Context context) { this.context = context; }
     int dp(int value) { return Math.round(value * context.getResources().getDisplayMetrics().density); }
@@ -46,9 +48,9 @@ class Ui {
         button.setTypeface(Typeface.DEFAULT_BOLD);
         button.setGravity(Gravity.CENTER);
         button.setPadding(dp(12), 0, dp(12), 0);
-        button.setMinHeight(dp(48));
-        button.setMinWidth(dp(48));
-        button.setBackground(box(primary ? ACCENT : PANEL, 14));
+        button.setMinHeight(dp(CONTROL));
+        button.setMinWidth(dp(CONTROL));
+        button.setBackground(box(primary ? ACCENT : PANEL, CORNER));
         button.setOnClickListener(v -> action.run());
         button.setFocusable(true);
         var typed = context.obtainStyledAttributes(new int[]{android.R.attr.selectableItemBackground});
@@ -62,14 +64,46 @@ class Ui {
         button.setImageResource(resource);
         button.setContentDescription(description);
         button.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        button.setMinimumWidth(dp(48));
-        button.setMinimumHeight(dp(48));
-        int pad = dp(12);
+        button.setMinimumWidth(dp(CONTROL));
+        button.setMinimumHeight(dp(CONTROL));
+        int pad = dp((CONTROL - GLYPH) / 2);
         button.setPadding(pad,pad,pad,pad);
         button.setBackground(new android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(0x48ffffff), null, box(TEXT,32)));
         button.setOnClickListener(v -> action.run());
         return button;
+    }
+
+    TextView tool(String title, Runnable action) {
+        var view = button(title, false, action);
+        view.setBackgroundColor(0);
+        view.setPadding(dp(GAP),0,dp(GAP),0);
+        return view;
+    }
+
+    void styleTab(TextView tab, boolean selected) {
+        tab.setSelected(selected);
+        tab.setTextColor(selected ? ACCENT : DIM);
+        tab.setBackground(box(selected ? 0xff153833 : 0, CORNER));
+    }
+
+    // Equal thirds on phones, capped on tablets and landscape screens.
+    View transportRow(View back, View play, View forward) {
+        var row = new LinearLayout(context) {
+            @Override protected void onMeasure(int width, int height) {
+                int available = Math.min(MeasureSpec.getSize(width), dp(456));
+                super.onMeasure(MeasureSpec.makeMeasureSpec(available, MeasureSpec.EXACTLY),height);
+            }
+        };
+        row.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        for (View action : new View[]{back,play,forward}) {
+            var slot = new FrameLayout(context);
+            slot.addView(action,new FrameLayout.LayoutParams(dp(TRANSPORT),dp(TRANSPORT),Gravity.CENTER));
+            row.addView(slot,new LinearLayout.LayoutParams(0,dp(TRANSPORT),1));
+        }
+        var outer = new FrameLayout(context);
+        outer.addView(row,new FrameLayout.LayoutParams(FULL,WRAP,Gravity.CENTER));
+        return outer;
     }
 
     ImageView brand() {
@@ -90,9 +124,9 @@ class Ui {
         input.setTextColor(TEXT);
         input.setTextSize(16);
         input.setSingleLine(true);
-        input.setBackground(box(PANEL, 14));
+        input.setBackground(box(PANEL, CORNER));
         input.setPadding(dp(16), 0, dp(16), 0);
-        input.setMinHeight(dp(50));
+        input.setMinHeight(dp(CONTROL));
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         return input;
     }

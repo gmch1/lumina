@@ -210,6 +210,22 @@ private struct PointingHandCursorModifier: ViewModifier {
 }
 
 extension View {
+    func luminaToolIcon() -> some View {
+        let side = LuminaUI.Control.topBarButton
+        return self.font(.system(size: LuminaUI.Icon.sm, weight: .medium))
+            .frame(width: side, height: side)
+            .background(.ultraThinMaterial, in: Circle())
+            .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
+            .contentShape(Circle())
+    }
+
+    func luminaActionLabel() -> some View {
+        self.font(LuminaUI.Font.bodyMedium)
+            .padding(.horizontal, 18)
+            .frame(height: LuminaUI.Control.action)
+            .contentShape(Capsule())
+    }
+
     /// Applies macOS floating overlay scrollbar styling (slim translucent pill, expands on hover, zero track).
     func luminaOverlayScrollbar() -> some View {
         self.background(OverlayScrollbarEnforcer().allowsHitTesting(false))
@@ -222,7 +238,7 @@ extension View {
 }
 
 /// Unified visual design tokens for Lumina (Mac Native SwiftUI).
-/// Mirrored 1:1 with `:root` CSS custom properties in `RemoteWebUI.swift`.
+/// Web and Android use the same control roles at platform-specific sizes.
 enum LuminaUI {
     static let mint = Color(red: 0.33, green: 0.90, blue: 0.80)
     static let lavender = Color(red: 0.72, green: 0.71, blue: 1)
@@ -260,12 +276,11 @@ enum LuminaUI {
 
     // MARK: - Control & Button Sizes
     enum Control {
-        static let topBarButton: CGFloat = 32
+        static let topBarButton: CGFloat = 34
         static let playerButton: CGFloat = 36
-        static let pillPadH: CGFloat = 22
-        static let pillPadV: CGFloat = 10
-        static let secondaryPillPadH: CGFloat = 16
-        static let secondaryPillPadV: CGFloat = 10
+        static let action: CGFloat = 40
+        static let transport: CGFloat = 48
+        static let gap: CGFloat = 8
     }
 
     // MARK: - Corner Radius Scale (4 tiers + Pill)

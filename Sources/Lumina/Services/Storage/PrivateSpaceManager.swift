@@ -81,7 +81,7 @@ final class PrivateSpaceManager: ObservableObject {
     private let lockObj = NSRecursiveLock()
     private var masterKey: SymmetricKey?
     /// Monotonically incremented on every lock / reset so in-flight background decrypts never re-populate RAM caches after lock.
-    private var sessionGeneration: UInt64 = 0
+    private var sessionGeneration: UInt64 = 1
 
     /// Returns the active private session generation iff currently unlocked (thread-safe, synchronous).
     func currentSessionGeneration() -> UInt64? {

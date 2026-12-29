@@ -85,8 +85,7 @@ function Session({
     touch = useRef({}),
     hold = useRef(false),
     appliedFrom = useRef(false)
-  const position = () =>
-    direct && !appliedFrom.current ? from : offset + (video.current?.currentTime || 0)
+  const position = () => (direct && !appliedFrom.current ? from : offset + (video.current?.currentTime || 0))
   const duration =
     item.duration > 1 ? item.duration : Number.isFinite(video.current?.duration) ? video.current.duration : 0
   const subtitles = useSubtitles({ api, item, video, sid, direct, offset, revision })
@@ -714,7 +713,13 @@ function Session({
               }}
             >
               <option value="-1">
-                {audioTracks === null ? (audioFailed ? '读取失败，请重开设置重试' : '正在读取…') : audioTracks.length ? '默认音轨' : '没有可选音轨'}
+                {audioTracks === null
+                  ? audioFailed
+                    ? '读取失败，请重开设置重试'
+                    : '正在读取…'
+                  : audioTracks.length
+                    ? '默认音轨'
+                    : '没有可选音轨'}
               </option>
               {audioTracks?.map((t) => (
                 <option key={t.index} value={t.index}>
@@ -782,20 +787,32 @@ function Session({
         />
         <div className="controls-row">
           <div className="ctrl-group">
-            <button
-              className="ctrl-icon-btn play-main"
-              id="playPauseBtn"
-              aria-label="播放或暂停"
-              onClick={toggle}
-            >
-              <Icon name={paused ? 'play' : 'playPauseBtn'} />
-            </button>
-            <button className="ctrl-icon-btn" id="back10Btn" aria-label="快退" onClick={() => skip(-10)}>
-              <Icon name="back10Btn" />
-            </button>
-            <button className="ctrl-icon-btn" id="fwd10Btn" aria-label="快进" onClick={() => skip(10)}>
-              <Icon name="fwd10Btn" />
-            </button>
+            <div className="transport" role="group" aria-label="播放控制">
+              <button
+                className="ctrl-icon-btn"
+                id="back10Btn"
+                aria-label="快退 10 秒"
+                onClick={() => skip(-10)}
+              >
+                <Icon name="back10Btn" />
+              </button>
+              <button
+                className="ctrl-icon-btn play-main"
+                id="playPauseBtn"
+                aria-label="播放或暂停"
+                onClick={toggle}
+              >
+                <Icon name={paused ? 'play' : 'playPauseBtn'} />
+              </button>
+              <button
+                className="ctrl-icon-btn"
+                id="fwd10Btn"
+                aria-label="快进 10 秒"
+                onClick={() => skip(10)}
+              >
+                <Icon name="fwd10Btn" />
+              </button>
+            </div>
             <div className="vol-wrap">
               <button
                 className="ctrl-icon-btn"

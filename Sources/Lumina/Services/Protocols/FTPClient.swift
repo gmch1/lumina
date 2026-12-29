@@ -18,11 +18,13 @@ struct FTPConfig: Sendable {
 
 enum FTPError: LocalizedError {
     case initFailed
+    case invalidListing(String)
     case requestFailed(Int, String)
     case fileNotFound(String)
 
     var errorDescription: String? {
         switch self {
+        case .invalidListing(let reason): return reason
         case .initFailed:
             return "无法初始化 FTP/FTPS 客户端"
         case .requestFailed(let code, let msg):
@@ -40,26 +42,31 @@ enum FTPListingParser {
         "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12
     ]
 
-    static func parse(_ listing: String, relativeDir: String) -> [SMBFileEntry] {
-        var entries: [SMBFileEntry] = []
+    static func parse(_ listing: String, relativeDir: String) throws -> [MediaFileEntry] {
+        var entries: [MediaFileEntry] = []
         let lines = listing.components(separatedBy: CharacterSet.newlines)
         let currentYear = Calendar.current.component(.year, from: Date())
 
         for rawLine in lines {
             let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
             guard !line.isEmpty else { continue }
-            if line.hasPrefix("total ") { continue }
-
-            if let entry = parseUnixLine(line, relativeDir: relativeDir, currentYear: currentYear) {
-                entries.append(entry)
-            } else if let entry = parseDosLine(line, relativeDir: relativeDir) {
-                entries.append(entry)
+            if line.hasPrefix("total "), Int(line.dropFirst(6).trimmingCharacters(in: .whitespaces)) != nil { continue }
+            guard let entry = parseUnixLine(line, relativeDir: relativeDir, currentYear: currentYear)
+                    ?? parseDosLine(line, relativeDir: relativeDir) else {
+                throw FTPError.invalidListing("无法识别 FTP 目录格式，已保留原有索引")
             }
+            let name = entry.name
+            if name == "." || name == ".." || name.hasPrefix("._") || name == ".DS_Store"
+                || DownloadCompletenessDetector.isIgnoredDirectory(name) { continue }
+            guard !name.isEmpty, !name.contains("/"), !name.contains("\u{0}") else {
+                throw FTPError.invalidListing("FTP 文件名无效，已保留原有索引")
+            }
+            entries.append(entry)
         }
         return entries
     }
 
-    private static func parseUnixLine(_ line: String, relativeDir: String, currentYear: Int) -> SMBFileEntry? {
+    private static func parseUnixLine(_ line: String, relativeDir: String, currentYear: Int) -> MediaFileEntry? {
         guard let first = line.first, ["-", "d", "l"].contains(first) else { return nil }
         // Split only the first 8 whitespace-delimited columns so spaces inside filenames remain intact!
         // Example: "drwx------   1 994      1004              816 Aug 14 17:12 【高清影视之家发布 www.HDBTHD.com】戏台..."
@@ -87,16 +94,12 @@ enum FTPListingParser {
             name = String(name[..<arrow.lowerBound])
         }
 
-        if name.isEmpty || name == "." || name == ".." || name.hasPrefix("._") || name == ".DS_Store" || DownloadCompletenessDetector.isIgnoredDirectory(name) {
-            return nil
-        }
-
         let isDir = (first == "d")
-        let size = Int64(tokens[4]) ?? 0
-        let modDate = parseUnixDate(monthStr: tokens[5], dayStr: tokens[6], timeOrYear: tokens[7], currentYear: currentYear)
+        guard let size = Int64(tokens[4]), size >= 0 else { return nil }
+        guard let modDate = parseUnixDate(monthStr: tokens[5], dayStr: tokens[6], timeOrYear: tokens[7], currentYear: currentYear) else { return nil }
         let relPath = relativeDir.isEmpty ? name : "\(relativeDir)/\(name)"
 
-        return SMBFileEntry(
+        return MediaFileEntry(
             relativePath: relPath,
             name: name,
             isDirectory: isDir,
@@ -105,7 +108,7 @@ enum FTPListingParser {
         )
     }
 
-    private static func parseDosLine(_ line: String, relativeDir: String) -> SMBFileEntry? {
+    private static func parseDosLine(_ line: String, relativeDir: String) -> MediaFileEntry? {
         // Example: "08-14-26  05:12PM       <DIR>          Movies Folder"
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard trimmed.count > 20, trimmed.first?.isNumber == true else { return nil }
@@ -113,29 +116,40 @@ enum FTPListingParser {
         guard parts.count == 4 else { return nil }
         let sizeOrDir = String(parts[2])
         let name = String(parts[3]).trimmingCharacters(in: .whitespaces)
-        if name.isEmpty || name == "." || name == ".." || name.hasPrefix("._") || name == ".DS_Store" || DownloadCompletenessDetector.isIgnoredDirectory(name) { return nil }
         let isDir = sizeOrDir.uppercased() == "<DIR>"
-        let size = isDir ? 0 : (Int64(sizeOrDir) ?? 0)
+        guard let size = isDir ? 0 : Int64(sizeOrDir), size >= 0 else { return nil }
+        let date = String(parts[0]) + " " + String(parts[1])
+        guard let modified = dosDates.lazy.compactMap({ $0.date(from: date) }).first else { return nil }
         let relPath = relativeDir.isEmpty ? name : "\(relativeDir)/\(name)"
-        return SMBFileEntry(relativePath: relPath, name: name, isDirectory: isDir, size: size, modifiedAt: Date())
+        return MediaFileEntry(relativePath: relPath, name: name, isDirectory: isDir, size: size, modifiedAt: modified)
     }
 
-    private static func parseUnixDate(monthStr: String, dayStr: String, timeOrYear: String, currentYear: Int) -> Date {
-        guard let month = monthMap[monthStr.lowercased()], let day = Int(dayStr) else {
-            return Date()
-        }
-        var comps = DateComponents()
-        comps.month = month
-        comps.day = day
+    private static let dosDates = ["MM-dd-yy hh:mma", "MM-dd-yyyy hh:mma"].map { format in
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.dateFormat = format
+        return parser
+    }
+
+    private static func parseUnixDate(monthStr: String, dayStr: String, timeOrYear: String, currentYear: Int) -> Date? {
+        guard let month = monthMap[monthStr.lowercased()], let day = Int(dayStr), (1...31).contains(day) else { return nil }
+        let calendar = Calendar.current
+        var parts = DateComponents(month: month, day: day)
         if timeOrYear.contains(":") {
             let hm = timeOrYear.split(separator: ":")
-            comps.year = currentYear
-            comps.hour = Int(hm.first ?? "0") ?? 0
-            comps.minute = Int(hm.dropFirst().first ?? "0") ?? 0
+            guard hm.count == 2, let hour = Int(hm[0]), let minute = Int(hm[1]),
+                  (0...23).contains(hour), (0...59).contains(minute) else { return nil }
+            parts.year = currentYear
+            parts.hour = hour
+            parts.minute = minute
+            if let date = calendar.date(from: parts), date.timeIntervalSinceNow > 86400 {
+                parts.year = currentYear - 1
+            }
         } else {
-            comps.year = Int(timeOrYear) ?? currentYear
+            guard let year = Int(timeOrYear), year > 0 else { return nil }
+            parts.year = year
         }
-        return Calendar.current.date(from: comps) ?? Date()
+        return calendar.date(from: parts)
     }
 }
 
@@ -383,7 +397,7 @@ enum FTPClient {
         }
     }
 
-    static func listDirectory(_ config: FTPConfig, relativeDir: String) throws -> [SMBFileEntry] {
+    static func listDirectory(_ config: FTPConfig, relativeDir: String) throws -> [MediaFileEntry] {
         let urlString = buildURLString(config: config, relativePath: relativeDir, isDirectory: true)
         let curl = try makeEasyHandle(urlString: urlString, config: config, timeoutSec: 20)
         defer { curl_easy_cleanup(curl) }
@@ -399,10 +413,8 @@ enum FTPClient {
             throw FTPError.requestFailed(Int(rc.rawValue), errorMessage(rc))
         }
 
-        let listing = String(data: box.data, encoding: .utf8)
-            ?? String(data: box.data, encoding: .isoLatin1)
-            ?? ""
-        return FTPListingParser.parse(listing, relativeDir: relativeDir)
+        guard let listing = String(data: box.data, encoding: .utf8) else { throw FTPError.invalidListing("FTP 目录编码不是 UTF-8") }
+        return try FTPListingParser.parse(listing, relativeDir: relativeDir)
     }
 
     static func testConnection(_ config: FTPConfig) throws -> Int {
@@ -410,7 +422,7 @@ enum FTPClient {
         return entries.count
     }
 
-    static func listFilesRecursive(_ config: FTPConfig, maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [SMBFileEntry] {
+    static func listFilesRecursive(_ config: FTPConfig, maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [MediaFileEntry] {
         // Reuse a single FTP/FTPS control connection (CURL handle) across the entire directory tree walk
         let rootURL = buildURLString(config: config, relativePath: "", isDirectory: true)
         let curl = try makeEasyHandle(urlString: rootURL, config: config, timeoutSec: 20)
@@ -421,7 +433,7 @@ enum FTPClient {
         lumina_curl_setopt_writefn(curl, luminaCurlBufferWriteCallback)
         lumina_curl_setopt_ptr(curl, CURLOPT_WRITEDATA, ptr)
 
-        func listWithHandle(relativeDir: String) throws -> [SMBFileEntry] {
+        func listWithHandle(relativeDir: String) throws -> [MediaFileEntry] {
             let dirURL = buildURLString(config: config, relativePath: relativeDir, isDirectory: true)
             box.data.removeAll(keepingCapacity: true)
             lumina_curl_setopt_str(curl, CURLOPT_URL, dirURL)
@@ -430,10 +442,8 @@ enum FTPClient {
             guard rc == CURLE_OK else {
                 throw FTPError.requestFailed(Int(rc.rawValue), errorMessage(rc))
             }
-            let listing = String(data: box.data, encoding: .utf8)
-                ?? String(data: box.data, encoding: .isoLatin1)
-                ?? ""
-            return FTPListingParser.parse(listing, relativeDir: relativeDir)
+            guard let listing = String(data: box.data, encoding: .utf8) else { throw FTPError.invalidListing("FTP 目录编码不是 UTF-8") }
+            return try FTPListingParser.parse(listing, relativeDir: relativeDir)
         }
 
         return try RemoteDirectoryWalk.collect(maxDepth: maxDepth, onSkipped: onSkipped) { relDir in

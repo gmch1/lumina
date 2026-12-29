@@ -160,6 +160,21 @@ final class ScanSafetyTests: XCTestCase {
         XCTAssertTrue(db.fetchSources().isEmpty)
     }
 
+    func testSharedDownloadMarkersAcrossProtocols() throws {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let entries = ["Done.mkv", "Partial.mkv.!qB", "Busy.mp4", "Busy.mp4.!qB", "incomplete/Test.mkv"].map {
+            MediaFileEntry(relativePath: $0, name: ($0 as NSString).lastPathComponent,
+                         isDirectory: false, size: 8_000_000, modifiedAt: date, allocatedSize: 32_768)
+        }
+        for kind in [SourceKind.local, .smb, .webdav, .nfs, .ftp, .ftps] {
+            let source = MediaSource(name: "NAS", kind: kind)
+            let items = try LibraryManager.scannedItems(for: source, entries: entries)
+            let states = Dictionary(uniqueKeysWithValues: items.map { ($0.relativePath, $0.probeStatus) })
+            XCTAssertEqual(states, ["Done.mkv": .pending, "Partial.mkv.!qB": .downloading,
+                                    "Busy.mp4": .downloading, "incomplete/Test.mkv": .downloading])
+        }
+    }
+
     func testForceRefreshClearsDownloadingThumbnailReference() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

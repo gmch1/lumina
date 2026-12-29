@@ -435,11 +435,10 @@ public final class MainActivity extends Activity {
         count = ui.label("",13,DIM);
         summary.addView(count,flex());
         if (server.sources.length() > 1) {
-            var selectSource = ui.button("媒体库 ▾",false,this::selectSource);
-            selectSource.setBackgroundColor(0);
+            var selectSource = ui.tool("媒体库 ▾",this::selectSource);
             summary.addView(selectSource);
         }
-        var order = ui.button(SORTS[sort] + "  ▾",false,() -> {
+        var order = ui.tool(SORTS[sort] + "  ▾",() -> {
             present(new AlertDialog.Builder(this).setTitle("排序方式").setSingleChoiceItems(SORTS,sort,(d,index) -> {
                 sort = index;
                 d.dismiss();
@@ -447,8 +446,6 @@ public final class MainActivity extends Activity {
                 grid.setSelection(0);
             }).create());
         });
-        order.setPadding(ui.dp(10),0,0,0);
-        order.setBackgroundColor(0);
         order.setTextColor(ACCENT);
         summary.addView(order);
         body.addView(summary,FULL,ui.dp(48));
@@ -564,10 +561,7 @@ public final class MainActivity extends Activity {
                 tabs();
                 filter(true);
             });
-            tab.setMinHeight(ui.dp(layout > 0 ? 48 : 40));
-            tab.setTextColor(category == i ? ACCENT : DIM);
-            tab.setBackground(ui.box(category == i ? 0xff153833 : 0,18));
-            tab.setSelected(category == i);
+            ui.styleTab(tab, category == i);
             if (layout > 0) tab.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             nav.addView(tab,params);
         }
@@ -713,7 +707,7 @@ public final class MainActivity extends Activity {
         var arrow = ui.icon(R.drawable.ic_play,"继续播放",() -> play(film));
         arrow.setColorFilter(BG);
         arrow.setBackground(ui.box(ACCENT,24));
-        card.addView(arrow,ui.dp(44),ui.dp(44));
+        card.addView(arrow,ui.dp(CONTROL),ui.dp(CONTROL));
         card.setOnClickListener(v -> play(film));
         card.setOnLongClickListener(v -> { actions(film); return true; });
         var params = new LinearLayout.LayoutParams(FULL,WRAP);
@@ -809,8 +803,7 @@ public final class MainActivity extends Activity {
             more = ui.icon(R.drawable.ic_more,"影片操作",() -> actions(film));
             more.setFocusable(false);
             more.setColorFilter(DIM);
-            more.setPadding(ui.dp(8),ui.dp(8),0,ui.dp(8));
-            line.addView(more,ui.dp(32),ui.dp(46));
+            line.addView(more,ui.dp(CONTROL),ui.dp(CONTROL));
             addView(line,FULL,WRAP);
         }
 

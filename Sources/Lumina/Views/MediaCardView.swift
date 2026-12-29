@@ -188,17 +188,16 @@ struct MediaCardView: View {
                     Button { onPlay() } label: {
                         Label("继续播放", systemImage: "play.fill")
                             .foregroundStyle(LuminaUI.canvas)
-                            .padding(.horizontal, 18).frame(height: 36)
+                            .luminaActionLabel()
                             .background(accent, in: Capsule())
                     }
                     Button { onInspect() } label: {
                         Text("查看详情")
-                            .padding(.horizontal, 16).frame(height: 36)
+                            .luminaActionLabel()
                             .background(.white.opacity(0.13), in: Capsule())
                     }
                 }
                 .buttonStyle(.plain)
-                .font(.body.weight(.semibold))
                 .pointingHandCursor()
             }
             .padding(26)

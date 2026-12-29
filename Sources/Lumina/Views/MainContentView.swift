@@ -349,19 +349,20 @@ struct MainContentView: View {
     }
 
     private var topBarView: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: LuminaUI.Control.gap) {
             if selectedSeries != nil {
                 Button {
                     selectedSeries = nil
                 } label: {
                     Label("返回", systemImage: "chevron.left")
                         .font(.callout.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .frame(height: LuminaUI.Control.topBarButton)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(.ultraThinMaterial, in: Capsule())
             } else {
                 Text(currentPageTitle)
                     .font(LuminaUI.Font.pageTitle)
@@ -421,7 +422,7 @@ struct MainContentView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .frame(height: LuminaUI.Control.topBarButton)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(isSearchFocused ? Color.white.opacity(0.32) : Color.white.opacity(0.12), lineWidth: 0.8))
             .background(
@@ -445,16 +446,16 @@ struct MainContentView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "airplayvideo")
                             .font(.caption)
-                            .foregroundStyle(dlnaHost.paused ? Color.orange : Color.green)
+                            .foregroundStyle((dlnaHost.paused || dlnaHost.reconnecting) ? Color.orange : Color.green)
                         Text(dlnaHost.activeDeviceName)
                             .frame(maxWidth: 90)
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .frame(height: LuminaUI.Control.topBarButton)
                     .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke((dlnaHost.paused ? Color.orange : Color.green).opacity(0.42), lineWidth: 0.8))
+                    .overlay(Capsule().stroke(((dlnaHost.paused || dlnaHost.reconnecting) ? Color.orange : Color.green).opacity(0.42), lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
@@ -472,17 +473,12 @@ struct MainContentView: View {
                     remoteServer.refreshAddresses()
                     showWebQRPopover.toggle()
                 } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(Color.green)
-                            .frame(width: 6.5, height: 6.5)
-                        Image(systemName: "qrcode")
-                            .accessibilityLabel("网页服务")
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(Color.green.opacity(0.38), lineWidth: 0.8))
+                    Image(systemName: "qrcode")
+                        .luminaToolIcon()
+                        .overlay(alignment: .topTrailing) {
+                            Circle().fill(Color.green).frame(width: 7, height: 7)
+                        }
+                        .accessibilityLabel("网页服务")
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
@@ -541,10 +537,7 @@ struct MainContentView: View {
                     confirmQuickClearProgress = true
                 } label: {
                     Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
-                        .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(Color.indigo.opacity(0.35), lineWidth: 0.7))
+                        .luminaToolIcon()
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
@@ -581,10 +574,7 @@ struct MainContentView: View {
                     showPinSheet = true
                 } label: {
                     Image(systemName: "key")
-                        .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
-                        .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
+                        .luminaToolIcon()
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
@@ -610,10 +600,7 @@ struct MainContentView: View {
                     .overlay(Capsule().stroke(Color.cyan.opacity(0.45), lineWidth: 0.8))
                 } else {
                     Image(systemName: "waveform.path.ecg")
-                        .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
-                        .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.7))
+                        .luminaToolIcon()
                 }
             }
             .buttonStyle(.plain)
@@ -635,9 +622,7 @@ struct MainContentView: View {
                 }
             } label: {
                 Image(systemName: "arrow.clockwise")
-                    .font(.system(size: LuminaUI.Icon.sm, weight: .medium))
-                    .frame(width: LuminaUI.Control.topBarButton, height: LuminaUI.Control.topBarButton)
-                    .background(.ultraThinMaterial, in: Circle())
+                    .luminaToolIcon()
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)

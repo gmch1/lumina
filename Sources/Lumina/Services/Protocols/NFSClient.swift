@@ -273,24 +273,30 @@ final class NFSReadHandle {
         return buffer
     }
 
-    func close() {
-        guard let ctx else { return }
-        if isHealthy {
-            if let fh {
-                // Per libnfs.h, nfs_close consumes `fh` even on error; always nil immediately!
-                self.fh = nil
-                _ = nfs_close(ctx, fh)
+    private let closeLock = NSLock()
+    private static let closeQueue = DispatchQueue(label: "com.lumina.nfs.close", qos: .utility, attributes: .concurrent)
+
+    func close(nonBlocking: Bool = false) {
+        closeLock.lock()
+        guard let context = ctx else { closeLock.unlock(); return }
+        let file = fh
+        let healthy = isHealthy
+        ctx = nil
+        fh = nil
+        closeLock.unlock()
+
+        let dispose = {
+            if healthy {
+                if let file { _ = nfs_close(context, file) }
+                _ = nfs_umount(context)
             }
-            _ = nfs_umount(ctx)
-        } else {
-            self.fh = nil
+            nfs_destroy_context(context)
         }
-        nfs_destroy_context(ctx)
-        self.ctx = nil
+        if nonBlocking { Self.closeQueue.async(execute: dispose) } else { dispose() }
     }
 
     deinit {
-        close()
+        close(nonBlocking: true)
     }
 }
 
@@ -430,7 +436,7 @@ enum NFSClient {
         return count
     }
 
-    static func listDirectory(_ config: NFSConfig, relativeDir: String) throws -> [SMBFileEntry] {
+    static func listDirectory(_ config: NFSConfig, relativeDir: String) throws -> [MediaFileEntry] {
         let nfs = try connect(config)
         defer {
             nfs_umount(nfs)
@@ -443,7 +449,7 @@ enum NFSClient {
         }
         defer { nfs_closedir(nfs, dir) }
 
-        var entries: [SMBFileEntry] = []
+        var entries: [MediaFileEntry] = []
         while let entPtr = nfs_readdir(nfs, dir) {
             let ent = entPtr.pointee
             guard let namePtr = ent.name else { continue }
@@ -455,7 +461,7 @@ enum NFSClient {
             let isDir = (ent.type == NF3DIR.rawValue) || ((ent.mode & UInt32(S_IFMT)) == UInt32(S_IFDIR))
             let isFile = (ent.type == NF3REG.rawValue) || ((ent.mode & UInt32(S_IFMT)) == UInt32(S_IFREG))
             guard isDir || isFile else { continue }
-            entries.append(SMBFileEntry(
+            entries.append(MediaFileEntry(
                 relativePath: rel,
                 name: name,
                 isDirectory: isDir,
@@ -466,7 +472,7 @@ enum NFSClient {
         return entries
     }
 
-    static func listFilesRecursive(_ config: NFSConfig, maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [SMBFileEntry] {
+    static func listFilesRecursive(_ config: NFSConfig, maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [MediaFileEntry] {
         let nfs = try connect(config)
         defer {
             nfs_umount(nfs)
@@ -482,7 +488,7 @@ enum NFSClient {
                 throw NFSError.openDirFailed(fullDir, lastError(nfs))
             }
             defer { nfs_closedir(nfs, dir) }
-            var collected: [SMBFileEntry] = []
+            var collected: [MediaFileEntry] = []
             var subdirs: [String] = []
             while let entPtr = nfs_readdir(nfs, dir) {
                 try Task.checkCancellation()
@@ -499,7 +505,7 @@ enum NFSClient {
                     subdirs.append(childRel)
                 } else if isFile {
                     let alloc: Int64? = ent.used > 0 ? Int64(ent.used) : (ent.blocks > 0 ? Int64(ent.blocks) * 512 : nil)
-                    collected.append(SMBFileEntry(
+                    collected.append(MediaFileEntry(
                         relativePath: childRel,
                         name: name,
                         isDirectory: false,

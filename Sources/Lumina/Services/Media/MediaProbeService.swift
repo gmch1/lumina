@@ -102,19 +102,12 @@ enum DownloadCompletenessDetector {
         return false
     }
 
-    /// True when the filesystem's actual on-disk allocated bytes are significantly smaller than
-    /// the logical file size (e.g. Finder showing "2.87 GB（磁盘上的 989.9 MB）" for a sparse BT download).
-    /// Tolerates ~3% / 4 MB slack so compressed filesystems (ZFS/Btrfs/APFS) on finished videos never false-positive.
-    static func isSparseIncomplete(logicalSize: Int64, allocatedSize: Int64?) -> Bool {
-        guard let alloc = allocatedSize, logicalSize >= Int64(1024 * 1024) else {
-            return false
-        }
-        if alloc <= 0 {
-            return true
-        }
-        guard alloc < logicalSize else { return false }
-        let missingBytes = logicalSize - alloc
-        return missingBytes >= Int64(4 * 1024 * 1024) && (alloc * 100 < logicalSize * 97)
+    /// Allocation and sparse attributes describe storage, not download progress.
+    /// Unknown lengths require metadata lookup, never a synthetic zero length.
+    static func hasDownloadMarker(path: String, size: Int64?, isVideo: Bool, paths: Set<String>) -> Bool {
+        hasTempDownloadExtension(path) || isInIncompleteDirectory(path)
+            || (isVideo && size.map { $0 < 16 * 1024 } == true)
+            || hasDownloadingCompanion(relativePath: path, allLowercasePaths: paths)
     }
 
     /// True if a BitTorrent / download-manager control file exists beside `relativePath`.
@@ -128,22 +121,10 @@ enum DownloadCompletenessDetector {
         return false
     }
 
-    /// Fast sparse-allocation + multi-point sampling check to catch qBittorrent/BT files
-    /// (including sparse files where on-disk allocated size < logical size, e.g. 989 MB / 2.87 GB).
+    /// Check file content even when a NAS reports a small allocated size.
     static func isIncompleteVideo(reader: RandomAccessByteReader, fileName: String, sampleCount: Int = 17) -> Bool {
-        if hasTempDownloadExtension(fileName) {
-            return true
-        }
         let total = reader.totalSize
-        // 0-byte or <16 KB video file is never a valid playable video (e.g. freshly started sparse qBittorrent file)
-        if total < Int64(16 * 1024) {
-            return true
-        }
-        // Authoritative filesystem sparse check (0 video-byte reads!):
-        // catches SMB2 SPARSE_FILE flag or allocation_size < logical size (exact metric Finder displays!)
-        if reader.isSparseFile || isSparseIncomplete(logicalSize: total, allocatedSize: reader.allocatedSize) {
-            return true
-        }
+        if hasTempDownloadExtension(fileName) || total < 16 * 1024 { return true }
 
         let chunkSize = 4096
         let effectiveName = stripTempDownloadExtension(from: fileName) ?? fileName
@@ -250,6 +231,43 @@ extension DatabaseManager.ProbeUpdateBatchItem {
     }
 }
 
+/// Bound blocking NAS and decoder work across desktop and headless tasks together.
+/// The caller still owns cancellation, session validation and database publication.
+enum LibraryProbeQueue {
+    private static let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.lumina.library.probe"
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = 1
+        return queue
+    }()
+
+    static func configureConcurrency() -> Int {
+        let limit = PowerStateMonitor.canRunBackgroundWorkNow ? 3 : 1
+        queue.maxConcurrentOperationCount = limit
+        return limit
+    }
+
+    static func probe(_ item: MediaItem, input: String, access: RemoteSourceAccess?, isPrivate: Bool,
+                      isValid: @escaping @Sendable () -> Bool) async -> MediaProbeResult? {
+        let cancelled = AtomicFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.addOperation {
+                    guard !cancelled.isSet, isValid() else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: MediaProbeService.probeLibraryItem(
+                        item, input: input, access: access, isPrivate: isPrivate))
+                }
+            }
+        } onCancel: {
+            cancelled.set()
+        }
+    }
+}
+
 enum MediaProbeService {
     /// The decoder writes before SQLite validates the fingerprint. Give every attempt
     /// its own cover path so a late write cannot replace another probe's image.
@@ -345,7 +363,6 @@ enum MediaProbeService {
     ) -> MediaProbeResult? {
         // Fast pre-check (~10-15ms): detect qBittorrent temp files & sparse/preallocated BT zero holes before spawning ffprobe/ffmpeg
         var precheckReader: RandomAccessByteReader?
-        var precheckFileSize: Int64 = -1
         if !fileName.isEmpty {
             let samples: Int
             if let (access, relPath, knownSize) = remoteAccess {
@@ -360,7 +377,6 @@ enum MediaProbeService {
             } else {
                 samples = 17
             }
-            if let r = precheckReader { precheckFileSize = r.totalSize }
             if DownloadCompletenessDetector.hasTempDownloadExtension(fileName)
                 || (precheckReader.map { DownloadCompletenessDetector.isIncompleteVideo(reader: $0, fileName: fileName, sampleCount: samples) } ?? false) {
                 precheckReader = nil
@@ -472,16 +488,7 @@ enum MediaProbeService {
                 timeout: 25
             ) else {
                 precheckReader = nil
-                // If ffprobe couldn't even parse container headers on a readable file, treat it as incomplete/downloading
-                // rather than leaving it unbadged & falsely playable.
-                if precheckFileSize >= 0 {
-                    return MediaProbeResult(
-                        duration: 0, width: 0, height: 0,
-                        videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
-                        thumbnailPath: nil, needsTimelineFix: false, timelineIssue: nil,
-                        capturedAt: nil, cameraModel: nil, isIncompleteDownload: true
-                    )
-                }
+                // A timeout or unsupported codec is a probe failure, not evidence of a download.
                 return nil
             }
 
@@ -550,11 +557,7 @@ enum MediaProbeService {
             thumbPath = extractSmartThumbnail(input: previewInput, duration: duration, itemId: itemId, isPrivate: isPrivate)
         }
 
-        // Post-probe completeness guard: if ffprobe succeeded on the header (e.g. qBittorrent
-        // "download first and last pieces first") but ffmpeg could not decode a single keyframe
-        // across 3 interior timestamps, the video payload is incomplete / missing pieces!
-        let missingMediaPayload = (thumbPath == nil && duration > 5 && width > 0)
-
+        // Metadata remains useful even when decoding or persisting a cover failed.
         return MediaProbeResult(
             duration: duration,
             width: width,
@@ -568,7 +571,7 @@ enum MediaProbeService {
             timelineIssue: timelineIssue,
             capturedAt: capturedAt,
             cameraModel: nil,
-            isIncompleteDownload: missingMediaPayload
+            isIncompleteDownload: false
         )
     }
 

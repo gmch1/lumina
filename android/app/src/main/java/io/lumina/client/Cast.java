@@ -123,7 +123,7 @@ final class Cast {
         list.removeAllViews();
         String active = data.optString("active");
         if (!active.isEmpty()) {
-            heading((data.optBoolean("paused") ? "已暂停" : "播放中")+"  ·  "+data.optString("activeDeviceName"));
+            heading((data.optBoolean("reconnecting") ? "正在重连…" : data.optBoolean("paused") ? "已暂停" : "播放中")+"  ·  "+data.optString("activeDeviceName"));
             var title = host.ui.label(data.optString("title"),19,TEXT);
             title.setMaxLines(2);
             list.addView(title,FULL,WRAP);

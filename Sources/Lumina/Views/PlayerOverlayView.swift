@@ -463,7 +463,7 @@ struct PlayerOverlayView: View {
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .frame(height: LuminaUI.Control.playerButton)
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.8))
             }
@@ -589,7 +589,7 @@ struct PlayerOverlayView: View {
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .frame(height: LuminaUI.Control.playerButton)
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.8))
             }
@@ -728,7 +728,7 @@ struct PlayerOverlayView: View {
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 11)
-                    .padding(.vertical, 8)
+                    .frame(height: LuminaUI.Control.playerButton)
                     .background(.ultraThinMaterial, in: Capsule())
                     .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.8))
             }
@@ -819,13 +819,15 @@ struct PlayerOverlayView: View {
 
                 Spacer()
 
-                HStack(spacing: 22) {
+                HStack(spacing: 24) {
                     Button {
                         seekRelativePlayback(-10)
                         revealHUD()
                     } label: {
                         Image(systemName: "gobackward.10")
-                            .font(.title3)
+                            .font(.system(size: 22, weight: .medium))
+                            .frame(width: LuminaUI.Control.transport, height: LuminaUI.Control.transport)
+                            .background(.white.opacity(0.10), in: Circle())
                     }
                     .buttonStyle(.plain)
                     .pointingHandCursor()
@@ -836,8 +838,9 @@ struct PlayerOverlayView: View {
                     } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 24, weight: .semibold))
-                            .frame(width: 46, height: 46)
-                            .background(.white.opacity(0.18), in: Circle())
+                            .frame(width: LuminaUI.Control.transport, height: LuminaUI.Control.transport)
+                            .foregroundStyle(LuminaUI.canvas)
+                            .background(.white, in: Circle())
                     }
                     .buttonStyle(.plain)
                     .pointingHandCursor()
@@ -847,7 +850,9 @@ struct PlayerOverlayView: View {
                         revealHUD()
                     } label: {
                         Image(systemName: "goforward.10")
-                            .font(.title3)
+                            .font(.system(size: 22, weight: .medium))
+                            .frame(width: LuminaUI.Control.transport, height: LuminaUI.Control.transport)
+                            .background(.white.opacity(0.10), in: Circle())
                     }
                     .buttonStyle(.plain)
                     .pointingHandCursor()
@@ -924,7 +929,7 @@ struct PlayerOverlayView: View {
         Image(systemName: systemName)
             .font(.callout.weight(.medium))
             .foregroundStyle(.white)
-            .frame(width: 34, height: 34)
+            .frame(width: LuminaUI.Control.playerButton, height: LuminaUI.Control.playerButton)
             .background(.ultraThinMaterial, in: Circle())
             .overlay(Circle().stroke(.white.opacity(0.18), lineWidth: 0.8))
     }

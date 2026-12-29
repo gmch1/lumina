@@ -98,10 +98,10 @@ export default function Cast({ item, player, api, close, onStatus }) {
     return () => c.abort()
   }, [api, item, send])
   useEffect(() => {
-    if (!active || paused || busy) return
+    if (!active || paused || busy || data.reconnecting) return
     const id = setInterval(() => setPos((p) => Math.min(p + 1, duration || Infinity)), 1000)
     return () => clearInterval(id)
-  }, [active, paused, busy, duration])
+  }, [active, paused, busy, duration, data.reconnecting])
   const commit = useEvent((e) => {
     if (!busy) send('seek', active, Number(e.target.value))
     setDrag(null)
@@ -152,8 +152,8 @@ export default function Cast({ item, player, api, close, onStatus }) {
       <div id="castControls" hidden={!active}>
         <div id="castPlaying">
           <div className="cast-state">
-            <span>{paused ? '已暂停' : '播放中'}</span> {data.activeDeviceName} ·{' '}
-            {data.compatible ? '兼容' : '原画'}
+            <span>{data.reconnecting ? '正在重连…' : paused ? '已暂停' : '播放中'}</span>{' '}
+            {data.activeDeviceName} · {data.compatible ? '兼容' : '原画'}
           </div>
           <strong>{data.title}</strong>
         </div>

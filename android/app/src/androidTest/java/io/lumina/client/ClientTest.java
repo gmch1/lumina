@@ -63,6 +63,21 @@ public class ClientTest {
         }
     }
 
+    private static void checkTransportPosition() {
+        onView(withContentDescription("播放")).check((view, error) -> {
+            if (error != null) throw error;
+            android.view.View stage = view.getRootView();
+            int[] location = new int[2];
+            view.getLocationInWindow(location);
+            float center = (location[1]+view.getHeight()/2f)/stage.getHeight();
+            if (Playback.isTall(stage.getWidth(),stage.getHeight())) {
+                assertTrue("Portrait transport must be below the center",center > .60f && center < .86f);
+            } else {
+                assertTrue("Landscape transport should stay centered",center > .32f && center < .62f);
+            }
+        });
+    }
+
     @Test public void browsePlayAndSync() throws Exception {
         var inst = InstrumentationRegistry.getInstrumentation();
         var prefs = inst.getTargetContext().getSharedPreferences("connection",0);
@@ -180,6 +195,7 @@ public class ClientTest {
                 onView(isAssignableFrom(android.view.TextureView.class)).perform(click());
                 SystemClock.sleep(android.view.ViewConfiguration.getDoubleTapTimeout()+150);
                 onView(withContentDescription("暂停")).perform(click());
+                checkTransportPosition();
                 onView(withContentDescription("播放设置")).perform(click());
                 onView(withText("锁定触摸")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
                 onView(withContentDescription("解除触摸锁定")).perform(click());
@@ -187,6 +203,7 @@ public class ClientTest {
                 SystemClock.sleep(900);
                 scene.onActivity(a -> assertEquals(android.content.res.Configuration.ORIENTATION_LANDSCAPE,
                         a.getResources().getConfiguration().orientation));
+                checkTransportPosition();
                 onView(withContentDescription("铺满画面")).perform(click());
                 SystemClock.sleep(500);
                 onView(withContentDescription("适应画面")).perform(click());
@@ -195,6 +212,7 @@ public class ClientTest {
                 onView(withContentDescription("退出全屏")).perform(click());
                 SystemClock.sleep(900);
                 onView(withContentDescription("播放")).check(matches(isDisplayed()));
+                checkTransportPosition();
                 var progress = saves.poll(6,TimeUnit.SECONDS);
                 assertNotNull(progress);
                 assertEquals(endpoint,progress.getHeader("Origin"));

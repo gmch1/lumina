@@ -68,10 +68,11 @@ async function check(browser, width, privateSpace) {
     if (width === 1360) {
       const stale = await takeList();
       await stale.fulfill({json: {
-        active: 'device', title: '旧回报', duration: 600, position: 10, sources: ['library'],
+        active: 'device', reconnecting: true, title: '旧回报', duration: 600, position: 10, sources: ['library'],
         devices: [{id: 'device', name: '客厅电视'}]
       }});
       await page.waitForFunction(() => document.querySelector('#castPlaying').textContent.includes('旧回报'));
+      assert((await page.locator('#castPlaying').textContent()).includes('正在重连'));
       assert(Number(await page.locator('#castSeek').inputValue()) >= 72);
     }
     await page.locator('[data-transport=stop]').click();

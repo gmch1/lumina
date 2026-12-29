@@ -189,7 +189,7 @@ final class SubtitleAndLibraryTypeTests: XCTestCase {
         XCTAssertTrue(DownloadCompletenessDetector.isIncompleteVideo(reader: SubtitleTestReader(badHeadMKV), fileName: "bad_head.mkv"))
 
         // 5. Valid MP4 with ftyp atom -> NOT incomplete
-        var validMP4 = Data(repeating: 0x3C, count: 400_000)
+        var validMP4 = Data(repeating: 0x3C, count: 8 * 1024 * 1024)
         validMP4.replaceSubrange(4..<8, with: Data("ftyp".utf8))
         XCTAssertFalse(DownloadCompletenessDetector.isIncompleteVideo(reader: SubtitleTestReader(validMP4), fileName: "good.mp4"))
 
@@ -213,12 +213,12 @@ final class SubtitleAndLibraryTypeTests: XCTestCase {
         almostDoneMKV.replaceSubrange(holeStart..<(holeStart + 80_000), with: Data(repeating: 0x00, count: 80_000))
         XCTAssertTrue(DownloadCompletenessDetector.isIncompleteVideo(reader: SubtitleTestReader(almostDoneMKV), fileName: "almost_done.mkv"))
 
-        // 9. Sparse file allocation check (Finder: logical 2.87 GB vs on-disk 989.9 MB) -> caught immediately!
-        XCTAssertTrue(DownloadCompletenessDetector.isSparseIncomplete(logicalSize: 2_873_096_091, allocatedSize: 989_900_000))
-        XCTAssertFalse(DownloadCompletenessDetector.isSparseIncomplete(logicalSize: 2_873_096_091, allocatedSize: 2_873_098_240))
-        XCTAssertFalse(DownloadCompletenessDetector.isSparseIncomplete(logicalSize: 2_873_096_091, allocatedSize: 2_850_000_000))
-        let sparseReader = SubtitleTestReader(validMP4, logicalSize: 2_873_096_091, allocatedSize: 989_900_000)
-        XCTAssertTrue(DownloadCompletenessDetector.isIncompleteVideo(reader: sparseReader, fileName: "sparse.mp4"))
+        // Identical payloads must classify alike on compressed and sparse-capable volumes.
+        for allocated in [Int64?.none, 0, 32_768, Int64(validMP4.count)] {
+            let reader = SubtitleTestReader(validMP4, allocatedSize: allocated)
+            XCTAssertFalse(DownloadCompletenessDetector.isIncompleteVideo(reader: reader, fileName: "done.mp4"))
+        }
+        XCTAssertFalse(DownloadCompletenessDetector.hasDownloadMarker(path: "film.mp4", size: nil, isVideo: true, paths: []))
 
         // 10. qBittorrent `incomplete/` staging directory detection
         XCTAssertTrue(DownloadCompletenessDetector.isInIncompleteDirectory("downloads/incomplete/Demo/movie.mp4"))

@@ -467,7 +467,7 @@ struct LibrarySourceView: View {
                         Label("更新媒体信息", systemImage: "sparkles")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
+                            .frame(height: LuminaUI.Control.topBarButton)
                             .background(.white.opacity(0.12), in: Capsule())
                             .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.7))
                     }

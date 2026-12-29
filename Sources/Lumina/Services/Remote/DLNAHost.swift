@@ -133,6 +133,7 @@ final class DLNAHost: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var position = 0.0
     @Published private(set) var paused = false
+    @Published private(set) var reconnecting = false
     @Published private(set) var activeSubtitles: [DLNASubtitleOption] = []
     @Published private(set) var activeSubtitleIndex: Int?
     private var pendingItem: UUID?
@@ -171,6 +172,20 @@ final class DLNAHost: ObservableObject {
     private var monitor: NWPathMonitor?
     private var timer: Timer?
     private var lastSeen: [String: Date] = [:]
+    private var missedPolls = 0
+    private var controlRevision: UInt64 = 0
+
+    private func markRendererAlive(_ id: String) {
+        lastSeen[id] = Date()
+        missedPolls = 0
+        if reconnecting { reconnecting = false }
+    }
+
+    private func stillPolling(_ renderer: DLNARenderer, revision: UInt64) -> Bool {
+        !Task.isCancelled && !busy && revision == controlRevision && activeID == renderer.id
+            && devices.first(where: { $0.id == renderer.id })?.transport.url == renderer.transport.url
+    }
+
     private var pending = Set<String>()
     private var lastAttempt: [String: Date] = [:]
     private var transportTask: Task<Void, Error>?
@@ -339,9 +354,11 @@ final class DLNAHost: ObservableObject {
                     guard let self, self.generation == run else { return }
                     let seen = self.lastSeen
                     self.devices.removeAll { Date().timeIntervalSince(seen[$0.id] ?? .distantPast) > 155 }
-                    if let active = self.activeID, !self.devices.contains(where: { $0.id == active }) {
+                    // During a handoff the running command belongs to the new renderer.
+                    if self.pendingItem == nil, let active = self.activeID,
+                       !self.devices.contains(where: { $0.id == active }) {
                         self.transportTask?.cancel()
-                        self.resetPlayback()
+                        self.resetPlayback(persistProgress: true)
                     }
                     self.lastAttempt = self.lastAttempt.filter { Date().timeIntervalSince($0.value) < 30 }
                     self.lastSeen = self.lastSeen.filter { Date().timeIntervalSince($0.value) < 155 }
@@ -440,7 +457,9 @@ final class DLNAHost: ObservableObject {
         seekSettleUntil = .distantPast
         position = 0
         paused = false
+        missedPolls = 0
         activeID = nil
+        reconnecting = false
         playingTitle = ""
         compatible = false
         duration = 0
@@ -448,7 +467,7 @@ final class DLNAHost: ObservableObject {
         activeSubtitleIndex = nil
     }
 
-    private func follow(_ renderer: DLNARenderer, itemId: UUID) {
+    private func follow(_ deviceID: String, itemId: UUID) {
         polling?.cancel()
         ticker?.cancel()
 
@@ -456,7 +475,7 @@ final class DLNAHost: ObservableObject {
         ticker = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
-                guard let self, !self.busy, !self.paused, Date().timeIntervalSince(self.lastReport) < 6, self.activeID == renderer.id else { continue }
+                guard let self, !self.busy, !self.paused, !self.reconnecting, Date().timeIntervalSince(self.lastReport) < 6, self.activeID == deviceID else { continue }
                 if self.duration > 1 {
                     if self.position < self.duration {
                         self.position = min(self.duration, self.position + 1)
@@ -471,8 +490,17 @@ final class DLNAHost: ObservableObject {
             var stoppedStrikes = 0
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
-                guard let self, !self.busy, self.activeID == renderer.id else { continue }
-                guard let state = try? await renderer.transportState(), !Task.isCancelled, !self.busy else { continue }
+                guard let self, !self.busy, self.activeID == deviceID,
+                      let renderer = self.devices.first(where: { $0.id == deviceID }) else { continue }
+                let revision = self.controlRevision
+                let response = try? await renderer.transportState()
+                guard self.stillPolling(renderer, revision: revision) else { continue }
+                guard let state = response else {
+                    self.missedPolls += 1
+                    if self.missedPolls >= 3 && !self.reconnecting { self.reconnecting = true }
+                    continue
+                }
+                self.markRendererAlive(deviceID)
                 if ["STOPPED", "NO_MEDIA_PRESENT"].contains(state) {
                     // Lebo Cast briefly reports STOPPED while switching streams or buffering right after Seek.
                     if Date() < self.seekSettleUntil { continue }
@@ -489,7 +517,7 @@ final class DLNAHost: ObservableObject {
                 } else if state == "PLAYING" {
                     self.paused = false
                 }
-                guard let info = try? await renderer.position(), !Task.isCancelled, !self.busy else { continue }
+                guard let info = try? await renderer.position(), self.stillPolling(renderer, revision: revision) else { continue }
                 if let reportedDur = info.duration, reportedDur.isFinite, reportedDur > 1, self.duration <= 1 {
                     self.duration = reportedDur
                 }
@@ -522,6 +550,9 @@ final class DLNAHost: ObservableObject {
         guard let renderer = devices.first(where: { $0.id == deviceID }) else { throw DLNAError.unavailable }
         guard seconds.isFinite, seconds >= 0, seconds <= 604800 else { throw DLNAError.invalid }
         let run = generation
+        controlRevision &+= 1
+        // Reserve the target while subtitle lookup and SOAP setup are in flight.
+        if action == "cast" { lastSeen[renderer.id] = Date() }
         busy = true
         pendingItem = action == "cast" ? itemID : nil
         webCommand = fromWeb
@@ -578,6 +609,11 @@ final class DLNAHost: ObservableObject {
                 }
                 UserDefaults.standard.set(renderer.id, forKey: "dlna.lastDevice")
                 self.sortDevices()
+                if !self.devices.contains(where: { $0.id == renderer.id }) {
+                    self.devices.append(renderer)
+                    self.sortDevices()
+                }
+                self.markRendererAlive(renderer.id)
                 self.activeID = renderer.id
                 self.playingTitle = item.title
                 self.duration = item.duration
@@ -590,7 +626,7 @@ final class DLNAHost: ObservableObject {
                     self.lastPersistedPosition = startPos
                     self.seekSettleUntil = Date().addingTimeInterval(4.5)
                 }
-                self.follow(renderer, itemId: item.id)
+                self.follow(renderer.id, itemId: item.id)
                 if seconds > 1 && !convert {
                     let resumed = (try? await renderer.resumePlayback(at: seconds)) ?? false
                     try Task.checkCancellation()
@@ -678,5 +714,6 @@ final class DLNAHost: ObservableObject {
         }
         transportTask = task
         try await task.value
+        if generation == run && activeID == deviceID { markRendererAlive(deviceID) }
     }
 }

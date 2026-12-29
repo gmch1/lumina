@@ -66,8 +66,7 @@ struct SeriesDetailView: View {
                                             .fontWeight(.semibold)
                                     }
                                     .foregroundStyle(.white.opacity(0.65))
-                                    .padding(.horizontal, LuminaUI.Control.pillPadH)
-                                    .padding(.vertical, LuminaUI.Control.pillPadV)
+                                    .luminaActionLabel()
                                     .background(.white.opacity(0.12), in: Capsule())
                                 } else {
                                     Button {
@@ -85,8 +84,7 @@ struct SeriesDetailView: View {
                                                 .fontWeight(.semibold)
                                         }
                                         .foregroundStyle(.black)
-                                        .padding(.horizontal, LuminaUI.Control.pillPadH)
-                                        .padding(.vertical, LuminaUI.Control.pillPadV)
+                                        .luminaActionLabel()
                                         .background(.white, in: Capsule())
                                     }
                                     .buttonStyle(.plain)
@@ -106,10 +104,8 @@ struct SeriesDetailView: View {
                                 }
                             } label: {
                                 Label("删除剧集", systemImage: "trash")
-                                    .font(.callout.weight(.medium))
                                     .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.43))
-                                    .padding(.horizontal, LuminaUI.Control.secondaryPillPadH)
-                                    .padding(.vertical, LuminaUI.Control.secondaryPillPadV)
+                                    .luminaActionLabel()
                                     .background(Color.red.opacity(0.16), in: Capsule())
                                     .overlay(Capsule().stroke(Color.red.opacity(0.32), lineWidth: 0.8))
                             }

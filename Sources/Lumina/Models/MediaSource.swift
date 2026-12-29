@@ -160,7 +160,7 @@ struct MediaSource: Identifiable, Hashable, Codable {
         smbUsername: String? = nil,
         keychainAccount: String? = nil,
         useTLS: Bool = true,
-        allowInsecureTLS: Bool = true,
+        allowInsecureTLS: Bool = false,
         createdAt: Date = Date(),
         lastScannedAt: Date? = nil
     ) {

@@ -496,9 +496,9 @@ struct DLNATransportView: View {
 
             HStack(spacing: 6) {
                 Circle()
-                    .fill(host.paused ? Color.orange : Color.green)
+                    .fill(host.paused || host.reconnecting ? Color.orange : Color.green)
                     .frame(width: 6, height: 6)
-                Text("\(host.activeDeviceName) · \(host.paused ? "已暂停" : "播放中")")
+                Text("\(host.activeDeviceName) · \(host.reconnecting ? "正在重连…" : host.paused ? "已暂停" : "播放中")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

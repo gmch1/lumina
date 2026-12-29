@@ -45,6 +45,7 @@ private final class WebDAVRangeTaskContext {
     let maxBytesFor200: Int
     let sem = DispatchSemaphore(value: 0)
     var statusCode: Int = 0
+    var response: HTTPURLResponse?
     var receivedData = Data()
     var satisfiedEarly = false
     var rejectedOversized200 = false
@@ -103,7 +104,13 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
             return
         }
         ctx.statusCode = http.statusCode
+        ctx.response = http
         if http.statusCode == 206 {
+            guard WebDAVClient.validRange(http.value(forHTTPHeaderField: "Content-Range"),
+                                          offset: ctx.requestedOffset, length: ctx.requestedLength) else {
+                completionHandler(.cancel)
+                return
+            }
             let reserve = min(ctx.requestedLength, 4 * 1024 * 1024)
             if reserve > 0 { ctx.receivedData.reserveCapacity(reserve) }
             completionHandler(.allow)
@@ -172,12 +179,25 @@ private final class WebDAVSessionDelegate: NSObject, URLSessionDelegate, URLSess
             return
         }
         if (method == NSURLAuthenticationMethodHTTPBasic || method == NSURLAuthenticationMethodHTTPDigest),
-           let u = username, !u.isEmpty {
+           challenge.previousFailureCount == 0, let u = username, !u.isEmpty {
             let cred = URLCredential(user: u, password: password ?? "", persistence: .forSession)
             completionHandler(.useCredential, cred)
             return
         }
         completionHandler(.performDefaultHandling, nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        // Never send credentials to a different endpoint or let DELETE become a GET.
+        guard let original = task.originalRequest, let from = original.url, let to = request.url,
+              WebDAVClient.sameOrigin(from, to),
+              original.httpMethod == request.httpMethod, original.httpMethod != "DELETE" else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 
     func urlSession(
@@ -216,12 +236,16 @@ final class WebDAVSessionPool: @unchecked Sendable {
         return "\(isPrivate ? "p" : "n")|\(config.scheme)|\(config.host):\(config.port)|\(config.allowInsecureTLS ? "1" : "0")|\(config.username ?? "")|\(passHash)"
     }
 
-    func session(for config: WebDAVConfig, isPrivate: Bool) -> URLSession {
-        let key = Self.poolKey(config: config, isPrivate: isPrivate)
+    func session(for config: WebDAVConfig, isPrivate: Bool, generation: UInt64?) throws -> URLSession {
+        let key = Self.poolKey(config: config, isPrivate: isPrivate) + "|" + (generation.map(String.init) ?? "normal")
         let now = Date()
         var evicted: [URLSession] = []
 
         lock.lock()
+        if isPrivate && generation.map({ PrivateSpaceManager.shared.isSessionValid(generation: $0) }) != true {
+            lock.unlock()
+            throw CancellationError()
+        }
         if var existing = entries[key] {
             existing.lastUsedAt = now
             entries[key] = existing
@@ -295,15 +319,17 @@ final class WebDAVReadHandle {
     let fileURL: URL
     let fileSize: Int64
     private let isPrivate: Bool
+    private let generation: UInt64?
     private let taskLock = NSLock()
     private var activeTask: URLSessionDataTask?
     private var isClosed = false
 
-    init(config: WebDAVConfig, relativePath: String, knownFileSize: Int64? = nil, isPrivate: Bool = false) throws {
+    init(config: WebDAVConfig, relativePath: String, knownFileSize: Int64? = nil, isPrivate: Bool = false, generation: UInt64? = nil) throws {
+        self.generation = isPrivate ? (generation ?? PrivateSpaceManager.shared.currentSessionGeneration()) : nil
         self.config = config
         self.isPrivate = isPrivate
         self.fileURL = try WebDAVClient.buildURL(config: config, relativePath: relativePath, isDirectory: false)
-        let session = WebDAVSessionPool.shared.session(for: config, isPrivate: isPrivate)
+        let session = try WebDAVSessionPool.shared.session(for: config, isPrivate: isPrivate, generation: self.generation)
 
         if let known = knownFileSize, known > 0 {
             self.fileSize = known
@@ -322,13 +348,13 @@ final class WebDAVReadHandle {
         taskLock.unlock()
 
         // Always fetch current live pooled session (prevents using an invalidated/evicted URLSession!)
-        let session = WebDAVSessionPool.shared.session(for: config, isPrivate: isPrivate)
+        let session = try WebDAVSessionPool.shared.session(for: config, isPrivate: isPrivate, generation: self.generation)
 
         let clampedEnd = min(offset + UInt64(length) - 1, UInt64(max(0, fileSize - 1)))
         var req = WebDAVClient.makeRequest(url: fileURL, method: "GET", config: config)
         req.setValue("bytes=\(offset)-\(clampedEnd)", forHTTPHeaderField: "Range")
 
-        let ctx = WebDAVRangeTaskContext(offset: offset, length: length)
+        let ctx = WebDAVRangeTaskContext(offset: offset, length: Int(clampedEnd - offset + 1))
         guard let delegate = session.delegate as? WebDAVSessionDelegate else {
             throw WebDAVError.networkError("WebDAV 会话已失效，请重试")
         }
@@ -379,11 +405,16 @@ final class WebDAVReadHandle {
         let data = ctx.receivedData
         if ctx.statusCode == 200 {
             let start = ctx.requestedOffset
-            guard start < data.count else { return Data() }
-            let end = min(data.count, start + length)
+            guard data.count >= start + ctx.requestedLength else {
+                throw WebDAVError.networkError("WebDAV 返回的数据不足")
+            }
+            let end = start + ctx.requestedLength
             return data.subdata(in: start..<end)
         }
-        return data.count > length ? data.prefix(length) : data
+        guard data.count == ctx.requestedLength else {
+            throw WebDAVError.networkError("WebDAV 返回的分片长度不完整")
+        }
+        return data
     }
 
     func close() {
@@ -428,8 +459,8 @@ struct WebDAVParsedItem: Equatable {
     let href: String
     let displayName: String?
     let isDirectory: Bool
-    let size: Int64
-    let modifiedAt: Date
+    let size: Int64?
+    let modifiedAt: Date?
 }
 
 /// XML parser for WebDAV `PROPFIND` `<multistatus>` responses (handles any namespace prefix like `D:`, `d:`, or default).
@@ -437,14 +468,19 @@ final class WebDAVPropfindParser: NSObject, XMLParserDelegate {
     private var items: [WebDAVParsedItem] = []
     private var inResponse = false
     private var inResourceType = false
-    private var currentElement = ""
     private var currentText = ""
-
     private var href = ""
-    private var displayName: String?
-    private var isDir = false
-    private var contentLength: Int64 = 0
-    private var lastModified: Date = Date()
+    private var root: String?
+    private var invalid = false
+    private struct Properties {
+        var isDirectory: Bool?
+        var displayName: String?
+        var size: Int64?
+        var modifiedAt: Date?
+        var success = true
+    }
+    private var block: Properties?
+    private var accepted = Properties()
 
     private static let rfc1123Formatters: [DateFormatter] = {
         let formats = [
@@ -468,6 +504,9 @@ final class WebDAVPropfindParser: NSObject, XMLParserDelegate {
         guard parser.parse() else {
             throw WebDAVError.parseError(parser.parserError?.localizedDescription ?? "XML 解析失败")
         }
+        guard delegate.root == "multistatus", !delegate.invalid, !delegate.items.isEmpty else {
+            throw WebDAVError.parseError("目录响应不完整，已保留原有索引")
+        }
         return delegate.items
     }
 
@@ -480,20 +519,23 @@ final class WebDAVPropfindParser: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         let name = localName(elementName)
-        currentElement = name
         currentText = ""
-
-        if name == "response" {
+        if root == nil { root = name }
+        switch name {
+        case "response":
+            if inResponse { invalid = true }
             inResponse = true
             href = ""
-            displayName = nil
-            isDir = false
-            contentLength = 0
-            lastModified = Date()
-        } else if inResponse && name == "resourcetype" {
+            accepted = Properties()
+        case "propstat":
+            if block != nil || !inResponse { invalid = true }
+            block = Properties()
+        case "resourcetype":
             inResourceType = true
-        } else if inResourceType && name == "collection" {
-            isDir = true
+            block?.isDirectory = false
+        case "collection" where inResourceType:
+            block?.isDirectory = true
+        default: break
         }
     }
 
@@ -501,38 +543,51 @@ final class WebDAVPropfindParser: NSObject, XMLParserDelegate {
         currentText += string
     }
 
-    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-        let name = localName(elementName)
-        let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+    func parser(_ parser: XMLParser, foundCDATA data: Data) {
+        currentText += String(decoding: data, as: UTF8.self)
+    }
 
-        if inResponse {
-            switch name {
-            case "href":
-                href = trimmed
-            case "displayname":
-                if !trimmed.isEmpty { displayName = trimmed }
-            case "getcontentlength":
-                if let val = Int64(trimmed) { contentLength = val }
-            case "getlastmodified":
-                if let date = parseHTTPDate(trimmed) { lastModified = date }
-            case "resourcetype":
-                inResourceType = false
-            case "response":
-                if !href.isEmpty {
-                    items.append(WebDAVParsedItem(
-                        href: href,
-                        displayName: displayName,
-                        isDirectory: isDir,
-                        size: contentLength,
-                        modifiedAt: lastModified
-                    ))
-                }
-                inResponse = false
-            default:
-                break
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        defer { currentText = "" }
+        guard inResponse else { return }
+        let value = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch localName(elementName) {
+        case "href" where block == nil:
+            if !href.isEmpty { invalid = true }
+            href = value
+        case "status":
+            let fields = value.split(whereSeparator: { $0.isWhitespace })
+            guard fields.count >= 2, fields[0].hasPrefix("HTTP/"), let code = Int(fields[1]) else {
+                invalid = true
+                return
             }
+            if !(200...299).contains(code) {
+                if block != nil { block?.success = false } else { invalid = true }
+            }
+        case "displayname": block?.displayName = value
+        case "getcontentlength":
+            if let size = Int64(value), size >= 0 { block?.size = size }
+        case "getlastmodified": block?.modifiedAt = parseHTTPDate(value)
+        case "resourcetype": inResourceType = false
+        case "propstat":
+            // Servers usually send status after properties. Merge only successful blocks.
+            if let props = block, props.success {
+                accepted.isDirectory = props.isDirectory ?? accepted.isDirectory
+                accepted.size = props.size ?? accepted.size
+                accepted.displayName = props.displayName ?? accepted.displayName
+                accepted.modifiedAt = props.modifiedAt ?? accepted.modifiedAt
+            }
+            block = nil
+        case "response":
+            inResponse = false
+            guard !href.isEmpty, let directory = accepted.isDirectory else {
+                invalid = true
+                return
+            }
+            items.append(WebDAVParsedItem(href: href, displayName: accepted.displayName,
+                                          isDirectory: directory, size: accepted.size, modifiedAt: accepted.modifiedAt))
+        default: break
         }
-        currentText = ""
     }
 
     private func parseHTTPDate(_ raw: String) -> Date? {
@@ -544,6 +599,26 @@ final class WebDAVPropfindParser: NSObject, XMLParserDelegate {
 }
 
 enum WebDAVClient {
+    static func sameOrigin(_ from: URL, _ to: URL) -> Bool {
+        guard let scheme = from.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              scheme == to.scheme?.lowercased(), let host = from.host?.lowercased(),
+              host == to.host?.lowercased(), to.user == nil, to.password == nil else { return false }
+        let port = scheme == "https" ? 443 : 80
+        return (from.port ?? port) == (to.port ?? port)
+    }
+
+    enum SizeLookup {
+        case none, scan(includePhotos: Bool), deletion(String)
+
+        func needsSize(path: String, name: String) -> Bool {
+            switch self {
+            case .none: return false
+            case .scan(let photos): return FilenameParser.isVideoFile(name) || (photos && FilenameParser.isPhotoFile(name))
+            case .deletion(let target): return path.utf8.elementsEqual(target.utf8)
+            }
+        }
+    }
+
     private static let segmentAllowed: CharacterSet = {
         var cs = CharacterSet.alphanumerics
         cs.insert(charactersIn: "-._~")
@@ -591,6 +666,7 @@ enum WebDAVClient {
     static func makeRequest(url: URL, method: String, config: WebDAVConfig) -> URLRequest {
         var req = URLRequest(url: url)
         req.httpMethod = method
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if let user = config.username, !user.isEmpty {
             let token = Data("\(user):\(config.password ?? "")".utf8).base64EncodedString()
             req.setValue("Basic \(token)", forHTTPHeaderField: "Authorization")
@@ -625,26 +701,45 @@ enum WebDAVClient {
         return (outData ?? Data(), http)
     }
 
+    static func validRange(_ header: String?, offset: Int, length: Int) -> Bool {
+        guard let header, offset >= 0, length > 0, length - 1 <= Int.max - offset else { return false }
+        let parts = header.lowercased().split(separator: "/", omittingEmptySubsequences: false)
+        let end = offset + (length - 1)
+        guard parts.count == 2, parts[0] == "bytes \(offset)-\(end)" else { return false }
+        return parts[1] == "*" || (Int(parts[1]) ?? 0) > end
+    }
+
     static func probeFileSize(url: URL, config: WebDAVConfig, session: URLSession) throws -> Int64 {
         let headReq = makeRequest(url: url, method: "HEAD", config: config)
         if let (_, http) = try? performSync(session: session, request: headReq),
            (200..<300).contains(http.statusCode),
-           http.expectedContentLength > 0 {
+           http.expectedContentLength >= 0 {
             return http.expectedContentLength
         }
         var rangeReq = makeRequest(url: url, method: "GET", config: config)
         rangeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        let (data, http) = try performSync(session: session, request: rangeReq)
-        if http.statusCode == 206,
-           let cr = http.value(forHTTPHeaderField: "Content-Range"),
-           let slash = cr.lastIndex(of: "/"),
-           let total = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) {
+        // Use the bounded delegate even for a one-byte probe. A server may ignore Range.
+        guard let delegate = session.delegate as? WebDAVSessionDelegate else {
+            throw WebDAVError.networkError("无法探测文件大小")
+        }
+        let context = WebDAVRangeTaskContext(offset: 0, length: 1)
+        let task = session.dataTask(with: rangeReq)
+        delegate.registerRangeContext(context, for: task.taskIdentifier)
+        task.resume()
+        guard context.sem.wait(timeout: .now() + 35) == .success else {
+            _ = delegate.removeRangeContext(for: task.taskIdentifier)
+            task.cancel()
+            throw WebDAVError.networkError("读取文件大小超时")
+        }
+        guard let http = context.response else { throw WebDAVError.networkError("无法读取文件大小") }
+        let range = http.value(forHTTPHeaderField: "Content-Range")
+        if http.statusCode == 206, validRange(range, offset: 0, length: 1),
+           let raw = range?.split(separator: "/").last, let total = Int64(raw) {
             return total
         }
-        if http.statusCode == 200 {
-            return http.expectedContentLength > 0 ? http.expectedContentLength : Int64(data.count)
-        }
-        throw WebDAVError.httpError(http.statusCode, "无法获取文件大小")
+        if http.statusCode == 200 && http.expectedContentLength >= 0 { return http.expectedContentLength }
+        if http.statusCode == 416 && range?.lowercased() == "bytes */0" { return 0 }
+        throw WebDAVError.networkError("服务器未提供可靠的文件大小")
     }
 
     private static let propfindBody = Data("""
@@ -659,7 +754,7 @@ enum WebDAVClient {
     </D:propfind>
     """.utf8)
 
-    static func listDirectory(_ config: WebDAVConfig, relativeDir: String) throws -> [SMBFileEntry] {
+    static func listDirectory(_ config: WebDAVConfig, relativeDir: String, sizes: SizeLookup = .none) throws -> [MediaFileEntry] {
         let delegate = WebDAVSessionDelegate(
             allowInsecureTLS: config.allowInsecureTLS,
             username: config.username,
@@ -667,10 +762,10 @@ enum WebDAVClient {
         )
         let session = makeSession(delegate: delegate, timeout: 20)
         defer { session.invalidateAndCancel() }
-        return try listDirectory(config, relativeDir: relativeDir, session: session)
+        return try listDirectory(config, relativeDir: relativeDir, session: session, sizes: sizes)
     }
 
-    private static func listDirectory(_ config: WebDAVConfig, relativeDir: String, session: URLSession) throws -> [SMBFileEntry] {
+    private static func listDirectory(_ config: WebDAVConfig, relativeDir: String, session: URLSession, sizes: SizeLookup) throws -> [MediaFileEntry] {
         let dirURL = try buildURL(config: config, relativePath: relativeDir, isDirectory: true)
         var req = makeRequest(url: dirURL, method: "PROPFIND", config: config)
         req.setValue("1", forHTTPHeaderField: "Depth")
@@ -686,11 +781,21 @@ enum WebDAVClient {
         let requestedNormalized = normalizedCombinedPath(subpath: config.subpath, relativePath: relativeDir)
         let rootSubpath = normalizedCombinedPath(subpath: config.subpath, relativePath: "")
 
-        var results: [SMBFileEntry] = []
+        var results: [MediaFileEntry] = []
+        var seen = Set<String>()
         for item in parsed {
             let decodedHrefPath = extractDecodedPath(from: item.href)
             // Skip self-directory entry
-            if decodedHrefPath == requestedNormalized { continue }
+            if decodedHrefPath == requestedNormalized {
+                guard item.isDirectory else { throw WebDAVError.parseError("目录类型不符") }
+                continue
+            }
+            let prefix = requestedNormalized.isEmpty ? "" : requestedNormalized + "/"
+            let child = decodedHrefPath.dropFirst(prefix.count)
+            guard decodedHrefPath.hasPrefix(prefix), !child.isEmpty, !child.contains("/"),
+                  child != ".", child != "..", seen.insert(decodedHrefPath).inserted else {
+                throw WebDAVError.parseError("目录条目路径异常，已保留原有索引")
+            }
 
             let relPath: String
             if rootSubpath.isEmpty {
@@ -706,12 +811,19 @@ enum WebDAVClient {
                 continue
             }
 
-            results.append(SMBFileEntry(
+            var size = item.size
+            if size == nil && !item.isDirectory &&
+                sizes.needsSize(path: relPath, name: name) {
+                let url = try buildURL(config: config, relativePath: relPath, isDirectory: false)
+                do { size = try probeFileSize(url: url, config: config, session: session) }
+                catch { throw WebDAVError.parseError("无法核实媒体大小，已保留原有索引") }
+            }
+            results.append(MediaFileEntry(
                 relativePath: relPath,
                 name: name,
                 isDirectory: item.isDirectory,
-                size: item.size,
-                modifiedAt: item.modifiedAt
+                size: size ?? 0,
+                modifiedAt: item.modifiedAt ?? Date(timeIntervalSince1970: 0)
             ))
         }
         return results
@@ -722,7 +834,7 @@ enum WebDAVClient {
         return entries.count
     }
 
-    static func listFilesRecursive(_ config: WebDAVConfig, maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [SMBFileEntry] {
+    static func listFilesRecursive(_ config: WebDAVConfig, includePhotos: Bool = true, maxDepth: Int = RemoteDirectoryWalk.depthLimit, onSkipped: ((String) -> Void)? = nil) throws -> [MediaFileEntry] {
         let delegate = WebDAVSessionDelegate(
             allowInsecureTLS: config.allowInsecureTLS,
             username: config.username,
@@ -732,9 +844,9 @@ enum WebDAVClient {
         defer { session.invalidateAndCancel() }
 
         return try RemoteDirectoryWalk.collect(maxDepth: maxDepth, onSkipped: onSkipped) { relDir in
-            let entries: [SMBFileEntry]
+            let entries: [MediaFileEntry]
             do {
-                entries = try listDirectory(config, relativeDir: relDir, session: session)
+                entries = try listDirectory(config, relativeDir: relDir, session: session, sizes: .scan(includePhotos: includePhotos))
             } catch WebDAVError.httpError(403, _) where !relDir.isEmpty {
                 throw CocoaError(.fileReadNoPermission)
             }
@@ -753,10 +865,11 @@ enum WebDAVClient {
     static func deleteFile(_ config: WebDAVConfig, relativePath: String, isPrivate: Bool = false) throws {
         let safeRel = try RemoteSourceAccess.validateRelativeFilePath(relativePath)
         let url = try buildURL(config: config, relativePath: safeRel, isDirectory: false)
-        let session = WebDAVSessionPool.shared.session(for: config, isPrivate: isPrivate)
+        let generation = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+        let session = try WebDAVSessionPool.shared.session(for: config, isPrivate: isPrivate, generation: generation)
         let req = makeRequest(url: url, method: "DELETE", config: config)
         let (_, http) = try performSync(session: session, request: req)
-        if (200..<300).contains(http.statusCode) || http.statusCode == 404 {
+        if [200, 204, 404].contains(http.statusCode) {
             return
         }
         if http.statusCode == 423 {

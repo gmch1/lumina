@@ -1177,22 +1177,9 @@ final class RemoteWebServer: ObservableObject {
 
     nonisolated private func bridgeInputString(for item: MediaItem, source: MediaSource, isPrivate: Bool) -> String? {
         guard let access = buildRemoteAccess(for: source, isPrivate: isPrivate) else { return nil }
-        switch access {
-        case .local(let base):
-            return URL(fileURLWithPath: base).appendingPathComponent(item.relativePath).path
-        case .smb(let cfg):
-            let t = SMBStreamingServer.StreamTarget(config: cfg, relativePath: item.relativePath, fileName: item.fileName, fileSize: item.fileSize, isPrivate: isPrivate)
-            return SMBStreamingServer.shared.register(itemId: item.id, target: t)?.absoluteString
-        case .webdav(let cfg):
-            let t = SMBStreamingServer.StreamTarget(webdavConfig: cfg, relativePath: item.relativePath, fileName: item.fileName, fileSize: item.fileSize, isPrivate: isPrivate)
-            return SMBStreamingServer.shared.register(itemId: item.id, target: t)?.absoluteString
-        case .ftp(let cfg):
-            let t = SMBStreamingServer.StreamTarget(ftpConfig: cfg, relativePath: item.relativePath, fileName: item.fileName, fileSize: item.fileSize, isPrivate: isPrivate)
-            return SMBStreamingServer.shared.register(itemId: item.id, target: t)?.absoluteString
-        case .nfs(let cfg):
-            let t = SMBStreamingServer.StreamTarget(nfsConfig: cfg, relativePath: item.relativePath, fileName: item.fileName, fileSize: item.fileSize, isPrivate: isPrivate)
-            return SMBStreamingServer.shared.register(itemId: item.id, target: t)?.absoluteString
-        }
+        let target = SMBStreamingServer.StreamTarget(access: access, source: source, item: item, isPrivate: isPrivate)
+        if case .local(let path) = target.source { return path }
+        return SMBStreamingServer.shared.register(itemId: item.id, target: target)?.absoluteString
     }
 
     nonisolated private func generateSessionToken() -> String {
@@ -2026,7 +2013,9 @@ final class RemoteWebServer: ObservableObject {
                         continue
                     }
                     do {
-                        try access.deleteFile(relativePath: item.relativePath, isPrivate: isPriv)
+                        try access.deleteMedia(item, isPrivate: isPriv) {
+                            Self.allowsRemoteFileDeletion && apiState.isCurrent(sourceSession)
+                        }
                         // Immediately remove succeeded item from SQLite & caches before moving to the next item
                         // so a mid-batch Private Space lock cannot leave already-deleted NAS files as DB ghosts!
                         let removedThumbs = try apiState.withSourceSession(sourceSession) {
@@ -2084,7 +2073,7 @@ final class RemoteWebServer: ObservableObject {
             if method == "GET", let previewInput = bridgeInputString(for: item, source: src, isPrivate: isPriv) {
                 SeekThumbnailService.shared.prewarmTimeline(itemId: item.id, input: previewInput, duration: item.duration, isPrivate: isPriv)
             }
-            serveOriginal(method: method, access: access, item: item, isPriv: isPriv, privateGen: privateGen,
+            serveOriginal(method: method, access: access, source: src, item: item, isPriv: isPriv, privateGen: privateGen,
                           rangeHeader: rangeHeader, connection: connection, queue: queue)
             return
         }
@@ -2380,7 +2369,7 @@ final class RemoteWebServer: ObservableObject {
         } else {
             useTLS = false
         }
-        let allowInsecureTLS = (json["allowInsecureTLS"] as? Bool) ?? true
+        let allowInsecureTLS = (json["allowInsecureTLS"] as? Bool) ?? existingSource?.allowInsecureTLS ?? false
 
         let defaultPort = (kind == .webdav) ? (useTLS ? 5006 : 5005) : kind.defaultPort
         let parsedPort = (json["port"] as? Int) ?? Int((json["port"] as? String) ?? "") ?? defaultPort
@@ -2599,10 +2588,9 @@ final class RemoteWebServer: ObservableObject {
             }
         }
 
-        let maxConcurrency = PowerStateMonitor.canRunBackgroundWorkNow ? 3 : 1
+        let maxConcurrency = LibraryProbeQueue.configureConcurrency()
         guard let taskId else { return }
         var report = ProbeWriteReport()
-        let blockingQueue = DispatchQueue(label: "com.lumina.headless.probe", qos: .utility, attributes: .concurrent)
 
         await withTaskGroup(of: (MediaItem, MediaProbeResult?).self) { group in
             var nextIdx = 0
@@ -2630,17 +2618,8 @@ final class RemoteWebServer: ObservableObject {
 
             func enqueue(_ item: MediaItem, input: String) {
                 group.addTask(priority: .utility) {
-                    // Run blocking ffmpeg/SMB I/O on GCD utility queue so Swift's cooperative pool is never starved
-                    let res: MediaProbeResult? = await withCheckedContinuation { cont in
-                        blockingQueue.async {
-                            if cancelled.isSet || !isSpaceStillValid() {
-                                cont.resume(returning: nil)
-                                return
-                            }
-                            cont.resume(returning: MediaProbeService.probeLibraryItem(
-                                item, input: input, access: access, isPrivate: isPriv
-                            ))
-                        }
+                    let res = await LibraryProbeQueue.probe(item, input: input, access: access, isPrivate: isPriv) {
+                        !cancelled.isSet && isSpaceStillValid()
                     }
                     return (item, res)
                 }
@@ -2897,7 +2876,7 @@ final class RemoteWebServer: ObservableObject {
     // MARK: - Direct Range Streaming (Local / SMB / WebDAV / FTP / NFS)
 
     nonisolated private func serveOriginal(
-        method: String, access: RemoteSourceAccess, item: MediaItem, isPriv: Bool, privateGen: UInt64?,
+        method: String, access: RemoteSourceAccess, source: MediaSource, item: MediaItem, isPriv: Bool, privateGen: UInt64?,
         rangeHeader: String?, connection: NWConnection, queue: DispatchQueue,
         directDiagHeaders: String = "X-Lumina-Play-Mode: direct\r\nX-Lumina-Transcode-Reason: direct_play\r\n"
     ) {
@@ -2911,13 +2890,12 @@ final class RemoteWebServer: ObservableObject {
                 self?.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
                 return
             }
-            switch access {
-            case .smb(let cfg):
-                // Reuse SMBStreamingServer's idle SMB2 handle pool, Head/Tail RAM edge cache, and double-buffered read-ahead!
-                SMBStreamingServer.shared.serveSMBDirectRange(
+            if case .local = access {
+                self?.serveDirectRange(
                     method: method,
-                    config: cfg,
+                    access: access,
                     relativePath: relPath,
+                    knownSize: knownSize,
                     fileName: fileName,
                     isPrivate: isPriv,
                     rangeHeader: rangeHeader,
@@ -2925,64 +2903,11 @@ final class RemoteWebServer: ObservableObject {
                     connection: connection,
                     queue: queue
                 )
-                return
-            case .webdav(let cfg):
-                SMBStreamingServer.shared.serveWebDAVDirectRange(
-                    method: method,
-                    config: cfg,
-                    relativePath: relPath,
-                    knownFileSize: knownSize,
-                    fileName: fileName,
-                    isPrivate: isPriv,
-                    rangeHeader: rangeHeader,
-                    extraHeaders: directDiagHeaders,
-                    connection: connection,
-                    queue: queue
-                )
-                return
-            case .nfs(let cfg):
-                SMBStreamingServer.shared.serveNFSDirectRange(
-                    method: method,
-                    config: cfg,
-                    relativePath: relPath,
-                    fileName: fileName,
-                    isPrivate: isPriv,
-                    rangeHeader: rangeHeader,
-                    extraHeaders: directDiagHeaders,
-                    connection: connection,
-                    queue: queue
-                )
-                return
-            case .ftp(let cfg):
-                // Continuous range streaming over single FTP/FTPS session (no reconnect every 4 MB!)
-                SMBStreamingServer.shared.serveFTPDirectRange(
-                    method: method,
-                    config: cfg,
-                    relativePath: relPath,
-                    knownFileSize: knownSize,
-                    fileName: fileName,
-                    isPrivate: isPriv,
-                    rangeHeader: rangeHeader,
-                    extraHeaders: directDiagHeaders,
-                    connection: connection,
-                    queue: queue
-                )
-                return
-            default:
-                break
+            } else {
+                let target = SMBStreamingServer.StreamTarget(access: access, source: source, item: item, isPrivate: isPriv)
+                SMBStreamingServer.shared.serveTarget(target, method: method, isPreview: false,
+                    rangeHeader: rangeHeader, extraHeaders: directDiagHeaders, connection: connection, queue: queue)
             }
-            self?.serveDirectRange(
-                method: method,
-                access: access,
-                relativePath: relPath,
-                knownSize: knownSize,
-                fileName: fileName,
-                isPrivate: isPriv,
-                rangeHeader: rangeHeader,
-                extraHeaders: directDiagHeaders,
-                connection: connection,
-                queue: queue
-            )
         }
     }
 
@@ -4303,7 +4228,7 @@ extension RemoteWebServer {
             }
             let transfer = item.mediaKind == .photo ? "Interactive" : "Streaming"
             let captionHeader = subURL.map { "CaptionInfo.sec: \($0)\r\n" } ?? ""
-            serveOriginal(method: method, access: access, item: item, isPriv: false, privateGen: nil,
+            serveOriginal(method: method, access: access, source: src, item: item, isPriv: false, privateGen: nil,
                 rangeHeader: range, connection: connection, queue: queue,
                 directDiagHeaders: headers + "transferMode.dlna.org: \(transfer)\r\ncontentFeatures.dlna.org: \(UPnP.features(photo: item.mediaKind == .photo))\r\n" + captionHeader)
             return
@@ -4372,7 +4297,7 @@ extension RemoteWebServer {
                         "sources": host.selected.map(\.uuidString), "active": host.activeID ?? "",
                         "activeItem": host.activeItemID?.uuidString ?? "", "activeDeviceName": host.activeDeviceName, "recentDevice": host.lastDeviceID ?? "",
                         "title": host.playingTitle, "duration": host.duration, "compatible": host.compatible,
-                        "paused": host.paused, "position": host.position,
+                        "paused": host.paused, "reconnecting": host.reconnecting, "position": host.position,
                         "subtitles": host.activeSubtitles.map { ["index": $0.id, "label": $0.label, "language": $0.language ?? ""] },
                         "subtitle": host.activeSubtitleIndex ?? -1]
             }

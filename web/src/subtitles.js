@@ -65,7 +65,26 @@ export function useSubtitles({ api, item, video, sid, direct, offset, revision }
   const original = useRef(new WeakMap())
   const delayRef = useRef(0)
   const [delay, setDelay] = useState(0)
+  // Keep automatic cues above the transport row. Authored positions are preserved.
+  const automatic = useRef(new WeakSet())
+  const portrait = useRef(null)
+  function place(cue) {
+    if (cue.line === 'auto') automatic.current.add(cue)
+    if (!automatic.current.has(cue)) return
+    const tall = portrait.current?.matches
+    cue.snapToLines = !tall
+    cue.lineAlign = tall ? 'end' : 'start'
+    cue.line = tall ? 68 : 'auto'
+  }
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 900px) and (orientation: portrait)')
+    portrait.current = query
+    const update = () => Array.from(current.current?.cues || []).forEach(place)
+    query.addEventListener('change', update)
+    return () => query.removeEventListener('change', update)
+  }, [])
   function shift(cue) {
+    place(cue)
     if (!original.current.has(cue)) original.current.set(cue, [cue.startTime, cue.endTime])
     const [start, end] = original.current.get(cue)
     cue.startTime = start + delayRef.current

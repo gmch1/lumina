@@ -94,7 +94,15 @@ final class Playback extends Dialog implements Player.Listener {
         stage.addView(surface,new FrameLayout.LayoutParams(FULL,FULL, Gravity.CENTER));
         captions.view.setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(64));
         stage.addView(captions.view);
-        controls = ui.stack(true);
+        var upperSpace = new View(host);
+        controls = new LinearLayout(host) {
+            @Override protected void onMeasure(int width, int height) {
+                var space = (LayoutParams)upperSpace.getLayoutParams();
+                space.weight = isTall(MeasureSpec.getSize(width), MeasureSpec.getSize(height)) ? 4f : 1f;
+                super.onMeasure(width, height);
+            }
+        };
+        controls.setOrientation(LinearLayout.VERTICAL);
         var top = ui.stack(false);
         top.setBackground(ui.fade(GradientDrawable.Orientation.TOP_BOTTOM,0xcf000000,0));
         top.setPadding(ui.dp(4),ui.dp(6),ui.dp(6),ui.dp(14));
@@ -117,10 +125,7 @@ final class Playback extends Dialog implements Player.Listener {
         fit.setColorFilter(crop ? ACCENT : TEXT);
         fit.setContentDescription(crop ? "适应画面" : "铺满画面");
         top.addView(fit);
-        controls.addView(new View(host), fill());
-        var transport = ui.stack(false);
-        transport.setGravity(Gravity.CENTER);
-        transport.addView(skipButton(-10),ui.dp(60),ui.dp(60));
+        controls.addView(upperSpace, fill());
         play = ui.icon(R.drawable.ic_pause,"暂停",() -> {
             if (player == null) return;
             if (player.getPlayerError() != null) load(position(),true);
@@ -128,13 +133,11 @@ final class Playback extends Dialog implements Player.Listener {
             else if (player.getPlayWhenReady()) player.pause();
             else { handedOff = false; player.play(); }
         });
-        play.setBackground(ui.box(0xeeffffff,40));
+        play.setBackground(ui.box(0xeeffffff,TRANSPORT/2));
         play.setColorFilter(BG);
-        play.setPadding(ui.dp(17),ui.dp(17),ui.dp(17),ui.dp(17));
-        var playParams = new LinearLayout.LayoutParams(ui.dp(64),ui.dp(64));
-        playParams.setMargins(ui.dp(28),0,ui.dp(28),0);
-        transport.addView(play,playParams);
-        transport.addView(skipButton(10),ui.dp(60),ui.dp(60));
+        int playPad = ui.dp((TRANSPORT - 28)/2);
+        play.setPadding(playPad,playPad,playPad,playPad);
+        var transport = ui.transportRow(skipButton(-10),play,skipButton(10));
         controls.addView(transport,FULL,WRAP);
         status = ui.label("",14,TEXT);
         status.setGravity(Gravity.CENTER);
@@ -147,17 +150,15 @@ final class Playback extends Dialog implements Player.Listener {
         clock = ui.label("",13,TEXT);
         clock.setPadding(ui.dp(10),0,0,0);
         row.addView(clock,flex());
-        speed = ui.button((rate==Math.floor(rate)?Integer.toString((int)rate):Float.toString(rate))+"×",false,this::chooseSpeed);
-        speed.setBackgroundColor(0);
+        speed = ui.tool((rate==Math.floor(rate)?Integer.toString((int)rate):Float.toString(rate))+"×",this::chooseSpeed);
         row.addView(speed);
-        mode = ui.button("",false,() -> {
+        mode = ui.tool("",() -> {
             if (player == null) return;
             long ms = position();
             boolean autoplay = player.getPlayWhenReady() || player.getPlayerError() != null;
             compat = !compat;
             load(ms,autoplay);
         });
-        mode.setBackgroundColor(0);
         if (server != null) row.addView(mode);
         fullscreen = ui.icon(R.drawable.ic_expand,"全屏",() -> setExpanded(!expanded));
         row.addView(fullscreen);
@@ -182,6 +183,25 @@ final class Playback extends Dialog implements Player.Listener {
         bottom.addView(seek,FULL,ui.dp(38));
         bottom.addView(row,FULL,WRAP);
         controls.addView(bottom,FULL,WRAP);
+        // SubtitleView is a sibling of controls. Apply its safe area after the
+        // current layout pass, including inset changes with unchanged window bounds.
+        Runnable placeCaptions = () -> {
+            View view = captions.view;
+            if (!view.isAttachedToWindow()) return;
+            int height = controls.getHeight();
+            int lowerEdge = isTall(controls.getWidth(), height) ? transport.getTop() : bottom.getTop();
+            int left = bottom.getPaddingLeft()+ui.dp(10);
+            int right = bottom.getPaddingRight()+ui.dp(10);
+            int avoid = Math.max(0, height-lowerEdge);
+            if (view.getPaddingLeft()!=left || view.getPaddingRight()!=right || view.getPaddingBottom()!=avoid)
+                view.setPadding(left,0,right,avoid);
+        };
+        View.OnLayoutChangeListener changed = (v,l,t,r,b,ol,ot,or,ob) -> {
+            controls.removeCallbacks(placeCaptions);
+            controls.post(placeCaptions);
+        };
+        transport.addOnLayoutChangeListener(changed);
+        bottom.addOnLayoutChangeListener(changed);
         controls.setOnApplyWindowInsetsListener((v, insets) -> {
             int left = insets.getSystemWindowInsetLeft(), right = insets.getSystemWindowInsetRight();
             int topInset = insets.getSystemWindowInsetTop(), bottomInset = insets.getSystemWindowInsetBottom();
@@ -194,7 +214,7 @@ final class Playback extends Dialog implements Player.Listener {
             }
             top.setPadding(left+ui.dp(4),topInset+ui.dp(6),right+ui.dp(6),ui.dp(14));
             bottom.setPadding(left+ui.dp(6),ui.dp(8),right+ui.dp(6),bottomInset+ui.dp(4));
-            captions.view.setPadding(left + ui.dp(16),0,right + ui.dp(16),bottomInset + ui.dp(64));
+            transport.setPadding(left,0,right,0);
             return insets;
         });
         stage.addView(controls);
@@ -301,6 +321,10 @@ final class Playback extends Dialog implements Player.Listener {
         setContentView(stage);
     }
 
+    static boolean isTall(int width, int height) {
+        return height >= width * 1.35f;
+    }
+
     private boolean multiTouch;
     private int compatAudioIndex = -1;
 
@@ -320,8 +344,8 @@ final class Playback extends Dialog implements Player.Listener {
         var box = new FrameLayout(host);
         var icon = host.ui.icon(R.drawable.ic_forward,seconds < 0 ? "后退 10 秒" : "快进 10 秒",() -> skip(seconds));
         if (seconds < 0) icon.setScaleX(-1);
-        icon.setBackground(host.ui.box(0x76000000,32));
-        int pad = host.ui.dp(8);
+        icon.setBackground(host.ui.box(0x88000000,TRANSPORT/2));
+        int pad = host.ui.dp((TRANSPORT - 36)/2);
         icon.setPadding(pad,pad,pad,pad);
         box.addView(icon);
         var text = host.ui.label("10",12,TEXT);
@@ -464,12 +488,14 @@ final class Playback extends Dialog implements Player.Listener {
         save();
         dragging = false;
         compatAudioIndex = -1;
+        View oldCaptionView = captions.view;
         captions.close();
         stage.removeView(captions.view);
         film=next;
         checkpoint=next.position;
         title.setText("  "+film.title);
         captions=new Captions(host,film);
+        captions.view.setPadding(oldCaptionView.getPaddingLeft(),0,oldCaptionView.getPaddingRight(),oldCaptionView.getPaddingBottom());
         stage.addView(captions.view,1);
         controls.requestApplyInsets();
         compat=film.needsFix;

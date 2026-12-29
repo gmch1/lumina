@@ -82,39 +82,89 @@ final class SMBStreamingServer {
         case local(path: String)
     }
 
+    struct StreamKey: Hashable {
+        let identity: String
+        let isPrivate: Bool
+        let privateGeneration: UInt64?
+
+        var isCurrent: Bool {
+            guard isPrivate else { return true }
+            guard let privateGeneration else { return false }
+            return PrivateSpaceManager.shared.isSessionValid(generation: privateGeneration)
+        }
+    }
+
     struct StreamTarget {
         let source: TargetSource
         let fileName: String
         let isPrivate: Bool
+        // Ad-hoc targets have no catalog identity and must not share a previous lease.
+        private(set) var version = UUID().uuidString
+        let privateGeneration: UInt64?
+
+        var isCurrent: Bool {
+            !isPrivate || privateGeneration.map { PrivateSpaceManager.shared.isSessionValid(generation: $0) } == true
+        }
+
+        func cacheKey(_ location: String) -> StreamKey {
+            let identity = "\(privateGeneration.map(String.init) ?? "normal")|\(version)|\(location)"
+            return StreamKey(identity: identity, isPrivate: isPrivate, privateGeneration: privateGeneration)
+        }
+
+        init(access: RemoteSourceAccess, source: MediaSource, item: MediaItem, isPrivate: Bool) {
+            self.fileName = item.fileName
+            self.isPrivate = isPrivate
+            self.privateGeneration = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+            let path = item.relativePath
+            let size = item.fileSize
+            switch access {
+            case .local(let root):
+                self.source = .local(path: URL(fileURLWithPath: root).appendingPathComponent(path).path)
+            case .smb(let cfg): self.source = .smb(config: cfg, relativePath: path, fileSize: size)
+            case .webdav(let cfg): self.source = .webdav(config: cfg, relativePath: path, fileSize: size)
+            case .ftp(let cfg): self.source = .ftp(config: cfg, relativePath: path, fileSize: size)
+            case .nfs(let cfg): self.source = .nfs(config: cfg, relativePath: path, fileSize: size)
+            }
+            // A successful credential replacement creates a new account ID. Never key on a password.
+            let fingerprint = item.fileFingerprint.isEmpty
+                ? MediaItem.makeFingerprint(size: size, modifiedAt: item.modifiedAt) : item.fileFingerprint
+            version = [source.id.uuidString, item.id.uuidString, fingerprint, source.keychainAccount ?? "",
+                       String(source.allowInsecureTLS)].joined(separator: "|")
+        }
 
         init(config: SMBConfig, relativePath: String, fileName: String, fileSize: Int64, isPrivate: Bool = false) {
             self.source = .smb(config: config, relativePath: relativePath, fileSize: fileSize)
             self.fileName = fileName
             self.isPrivate = isPrivate
+            self.privateGeneration = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
         }
 
         init(webdavConfig: WebDAVConfig, relativePath: String, fileName: String, fileSize: Int64, isPrivate: Bool = false) {
             self.source = .webdav(config: webdavConfig, relativePath: relativePath, fileSize: fileSize)
             self.fileName = fileName
             self.isPrivate = isPrivate
+            self.privateGeneration = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
         }
 
         init(ftpConfig: FTPConfig, relativePath: String, fileName: String, fileSize: Int64, isPrivate: Bool = false) {
             self.source = .ftp(config: ftpConfig, relativePath: relativePath, fileSize: fileSize)
             self.fileName = fileName
             self.isPrivate = isPrivate
+            self.privateGeneration = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
         }
 
         init(nfsConfig: NFSConfig, relativePath: String, fileName: String, fileSize: Int64, isPrivate: Bool = false) {
             self.source = .nfs(config: nfsConfig, relativePath: relativePath, fileSize: fileSize)
             self.fileName = fileName
             self.isPrivate = isPrivate
+            self.privateGeneration = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
         }
 
         init(localPath: String, fileName: String, isPrivate: Bool = false) {
             self.source = .local(path: localPath)
             self.fileName = fileName
             self.isPrivate = isPrivate
+            self.privateGeneration = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
         }
     }
 
@@ -135,7 +185,7 @@ final class SMBStreamingServer {
         let isPrivate: Bool
     }
     private let smbPoolLock = NSLock()
-    private var smbHandlePool: [String: [PooledSMBEntry]] = [:]
+    private var smbHandlePool: [StreamKey: [PooledSMBEntry]] = [:]
     private let smbPoolMaxPerKey = 4
     private let smbPoolMaxTotal = 10
     private let smbPoolIdleTTL: TimeInterval = 25
@@ -147,7 +197,7 @@ final class SMBStreamingServer {
         let isPrivate: Bool
     }
     private let nfsPoolLock = NSLock()
-    private var nfsHandlePool: [String: [PooledNFSEntry]] = [:]
+    private var nfsHandlePool: [StreamKey: [PooledNFSEntry]] = [:]
     private let nfsPoolMaxPerKey = 4
     private let nfsPoolMaxTotal = 8
     private let nfsPoolIdleTTL: TimeInterval = 20
@@ -231,6 +281,7 @@ final class SMBStreamingServer {
         startIfNeeded()
         guard port != 0 else { return nil }
         registryLock.lock()
+        guard target.isCurrent else { registryLock.unlock(); return nil }
         targets[itemId] = target
         registryLock.unlock()
 
@@ -249,8 +300,7 @@ final class SMBStreamingServer {
         sourceHeight: Int = 0,
         sourceFPS: Double = 0
     ) -> URL? {
-        _ = register(itemId: itemId, target: target)
-        guard port != 0, quality.isTranscoded else { return nil }
+        guard quality.isTranscoded, register(itemId: itemId, target: target) != nil else { return nil }
         let ss = String(format: "%.2f", max(0, startSeconds))
         let sw = preferSoftwareEncoder ? "1" : "0"
         let fps = String(format: "%.2f", max(0, sourceFPS))
@@ -287,7 +337,7 @@ final class SMBStreamingServer {
             proc.terminate()
         }
         if isPrivate {
-            privateEdgeCache.removeAllObjects()
+            edgeCacheLock.withLock { privateEdgeCache.removeAllObjects() }
             purgePrivateSMBHandles()
             purgePrivateNFSHandles()
         } else {
@@ -315,7 +365,7 @@ final class SMBStreamingServer {
         purgePrivateNFSHandles()
         WebDAVSessionPool.shared.purgePrivate()
         NFSClient.clearVersionCache()
-        privateEdgeCache.removeAllObjects()
+        edgeCacheLock.withLock { privateEdgeCache.removeAllObjects() }
     }
 
     /// Immediately terminates all local ffmpeg transcoders and closes all pooled SMB2/NFS/WebDAV handles on Mac sleep/lid-close.
@@ -353,7 +403,7 @@ final class SMBStreamingServer {
     /// Releases idle pooled SMB/NFS/WebDAV handles and RAM edge cache without interrupting active playback streams.
     func trimMemoryCaches(isPrivate: Bool) {
         if isPrivate {
-            privateEdgeCache.removeAllObjects()
+            edgeCacheLock.withLock { privateEdgeCache.removeAllObjects() }
             purgePrivateSMBHandles()
             purgePrivateNFSHandles()
             WebDAVSessionPool.shared.purgePrivate()
@@ -365,20 +415,20 @@ final class SMBStreamingServer {
         }
     }
 
-    private func validEdgeEntryLocked(cache: NSCache<NSString, FileEdgeCacheEntry>, key: String, expectedFileSize: Int64? = nil) -> FileEdgeCacheEntry? {
-        guard let entry = cache.object(forKey: key as NSString) else { return nil }
+    private func validEdgeEntryLocked(cache: NSCache<NSString, FileEdgeCacheEntry>, key: StreamKey, expectedFileSize: Int64? = nil) -> FileEdgeCacheEntry? {
+        guard key.isCurrent, let entry = cache.object(forKey: key.identity as NSString) else { return nil }
         if Date().timeIntervalSince(entry.cachedAt) > Self.edgeCacheTTL {
-            cache.removeObject(forKey: key as NSString)
+            cache.removeObject(forKey: key.identity as NSString)
             return nil
         }
         if let expected = expectedFileSize, expected > 0, entry.fileSize != expected {
-            cache.removeObject(forKey: key as NSString)
+            cache.removeObject(forKey: key.identity as NSString)
             return nil
         }
         return entry
     }
 
-    private func cachedEdgeSlice(key: String, isPrivate: Bool, start: Int64, endInclusive: Int64, expectedFileSize: Int64? = nil) -> (fileSize: Int64, data: Data)? {
+    private func cachedEdgeSlice(key: StreamKey, isPrivate: Bool, start: Int64, endInclusive: Int64, expectedFileSize: Int64? = nil) -> (fileSize: Int64, data: Data)? {
         let cache = isPrivate ? privateEdgeCache : normalEdgeCache
         edgeCacheLock.lock()
         defer { edgeCacheLock.unlock() }
@@ -404,7 +454,7 @@ final class SMBStreamingServer {
         return nil
     }
 
-    private func lookupCachedFileSize(key: String, isPrivate: Bool, expectedFileSize: Int64? = nil) -> Int64? {
+    private func lookupCachedFileSize(key: StreamKey, isPrivate: Bool, expectedFileSize: Int64? = nil) -> Int64? {
         let cache = isPrivate ? privateEdgeCache : normalEdgeCache
         edgeCacheLock.lock()
         defer { edgeCacheLock.unlock() }
@@ -412,7 +462,7 @@ final class SMBStreamingServer {
     }
 
     private func populateEdgeCacheIfNeeded(
-        key: String,
+        key: StreamKey,
         isPrivate: Bool,
         handle: SMBReadHandle,
         requestedStart: Int64
@@ -430,7 +480,7 @@ final class SMBStreamingServer {
     }
 
     private func populateGenericEdgeCacheIfNeeded(
-        key: String,
+        key: StreamKey,
         isPrivate: Bool,
         totalSize: Int64,
         tailCapacity: Int64 = SMBStreamingServer.edgeTailSize,
@@ -462,6 +512,7 @@ final class SMBStreamingServer {
         }
 
         edgeCacheLock.lock()
+        guard key.isCurrent else { edgeCacheLock.unlock(); return }
         let entry = validEdgeEntryLocked(cache: cache, key: key, expectedFileSize: totalSize) ?? FileEdgeCacheEntry(fileSize: totalSize)
         if let newHead, !newHead.isEmpty { entry.headData = newHead }
         if let newTail, !newTail.isEmpty {
@@ -469,23 +520,14 @@ final class SMBStreamingServer {
             entry.tailData = newTail
         }
         let cost = (entry.headData?.count ?? 0) + (entry.tailData?.count ?? 0)
-        cache.setObject(entry, forKey: key as NSString, cost: max(1, cost))
+        cache.setObject(entry, forKey: key.identity as NSString, cost: max(1, cost))
         edgeCacheLock.unlock()
-    }
-
-    /// Public pooled + pipelined SMB handle checkout for `RemoteWebServer` direct streaming.
-    func checkoutPooledSMBHandle(config: SMBConfig, relativePath: String, isPrivate: Bool) throws -> (handle: SMBReadHandle, reused: Bool, key: String) {
-        try checkoutSMBHandle(config: config, relativePath: relativePath, isPrivate: isPrivate)
-    }
-
-    func releasePooledSMBHandle(_ handle: SMBReadHandle, key: String, isPrivate: Bool, healthy: Bool) {
-        releaseSMBHandle(handle, key: key, isPrivate: isPrivate, healthy: healthy && handle.isHealthy)
     }
 
     private func purgeNormalSMBHandles() {
         var toClose: [SMBReadHandle] = []
         smbPoolLock.lock()
-        for (k, list) in smbHandlePool where k.hasPrefix("n|") {
+        for (k, list) in smbHandlePool where !k.isPrivate {
             toClose.append(contentsOf: list.map(\.handle))
             smbHandlePool.removeValue(forKey: k)
         }
@@ -504,17 +546,16 @@ final class SMBStreamingServer {
         for h in toClose { h.close(nonBlocking: true) }
     }
 
-    private func smbPoolKey(config: SMBConfig, relativePath: String, isPrivate: Bool) -> String {
-        "\(isPrivate ? "p" : "n")|\(config.username ?? "")@\(config.host):\(config.port)/\(config.share)/\(config.subpath)/\(relativePath)"
-    }
-
-    private func checkoutSMBHandle(config: SMBConfig, relativePath: String, isPrivate: Bool) throws -> (handle: SMBReadHandle, reused: Bool, key: String) {
-        let key = smbPoolKey(config: config, relativePath: relativePath, isPrivate: isPrivate)
+    private func checkoutSMBHandle(config: SMBConfig, relativePath: String, key: StreamKey) throws -> (handle: SMBReadHandle, reused: Bool, key: StreamKey) {
         let now = Date()
         var staleToClose: [SMBReadHandle] = []
         var picked: SMBReadHandle?
 
         smbPoolLock.lock()
+        guard key.isCurrent else {
+            smbPoolLock.unlock()
+            throw CancellationError()
+        }
         if var list = smbHandlePool[key] {
             while let last = list.popLast() {
                 if now.timeIntervalSince(last.returnedAt) <= smbPoolIdleTTL {
@@ -540,7 +581,7 @@ final class SMBStreamingServer {
         return (fresh, false, key)
     }
 
-    private func releaseSMBHandle(_ handle: SMBReadHandle, key: String, isPrivate: Bool, healthy: Bool) {
+    private func releaseSMBHandle(_ handle: SMBReadHandle, key: StreamKey, isPrivate: Bool, healthy: Bool) {
         guard healthy else {
             handle.close(nonBlocking: true)
             return
@@ -549,6 +590,11 @@ final class SMBStreamingServer {
         var evicted: [SMBReadHandle] = []
 
         smbPoolLock.lock()
+        guard key.isCurrent else {
+            smbPoolLock.unlock()
+            handle.close(nonBlocking: true)
+            return
+        }
         // Evict expired entries across all keys
         for (k, entries) in smbHandlePool {
             let kept = entries.filter { entry in
@@ -575,7 +621,7 @@ final class SMBStreamingServer {
         // Enforce global cap by evicting oldest handle
         var totalCount = smbHandlePool.values.reduce(0) { $0 + $1.count }
         while totalCount > smbPoolMaxTotal {
-            var oldestKey: String?
+            var oldestKey: StreamKey?
             var oldestDate = Date.distantFuture
             for (k, list) in smbHandlePool {
                 if let first = list.first, first.returnedAt < oldestDate {
@@ -600,7 +646,7 @@ final class SMBStreamingServer {
     private func purgePrivateSMBHandles() {
         var toClose: [SMBReadHandle] = []
         smbPoolLock.lock()
-        for (k, list) in smbHandlePool where k.hasPrefix("p|") {
+        for (k, list) in smbHandlePool where k.isPrivate {
             toClose.append(contentsOf: list.map(\.handle))
             smbHandlePool.removeValue(forKey: k)
         }
@@ -610,18 +656,16 @@ final class SMBStreamingServer {
 
     // MARK: - Idle NFS Handle Pool (20s TTL)
 
-    private func nfsPoolKey(config: NFSConfig, relativePath: String, isPrivate: Bool) -> String {
-        let ver = config.preferredVersion.map(String.init) ?? "auto"
-        return "\(isPrivate ? "p" : "n")|nfs\(ver)|\(config.host):\(config.port)/\(config.exportPath)/\(config.subpath)/\(relativePath)"
-    }
-
-    private func checkoutNFSHandle(config: NFSConfig, relativePath: String, isPrivate: Bool) throws -> (handle: NFSReadHandle, reused: Bool, key: String) {
-        let key = nfsPoolKey(config: config, relativePath: relativePath, isPrivate: isPrivate)
+    private func checkoutNFSHandle(config: NFSConfig, relativePath: String, key: StreamKey) throws -> (handle: NFSReadHandle, reused: Bool, key: StreamKey) {
         let now = Date()
         var staleToClose: [NFSReadHandle] = []
         var picked: NFSReadHandle?
 
         nfsPoolLock.lock()
+        guard key.isCurrent else {
+            nfsPoolLock.unlock()
+            throw CancellationError()
+        }
         if var list = nfsHandlePool[key] {
             while let last = list.popLast() {
                 if now.timeIntervalSince(last.returnedAt) <= nfsPoolIdleTTL && last.handle.isHealthy {
@@ -639,21 +683,26 @@ final class SMBStreamingServer {
         }
         nfsPoolLock.unlock()
 
-        for old in staleToClose { old.close() }
+        for old in staleToClose { old.close(nonBlocking: true) }
         if let picked { return (picked, true, key) }
         let fresh = try NFSReadHandle(config: config, relativePath: relativePath)
         return (fresh, false, key)
     }
 
-    private func releaseNFSHandle(_ handle: NFSReadHandle, key: String, isPrivate: Bool, healthy: Bool) {
+    private func releaseNFSHandle(_ handle: NFSReadHandle, key: StreamKey, isPrivate: Bool, healthy: Bool) {
         guard healthy && handle.isHealthy else {
-            handle.close()
+            handle.close(nonBlocking: true)
             return
         }
         let now = Date()
         var evicted: [NFSReadHandle] = []
 
         nfsPoolLock.lock()
+        guard key.isCurrent else {
+            nfsPoolLock.unlock()
+            handle.close(nonBlocking: true)
+            return
+        }
         for (k, entries) in nfsHandlePool {
             let kept = entries.filter { entry in
                 if now.timeIntervalSince(entry.returnedAt) > nfsPoolIdleTTL {
@@ -673,7 +722,7 @@ final class SMBStreamingServer {
 
         var totalCount = nfsHandlePool.values.reduce(0) { $0 + $1.count }
         while totalCount > nfsPoolMaxTotal {
-            var oldestKey: String?
+            var oldestKey: StreamKey?
             var oldestDate = Date.distantFuture
             for (k, list) in nfsHandlePool {
                 if let first = list.first, first.returnedAt < oldestDate {
@@ -687,29 +736,29 @@ final class SMBStreamingServer {
             totalCount -= 1
         }
         nfsPoolLock.unlock()
-        for old in evicted { old.close() }
+        for old in evicted { old.close(nonBlocking: true) }
     }
 
     private func purgeNormalNFSHandles() {
         var toClose: [NFSReadHandle] = []
         nfsPoolLock.lock()
-        for (k, list) in nfsHandlePool where k.hasPrefix("n|") {
+        for (k, list) in nfsHandlePool where !k.isPrivate {
             toClose.append(contentsOf: list.map(\.handle))
             nfsHandlePool.removeValue(forKey: k)
         }
         nfsPoolLock.unlock()
-        for h in toClose { h.close() }
+        for h in toClose { h.close(nonBlocking: true) }
     }
 
     private func purgePrivateNFSHandles() {
         var toClose: [NFSReadHandle] = []
         nfsPoolLock.lock()
-        for (k, list) in nfsHandlePool where k.hasPrefix("p|") {
+        for (k, list) in nfsHandlePool where k.isPrivate {
             toClose.append(contentsOf: list.map(\.handle))
             nfsHandlePool.removeValue(forKey: k)
         }
         nfsPoolLock.unlock()
-        for h in toClose { h.close() }
+        for h in toClose { h.close(nonBlocking: true) }
     }
 
     private func purgeAllNFSHandles() {
@@ -718,13 +767,14 @@ final class SMBStreamingServer {
         for list in nfsHandlePool.values { toClose.append(contentsOf: list.map(\.handle)) }
         nfsHandlePool.removeAll()
         nfsPoolLock.unlock()
-        for h in toClose { h.close() }
+        for h in toClose { h.close(nonBlocking: true) }
     }
 
     private func lookup(itemId: UUID) -> StreamTarget? {
         registryLock.lock()
         defer { registryLock.unlock() }
-        return targets[itemId]
+        guard let target = targets[itemId], target.isCurrent else { return nil }
+        return target
     }
 
     func latestTranscodeTelemetry(for itemId: UUID) -> TranscodeTelemetry? {
@@ -759,12 +809,13 @@ final class SMBStreamingServer {
         throughputLock.unlock()
     }
 
-    private func updateTranscodeTelemetry(itemId: UUID, _ update: (inout TranscodeTelemetry) -> Void) {
+    private func updateTranscodeTelemetry(itemId: UUID, version: String, _ update: (inout TranscodeTelemetry) -> Void) {
         registryLock.lock()
+        defer { registryLock.unlock() }
+        guard let registered = targets[itemId], registered.version == version, registered.isCurrent else { return }
         var current = transcodeTelemetry[itemId] ?? TranscodeTelemetry()
         update(&current)
         transcodeTelemetry[itemId] = current
-        registryLock.unlock()
     }
 
     private func handleConnection(_ connection: NWConnection) {
@@ -876,9 +927,18 @@ final class SMBStreamingServer {
             }
         }
 
+        serveTarget(target, method: method, isPreview: isPreview, rangeHeader: rangeHeader,
+                    extraHeaders: "", connection: connection, queue: queue)
+    }
+
+    func serveTarget(_ target: StreamTarget, method: String, isPreview: Bool, rangeHeader: String?,
+                     extraHeaders: String, connection: NWConnection, queue: DispatchQueue) {
+        guard target.isCurrent else { connection.cancel(); return }
         switch target.source {
-        case .smb(let config, let relativePath, _):
+        case .smb(let config, let relativePath, let fileSize):
             serveSMBDirectStream(
+                poolKey: target.cacheKey("smb|\(config.username ?? "")@\(config.host):\(config.port)/\(config.share)/\(config.subpath)/\(relativePath)"),
+                knownFileSize: fileSize,
                 method: method,
                 config: config,
                 relativePath: relativePath,
@@ -886,11 +946,13 @@ final class SMBStreamingServer {
                 isPrivate: target.isPrivate,
                 isPreview: isPreview,
                 rangeHeader: rangeHeader,
+                extraHeaders: extraHeaders,
                 connection: connection,
                 queue: queue
             )
         case .webdav(let config, let relativePath, let fileSize):
             serveWebDAVDirectStream(
+                edgeKey: target.cacheKey("\(WebDAVSessionPool.poolKey(config: config, isPrivate: target.isPrivate))|\(config.subpath)/\(relativePath)"),
                 method: method,
                 config: config,
                 relativePath: relativePath,
@@ -899,6 +961,7 @@ final class SMBStreamingServer {
                 isPrivate: target.isPrivate,
                 isPreview: isPreview,
                 rangeHeader: rangeHeader,
+                extraHeaders: extraHeaders,
                 connection: connection,
                 queue: queue
             )
@@ -909,12 +972,16 @@ final class SMBStreamingServer {
                 relativePath: relativePath,
                 knownFileSize: fileSize,
                 fileName: target.fileName,
+                isPrivate: target.isPrivate,
                 rangeHeader: rangeHeader,
+                extraHeaders: extraHeaders,
                 connection: connection,
                 queue: queue
             )
-        case .nfs(let config, let relativePath, _):
+        case .nfs(let config, let relativePath, let fileSize):
             serveNFSDirectStream(
+                poolKey: target.cacheKey("nfs\(config.preferredVersion ?? 0)|\(config.host):\(config.port)/\(config.exportPath)/\(config.subpath)/\(relativePath)"),
+                knownFileSize: fileSize,
                 method: method,
                 config: config,
                 relativePath: relativePath,
@@ -922,6 +989,7 @@ final class SMBStreamingServer {
                 isPrivate: target.isPrivate,
                 isPreview: isPreview,
                 rangeHeader: rangeHeader,
+                extraHeaders: extraHeaders,
                 connection: connection,
                 queue: queue
             )
@@ -939,114 +1007,9 @@ final class SMBStreamingServer {
 
     // MARK: - Direct SMB Range Streaming
 
-    /// Public entry point so `RemoteWebServer` Direct Play reuses the idle SMB2 handle pool
-    /// and Head/Tail RAM metadata edge cache instead of opening a fresh SMB2 session per browser Range probe.
-    func serveSMBDirectRange(
-        method: String,
-        config: SMBConfig,
-        relativePath: String,
-        fileName: String,
-        isPrivate: Bool,
-        rangeHeader: String?,
-        extraHeaders: String = "",
-        connection: NWConnection,
-        queue: DispatchQueue
-    ) {
-        serveSMBDirectStream(
-            method: method,
-            config: config,
-            relativePath: relativePath,
-            fileName: fileName,
-            isPrivate: isPrivate,
-            isPreview: false,
-            rangeHeader: rangeHeader,
-            extraHeaders: extraHeaders,
-            connection: connection,
-            queue: queue
-        )
-    }
-
-    /// Public entry point so `RemoteWebServer` Direct Play reuses the Head/Tail RAM edge cache
-    /// on WebDAV & NFS too (0.05ms MKV Cues / MP4 moov hits over LAN).
-    func serveWebDAVDirectRange(
-        method: String,
-        config: WebDAVConfig,
-        relativePath: String,
-        knownFileSize: Int64,
-        fileName: String,
-        isPrivate: Bool,
-        rangeHeader: String?,
-        extraHeaders: String = "",
-        connection: NWConnection,
-        queue: DispatchQueue
-    ) {
-        serveWebDAVDirectStream(
-            method: method,
-            config: config,
-            relativePath: relativePath,
-            knownFileSize: knownFileSize,
-            fileName: fileName,
-            isPrivate: isPrivate,
-            isPreview: false,
-            rangeHeader: rangeHeader,
-            extraHeaders: extraHeaders,
-            connection: connection,
-            queue: queue
-        )
-    }
-
-    func serveNFSDirectRange(
-        method: String,
-        config: NFSConfig,
-        relativePath: String,
-        fileName: String,
-        isPrivate: Bool,
-        rangeHeader: String?,
-        extraHeaders: String = "",
-        connection: NWConnection,
-        queue: DispatchQueue
-    ) {
-        serveNFSDirectStream(
-            method: method,
-            config: config,
-            relativePath: relativePath,
-            fileName: fileName,
-            isPrivate: isPrivate,
-            isPreview: false,
-            rangeHeader: rangeHeader,
-            extraHeaders: extraHeaders,
-            connection: connection,
-            queue: queue
-        )
-    }
-
-    func serveFTPDirectRange(
-        method: String,
-        config: FTPConfig,
-        relativePath: String,
-        knownFileSize: Int64,
-        fileName: String,
-        isPrivate: Bool = false,
-        rangeHeader: String?,
-        extraHeaders: String = "",
-        connection: NWConnection,
-        queue: DispatchQueue
-    ) {
-        serveFTPDirectStream(
-            method: method,
-            config: config,
-            relativePath: relativePath,
-            knownFileSize: knownFileSize,
-            fileName: fileName,
-            isPrivate: isPrivate,
-            rangeHeader: rangeHeader,
-            extraHeaders: extraHeaders,
-            connection: connection,
-            queue: queue
-        )
-    }
-
     private func serveSMBDirectStream(
+        poolKey: StreamKey,
+        knownFileSize: Int64,
         method: String,
         config: SMBConfig,
         relativePath: String,
@@ -1058,11 +1021,10 @@ final class SMBStreamingServer {
         connection: NWConnection,
         queue: DispatchQueue
     ) {
-        let poolKey = smbPoolKey(config: config, relativePath: relativePath, isPrivate: isPrivate)
         let mime = mimeType(for: fileName)
 
         // Ultra-fast 0.05ms RAM hit for MKV headers / Cues index / MP4 moov atoms (zero SMB2 roundtrips!)
-        if let cachedSize = lookupCachedFileSize(key: poolKey, isPrivate: isPrivate),
+        if let cachedSize = lookupCachedFileSize(key: poolKey, isPrivate: isPrivate, expectedFileSize: knownFileSize > 0 ? knownFileSize : nil),
            let (start, end, isPartial) = parseRange(rangeHeader, totalSize: cachedSize) {
             if method == "HEAD" {
                 let contentLength = end - start + 1
@@ -1125,7 +1087,7 @@ final class SMBStreamingServer {
                             return
                         }
                         do {
-                            let lease = try self.checkoutSMBHandle(config: config, relativePath: relativePath, isPrivate: isPrivate)
+                            let lease = try self.checkoutSMBHandle(config: config, relativePath: relativePath, key: poolKey)
                             if isPreview {
                                 self.streamSMBOnDemandLoop(
                                     connection: connection,
@@ -1178,7 +1140,7 @@ final class SMBStreamingServer {
         }
 
         do {
-            let lease = try checkoutSMBHandle(config: config, relativePath: relativePath, isPrivate: isPrivate)
+            let lease = try checkoutSMBHandle(config: config, relativePath: relativePath, key: poolKey)
             var handle = lease.handle
             var canRetryStale = lease.reused
             var totalSize = handle.fileSize
@@ -1345,8 +1307,7 @@ final class SMBStreamingServer {
                 )
             })
         } catch {
-            print("[SMBBridge] Open failed for \(relativePath): \(error)")
-            fflush(stdout)
+            if !isPrivate { print("[SMBBridge] Open failed") }
             sendError(connection, status: "502 Bad Gateway")
         }
     }
@@ -1360,7 +1321,7 @@ final class SMBStreamingServer {
         handle: SMBReadHandle,
         config: SMBConfig,
         relativePath: String,
-        poolKey: String,
+        poolKey: StreamKey,
         isPrivate: Bool,
         canRetryStaleHandle: Bool,
         offset: UInt64,
@@ -1433,7 +1394,7 @@ final class SMBStreamingServer {
         handle: SMBReadHandle,
         config: SMBConfig,
         relativePath: String,
-        poolKey: String,
+        poolKey: StreamKey,
         isPrivate: Bool,
         canRetryStaleHandle: Bool,
         isFirstChunk: Bool,
@@ -1691,6 +1652,7 @@ final class SMBStreamingServer {
     // MARK: - Direct WebDAV Range Streaming (Pooled TLS/HTTP2 Session + Edge Cache + ReadAheadPipeline)
 
     private func serveWebDAVDirectStream(
+        edgeKey: StreamKey,
         method: String,
         config: WebDAVConfig,
         relativePath: String,
@@ -1703,7 +1665,6 @@ final class SMBStreamingServer {
         connection: NWConnection,
         queue: DispatchQueue
     ) {
-        let edgeKey = "\(isPrivate ? "p" : "n")|dav|\(config.host):\(config.port)/\(config.subpath)/\(relativePath)"
         if tryServeEdgeCachedRange(
             edgeKey: edgeKey,
             isPrivate: isPrivate,
@@ -1716,7 +1677,7 @@ final class SMBStreamingServer {
             connection: connection,
             queue: queue,
             openContinuation: {
-                guard let h = try? WebDAVReadHandle(config: config, relativePath: relativePath, knownFileSize: knownFileSize > 0 ? knownFileSize : nil, isPrivate: isPrivate) else {
+                guard let h = try? WebDAVReadHandle(config: config, relativePath: relativePath, knownFileSize: knownFileSize > 0 ? knownFileSize : nil, isPrivate: isPrivate, generation: edgeKey.privateGeneration) else {
                     return nil
                 }
                 return (
@@ -1733,7 +1694,7 @@ final class SMBStreamingServer {
                 config: config,
                 relativePath: relativePath,
                 knownFileSize: knownFileSize > 0 ? knownFileSize : nil,
-                isPrivate: isPrivate
+                isPrivate: isPrivate, generation: edgeKey.privateGeneration
             )
             let totalSize = handle.fileSize
             guard totalSize > 0 else {
@@ -1833,7 +1794,7 @@ final class SMBStreamingServer {
         relativePath: String,
         knownFileSize: Int64,
         fileName: String,
-        isPrivate: Bool = false,
+        isPrivate: Bool,
         rangeHeader: String?,
         extraHeaders: String = "",
         connection: NWConnection,
@@ -1895,13 +1856,12 @@ final class SMBStreamingServer {
                             guard !cancelled.isSet else { return false }
                             self?.recordTransferredBytes(chunk.count)
                             let sem = DispatchSemaphore(value: 0)
-                            var sendFailed = false
+                            let sendFailed = AtomicFlag()
                             connection.send(content: chunk, completion: .contentProcessed { err in
-                                if err != nil { sendFailed = true }
+                                if err != nil { sendFailed.set() }
                                 sem.signal()
                             })
-                            sem.wait()
-                            if sendFailed || cancelled.isSet {
+                            if sem.wait(timeout: .now() + 30) == .timedOut || sendFailed.isSet || cancelled.isSet {
                                 cancelled.set()
                                 return false
                             }
@@ -1921,7 +1881,7 @@ final class SMBStreamingServer {
             })
         } catch {
             if !isPrivate {
-                print("[MediaBridge] FTP/FTPS open failed for \(relativePath): \(error)")
+                print("[MediaBridge] FTP/FTPS open failed")
                 fflush(stdout)
             }
             sendError(connection, status: "502 Bad Gateway")
@@ -1931,6 +1891,8 @@ final class SMBStreamingServer {
     // MARK: - Direct NFS Range Streaming (Pooled Handle + Edge Cache + Async ReadAheadPipeline)
 
     private func serveNFSDirectStream(
+        poolKey: StreamKey,
+        knownFileSize: Int64,
         method: String,
         config: NFSConfig,
         relativePath: String,
@@ -1942,12 +1904,11 @@ final class SMBStreamingServer {
         connection: NWConnection,
         queue: DispatchQueue
     ) {
-        let poolKey = nfsPoolKey(config: config, relativePath: relativePath, isPrivate: isPrivate)
         if tryServeEdgeCachedRange(
             edgeKey: poolKey,
             isPrivate: isPrivate,
             isPreview: isPreview,
-            expectedFileSize: nil,
+            expectedFileSize: knownFileSize > 0 ? knownFileSize : nil,
             method: method,
             fileName: fileName,
             rangeHeader: rangeHeader,
@@ -1955,7 +1916,7 @@ final class SMBStreamingServer {
             connection: connection,
             queue: queue,
             openContinuation: { [weak self] in
-                guard let self, let lease = try? self.checkoutNFSHandle(config: config, relativePath: relativePath, isPrivate: isPrivate) else {
+                guard let self, let lease = try? self.checkoutNFSHandle(config: config, relativePath: relativePath, key: poolKey) else {
                     return nil
                 }
                 var activeHandle = lease.handle
@@ -1992,7 +1953,7 @@ final class SMBStreamingServer {
             return
         }
         do {
-            let lease = try checkoutNFSHandle(config: config, relativePath: relativePath, isPrivate: isPrivate)
+            let lease = try checkoutNFSHandle(config: config, relativePath: relativePath, key: poolKey)
             var handle = lease.handle
             var canRetryStale = lease.reused
             var totalSize = handle.fileSize
@@ -2229,7 +2190,7 @@ final class SMBStreamingServer {
 
     /// Serves a Range or HEAD request from the RAM Head/Tail edge cache for WebDAV/NFS when cached.
     private func tryServeEdgeCachedRange(
-        edgeKey: String,
+        edgeKey: StreamKey,
         isPrivate: Bool,
         isPreview: Bool,
         expectedFileSize: Int64?,
@@ -2499,22 +2460,25 @@ final class SMBStreamingServer {
         process.standardOutput = pipe
         process.standardError = progressPipe
 
-        updateTranscodeTelemetry(itemId: itemId) { t in
-            t.startOffset = startSeconds
-            t.transcodedUntil = startSeconds
-            t.speed = ""
-            t.bitrate = ""
-            t.isActive = true
-        }
-
         let isPrivateTarget = target.isPrivate
         let procId = UUID()
+        let version = target.version
+        guard target.isCurrent else { connection.cancel(); return }
         do {
             try process.run()
             // Close parent-side write ends immediately so EOF propagates cleanly on child exit
             try? pipe.fileHandleForWriting.close()
             try? progressPipe.fileHandleForWriting.close()
             registryLock.lock()
+            // Share the purge lock so either purge owns this process or we stop it here.
+            guard target.isCurrent, targets[itemId]?.version == target.version else {
+                registryLock.unlock()
+                if process.isRunning { process.terminate() }
+                try? pipe.fileHandleForReading.close()
+                try? progressPipe.fileHandleForReading.close()
+                connection.cancel()
+                return
+            }
             activeTranscodeProcesses[procId] = (itemId, process, isPrivateTarget)
             registryLock.unlock()
         } catch {
@@ -2525,9 +2489,16 @@ final class SMBStreamingServer {
             if !isPrivateTarget {
                 print("[SMBBridge] Failed to launch transcoder: \(error)")
             }
-            updateTranscodeTelemetry(itemId: itemId) { $0.isActive = false }
             sendError(connection, status: "500 Internal Server Error")
             return
+        }
+
+        updateTranscodeTelemetry(itemId: itemId, version: version) { t in
+            t.startOffset = startSeconds
+            t.transcodedUntil = startSeconds
+            t.speed = ""
+            t.bitrate = ""
+            t.isActive = true
         }
 
         // Parse real-time ffmpeg `-progress pipe:2` telemetry (out_time_us, speed, bitrate)
@@ -2550,17 +2521,17 @@ final class SMBStreamingServer {
                         let val = kv[1].trimmingCharacters(in: .whitespaces)
                         if key == "out_time_us", let us = Double(val), us >= 0 {
                             let absSec = startSeconds + (us / 1_000_000.0)
-                            self?.updateTranscodeTelemetry(itemId: itemId) { $0.transcodedUntil = absSec }
+                            self?.updateTranscodeTelemetry(itemId: itemId, version: version) { $0.transcodedUntil = absSec }
                         } else if key == "speed", val != "N/A" {
-                            self?.updateTranscodeTelemetry(itemId: itemId) { $0.speed = val }
+                            self?.updateTranscodeTelemetry(itemId: itemId, version: version) { $0.speed = val }
                         } else if key == "bitrate", val != "N/A" {
-                            self?.updateTranscodeTelemetry(itemId: itemId) { $0.bitrate = val }
+                            self?.updateTranscodeTelemetry(itemId: itemId, version: version) { $0.bitrate = val }
                         }
                     }
                 }
             }
             try? fh.close()
-            self?.updateTranscodeTelemetry(itemId: itemId) { $0.isActive = false }
+            self?.updateTranscodeTelemetry(itemId: itemId, version: version) { $0.isActive = false }
         }
 
         let streamerLock = NSLock()
@@ -2577,7 +2548,7 @@ final class SMBStreamingServer {
             self?.registryLock.lock()
             self?.activeTranscodeProcesses.removeValue(forKey: procId)
             self?.registryLock.unlock()
-            self?.updateTranscodeTelemetry(itemId: itemId) { $0.isActive = false }
+            self?.updateTranscodeTelemetry(itemId: itemId, version: version) { $0.isActive = false }
         }
 
         let cleanup: () -> Void = {

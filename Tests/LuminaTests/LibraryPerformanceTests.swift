@@ -18,6 +18,89 @@ final class LibraryPerformanceTests: XCTestCase {
         )
     }
 
+    func testStreamVersionTracksReplacementAndCredentialRotation() throws {
+        var src = MediaSource(name: "Movies", kind: .smb, smbHost: "test", smbShare: "share")
+        let access = try XCTUnwrap(RemoteSourceAccess.make(for: src, passwordOverride: "not-in-key"))
+        var item = make(1, source: src)
+        func version() -> String {
+            SMBStreamingServer.StreamTarget(access: access, source: src, item: item, isPrivate: false).version
+        }
+        let initial = version()
+        XCTAssertEqual(initial, version())
+        XCTAssertFalse(initial.contains("not-in-key"))
+        src.keychainAccount = UUID().uuidString
+        let rotated = version()
+        XCTAssertNotEqual(initial, rotated)
+        item.fileFingerprint = "new-version"
+        XCTAssertNotEqual(rotated, version())
+    }
+
+    func testUnavailableVolumeCannotBeTreatedAsMissingLeaf() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let access = RemoteSourceAccess.local(rootPath: root.path)
+        let item = make(1, source: MediaSource(name: "Disk", kind: .local, localPath: root.path))
+        XCTAssertThrowsError(try access.deleteMedia(item, isPrivate: false) { true })
+        try Data([1]).write(to: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertThrowsError(try access.deleteMedia(item, isPrivate: false) { true })
+        XCTAssertThrowsError(try access.deleteFile(relativePath: item.relativePath))
+    }
+
+    func testMissingDeletionChecksAuthorizationAndParentBoundary() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = make(1, source: MediaSource(name: "Local", kind: .local, localPath: root.path))
+        let access = RemoteSourceAccess.local(rootPath: root.path)
+        XCTAssertThrowsError(try access.deleteMedia(item, isPrivate: true) { false })
+        XCTAssertNoThrow(try access.deleteMedia(item, isPrivate: false) { true })
+        let parent = root.appendingPathComponent("Folder")
+        try FileManager.default.createSymbolicLink(at: parent, withDestinationURL: root.deletingLastPathComponent())
+        XCTAssertThrowsError(try access.deleteMedia(item, isPrivate: false) { true }) {
+            XCTAssertEqual(($0 as NSError).code, 403)
+        }
+        try FileManager.default.removeItem(at: parent)
+        try FileManager.default.createSymbolicLink(at: parent, withDestinationURL: root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString))
+        XCTAssertThrowsError(try access.deleteMedia(item, isPrivate: false) { true })
+    }
+
+    func testDeletionRejectsChangedFileAndAmbiguousPaths() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("Folder"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = make(1, source: MediaSource(name: "Local", kind: .local, localPath: root.path))
+        let url = root.appendingPathComponent(item.relativePath)
+        try Data([42]).write(to: url)
+        let access = RemoteSourceAccess.local(rootPath: root.path)
+        XCTAssertThrowsError(try access.deleteMedia(item, isPrivate: false, authorized: { true }))
+        XCTAssertEqual(try Data(contentsOf: url), Data([42]))
+        for path in ["/a.mp4", "a//b.mp4", "a\\b.mp4", "a/../b.mp4", "a/"] {
+            XCTAssertThrowsError(try RemoteSourceAccess.validateRelativeFilePath(path))
+        }
+    }
+
+    func testCoverFailureDoesNotMarkDownloadedVideoIncomplete() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = DatabaseManager(baseDirectory: root, dbFileName: "cover.sqlite", isPrivate: false)
+        defer { db.close() }
+        let src = MediaSource(name: "Source", kind: .local)
+        let item = make(1, source: src)
+        XCTAssertTrue(db.upsertScannedItems(sourceId: src.id, items: [item], saving: src))
+        let saved = try XCTUnwrap(db.fetchAllItems().first)
+        let metadata = MediaProbeResult(duration: 120, width: 1920, height: 1080, videoCodec: "H264",
+            audioCodec: nil, frameRate: nil, hdrType: nil, thumbnailPath: nil, needsTimelineFix: false,
+            timelineIssue: nil, capturedAt: nil, cameraModel: nil)
+        XCTAssertEqual(DatabaseManager.ProbeUpdateBatchItem(item: saved, result: nil).status, .failed)
+        let update = DatabaseManager.ProbeUpdateBatchItem(item: saved, result: metadata)
+        XCTAssertEqual(update.status, .done)
+        XCTAssertEqual(db.batchUpdateProbeResults([update]), Set([item.id]))
+        XCTAssertTrue(db.upsertScannedItems(sourceId: src.id, items: [item]))
+        XCTAssertEqual(db.fetchAllItems().first?.probeStatus, .done)
+        XCTAssertTrue(db.upsertScannedItems(sourceId: src.id, items: [item], retryFailed: true))
+        XCTAssertEqual(db.fetchAllItems().first?.probeStatus, .pending)
+    }
+
     func testFollowUpSkipsUnavailableEpisodesAndDoesNotLoop() {
         let src = MediaSource(name: "Show", kind: .local)
         var items = (1...3).map { make($0, source: src, kind: .episode) }

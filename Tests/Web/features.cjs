@@ -125,6 +125,14 @@ async function check(b, width) {
     await click('#mobileMenuBtn')
     await click('#addSourceSideBtn')
   } else await click('#addSourceTopBtn')
+  if (width === 390) {
+    for (const w of [320, 375, 390]) {
+      await p.setViewportSize({ width: w, height: 820 })
+      const bar = p.locator('.add-source-card > .proto-bar')
+      assert(await bar.evaluate(el => el.scrollWidth <= el.clientWidth), 'Protocol overflow at ' + w)
+      assert.equal(await bar.locator('button').count(), 5)
+    }
+  }
   await p.fill('#asHost', 'smb://nas.local/video/电影')
   assert.equal(await p.inputValue('#asShare'), 'video')
   await p.fill('#asQuickUrl', 'https://nas.local:9443/video')

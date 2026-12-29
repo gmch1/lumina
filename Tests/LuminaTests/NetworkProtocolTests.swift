@@ -86,13 +86,13 @@ final class NetworkProtocolTests: XCTestCase {
 
     // MARK: - FTP UNIX & DOS Listing Parser (Spaces + Chinese Names)
 
-    func testFTPListingParserPreservesSpacesAndChinese() {
+    func testFTPListingParserPreservesSpacesAndChinese() throws {
         let listing = """
         -rwx------   1 994      1004       2431169756 Sep 12 15:29 lanterns.2026.s01e01.1080p.web.h264-cakes[EZTVx.to].mkv
         drwx------   1 994      1004              816 Aug 14 17:12 【高清影视之家发布 www.HDBTHD.com】戏台[高码版].The.Stage.2025
         -rwx------   1 994      1004             4096 Aug 14 17:12 .DS_Store
         """
-        let entries = FTPListingParser.parse(listing, relativeDir: "")
+        let entries = try FTPListingParser.parse(listing, relativeDir: "")
         XCTAssertEqual(entries.count, 2)
         XCTAssertEqual(entries[0].name, "lanterns.2026.s01e01.1080p.web.h264-cakes[EZTVx.to].mkv")
         XCTAssertFalse(entries[0].isDirectory)
@@ -100,6 +100,72 @@ final class NetworkProtocolTests: XCTestCase {
 
         XCTAssertEqual(entries[1].name, "【高清影视之家发布 www.HDBTHD.com】戏台[高码版].The.Stage.2025")
         XCTAssertTrue(entries[1].isDirectory)
+    }
+
+    func testFTPRejectsPartialListingAndKeepsStableDOSDate() throws {
+        let row = "08-14-26  05:12PM       123456          Film One.mp4"
+        let entries = try FTPListingParser.parse(row, relativeDir: "Folder")
+        XCTAssertEqual(entries.first?.relativePath, "Folder/Film One.mp4")
+        XCTAssertEqual(entries.first?.modifiedAt, try FTPListingParser.parse(row, relativeDir: "").first?.modifiedAt)
+        XCTAssertThrowsError(try FTPListingParser.parse(row + "\r\nunknown entry", relativeDir: ""))
+        XCTAssertThrowsError(try FTPListingParser.parse("-rw-r--r-- 1 user group ? Aug 12 12:30 Film.mp4", relativeDir: ""))
+        XCTAssertTrue(try FTPListingParser.parse("total 0\r\n", relativeDir: "").isEmpty)
+    }
+
+    func testWebDAVPartialResponsesAndUnknownSize() throws {
+        let root = "<response><href>/</href><propstat><prop><resourcetype><collection/></resourcetype></prop></propstat></response>"
+        let file = "<propstat><prop><resourcetype/></prop><status>HTTP/1.1 200 OK</status></propstat>"
+        func parse(_ body: String) throws -> [WebDAVParsedItem] {
+            let xml = "<multistatus xmlns='DAV:'>" + root + "<response><href>/a.mp4</href>" + body + "</response></multistatus>"
+            return try WebDAVPropfindParser.parse(Data(xml.utf8))
+        }
+        XCTAssertThrowsError(try parse("<status>HTTP/1.1 403 Forbidden</status>"))
+        XCTAssertThrowsError(try parse(file.replacingOccurrences(of: "200 OK", with: "403 Forbidden")))
+        XCTAssertThrowsError(try WebDAVPropfindParser.parse(Data("<html/>".utf8)))
+        let partial = try parse(file + "<propstat><prop><getcontentlength>0</getcontentlength></prop><status>HTTP/1.1 404 Not Found</status></propstat>")
+        XCTAssertEqual(partial.count, 2)
+        XCTAssertNil(partial.last?.size)
+        XCTAssertNil(partial.last?.modifiedAt)
+        let empty = try parse(file + "<propstat><prop><getcontentlength>0</getcontentlength></prop></propstat>")
+        XCTAssertEqual(empty.last?.size, 0)
+    }
+
+    func testNewTLSConnectionsVerifyCertificatesByDefault() {
+        for kind in [SourceKind.webdav, .ftps] {
+            XCTAssertFalse(MediaSource(name: "Test", kind: kind).allowInsecureTLS)
+        }
+    }
+
+    func testWebDAVRedirectOriginAndSizeScope() throws {
+        let base = try XCTUnwrap(URL(string: "https://NAS.local/share"))
+        XCTAssertTrue(WebDAVClient.sameOrigin(base, try XCTUnwrap(URL(string: "https://nas.local:443/share/"))))
+        for other in ["http://nas.local/share", "https://other.local/share", "https://nas.local:444/share"] {
+            XCTAssertFalse(WebDAVClient.sameOrigin(base, try XCTUnwrap(URL(string: other))))
+        }
+        let photo = "poster.jpg"
+        let movie = "film.mp4"
+        XCTAssertFalse(WebDAVClient.SizeLookup.none.needsSize(path: movie, name: movie))
+        XCTAssertFalse(WebDAVClient.SizeLookup.scan(includePhotos: false).needsSize(path: photo, name: photo))
+        XCTAssertTrue(WebDAVClient.SizeLookup.scan(includePhotos: true).needsSize(path: photo, name: photo))
+        let deletion = WebDAVClient.SizeLookup.deletion("A/film.mp4")
+        XCTAssertTrue(deletion.needsSize(path: "A/film.mp4", name: movie))
+        XCTAssertFalse(deletion.needsSize(path: "B/film.mp4", name: movie))
+    }
+
+    func testFTPKindDeterminesEncryption() throws {
+        for kind in [SourceKind.ftp, .ftps] {
+            let src = MediaSource(name: "Test", kind: kind, smbHost: "test", smbPort: 21)
+            guard case .ftp(let config) = try XCTUnwrap(RemoteSourceAccess.make(for: src, passwordOverride: nil))
+            else { return XCTFail("Expected FTP transport") }
+            XCTAssertEqual(config.useTLS, kind == .ftps)
+        }
+    }
+
+    func testWebDAVRangeMustMatchRequestedBytes() {
+        XCTAssertTrue(WebDAVClient.validRange("bytes 42-51/100", offset: 42, length: 10))
+        XCTAssertFalse(WebDAVClient.validRange("bytes 0-9/100", offset: 42, length: 10))
+        XCTAssertFalse(WebDAVClient.validRange("bytes 42-51/50", offset: 42, length: 10))
+        XCTAssertFalse(WebDAVClient.validRange(nil, offset: 42, length: 10))
     }
 
     // MARK: - MediaSource Display Subtitles & Schema v5

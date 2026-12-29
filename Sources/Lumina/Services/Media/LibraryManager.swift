@@ -384,7 +384,7 @@ final class LibraryManager: ObservableObject {
             username: username,
             password: password,
             useTLS: false,
-            allowInsecureTLS: true
+            allowInsecureTLS: false
         )
     }
 
@@ -399,7 +399,7 @@ final class LibraryManager: ObservableObject {
         username: String = "",
         password: String = "",
         useTLS: Bool = true,
-        allowInsecureTLS: Bool = true
+        allowInsecureTLS: Bool = false
     ) async throws {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanShareOrExport: String
@@ -512,7 +512,7 @@ final class LibraryManager: ObservableObject {
         username: String = "",
         password: String = "",
         useTLS: Bool = true,
-        allowInsecureTLS: Bool = true
+        allowInsecureTLS: Bool? = nil
     ) async throws {
         let kind = existing.kind
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -543,7 +543,7 @@ final class LibraryManager: ObservableObject {
         updated.smbSubpath = cleanSubpath
         updated.smbUsername = cleanUser.isEmpty ? nil : cleanUser
         updated.useTLS = effectiveTLS
-        updated.allowInsecureTLS = allowInsecureTLS
+        updated.allowInsecureTLS = allowInsecureTLS ?? existing.allowInsecureTLS
 
         guard let access = RemoteSourceAccess.make(for: updated, passwordOverride: effectivePassword.isEmpty ? nil : effectivePassword) else {
             throw NSError(domain: "Lumina", code: -1, userInfo: [NSLocalizedDescriptionKey: "连接配置不完整"])
@@ -574,7 +574,7 @@ final class LibraryManager: ObservableObject {
             username: username,
             password: password,
             useTLS: false,
-            allowInsecureTLS: true
+            allowInsecureTLS: false
         )
     }
 
@@ -704,7 +704,9 @@ final class LibraryManager: ObservableObject {
                     continue
                 }
                 do {
-                    try access.deleteFile(relativePath: item.relativePath, isPrivate: capturedPrivate)
+                    try access.deleteMedia(item, isPrivate: capturedPrivate) {
+                        privateGen.map { PrivateSpaceManager.shared.isSessionValid(generation: $0) } ?? !capturedPrivate
+                    }
                     pendingDBDeleteItems.append(item)
                     if pendingDBDeleteItems.count >= batchLimit {
                         flushDeletedBatchToDB()
@@ -929,7 +931,6 @@ final class LibraryManager: ObservableObject {
         try Task.checkCancellation()
         var skipped = Set<String>()
         let items: [MediaItem]
-        let includePhotos = (source.contentType == .homeMedia)
         switch access {
         case .local(let rootPath):
             guard let resolvedCStr = realpath(rootPath, nil) else {
@@ -950,7 +951,7 @@ final class LibraryManager: ObservableObject {
             var enumerationError: Error?
             let basePrefix = canonicalRootPath.hasSuffix("/") ? canonicalRootPath : canonicalRootPath + "/"
             let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey,
-                                             .fileAllocatedSizeKey, .totalFileAllocatedSizeKey, .contentModificationDateKey]
+                                             .contentModificationDateKey]
             guard let enumerator = fm.enumerator(
                 at: rootURL, includingPropertiesForKeys: Array(keys),
                 options: [.skipsHiddenFiles, .skipsPackageDescendants],
@@ -972,8 +973,7 @@ final class LibraryManager: ObservableObject {
             ) else {
                 throw CocoaError(.fileReadNoSuchFile)
             }
-            var allLowerPaths: Set<String> = []
-            var mediaCandidates: [(relPath: String, name: String, parsePath: String, size: Int64, allocatedSize: Int64?, modifiedAt: Date, isTempExt: Bool)] = []
+            var entries: [MediaFileEntry] = []
             while let fileURL = enumerator.nextObject() as? URL {
                 try Task.checkCancellation()
                 guard fileURL.path.hasPrefix(basePrefix) else { throw CocoaError(.fileReadCorruptFile) }
@@ -996,85 +996,60 @@ final class LibraryManager: ObservableObject {
                     throw error
                 }
                 guard values.isRegularFile == true else { continue }
-                if DownloadCompletenessDetector.isIgnoredPath(relPath) { continue }
-                allLowerPaths.insert(relPath.lowercased())
-                let alloc: Int64? = (values.fileAllocatedSize ?? values.totalFileAllocatedSize).map(Int64.init)
-                if FilenameParser.isVideoFile(name) || (includePhotos && FilenameParser.isPhotoFile(name)) {
-                    mediaCandidates.append((relPath, name, relPath, Int64(values.fileSize ?? 0), alloc, values.contentModificationDate ?? Date(), false))
-                } else if let strippedRel = DownloadCompletenessDetector.stripTempDownloadExtension(from: relPath) {
-                    mediaCandidates.append((relPath, name, strippedRel, Int64(values.fileSize ?? 0), alloc, values.contentModificationDate ?? Date(), true))
+                guard let size = values.fileSize else {
+                    skipped.insert(relPath)
+                    continue
                 }
+                entries.append(MediaFileEntry(relativePath: relPath, name: name, isDirectory: false,
+                                            size: Int64(size), modifiedAt: values.contentModificationDate ?? .init(timeIntervalSince1970: 0)))
             }
             if let enumerationError { throw enumerationError }
-            items = try mediaCandidates.compactMap { c in
-                try Task.checkCancellation()
-                // Skip sidecar temp file (e.g. `foo.mkv.aria2`) if the real `foo.mkv` already exists
-                if c.isTempExt && allLowerPaths.contains(c.parsePath.lowercased()) {
-                    return nil
-                }
-                let parsed = FilenameParser.parse(relativePath: c.parsePath, contentType: source.contentType)
-                let isVideo = parsed.mediaKind != .photo
-                let isDownloading = c.isTempExt
-                    || DownloadCompletenessDetector.isInIncompleteDirectory(c.relPath)
-                    || (isVideo && c.size < 16 * 1024)
-                    || (isVideo && DownloadCompletenessDetector.isSparseIncomplete(logicalSize: c.size, allocatedSize: c.allocatedSize))
-                    || DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: c.relPath, allLowercasePaths: allLowerPaths)
-                return MediaItem(
-                    id: UUID(), sourceId: source.id, relativePath: c.relPath, fileName: c.name,
-                    fileSize: c.size, modifiedAt: c.modifiedAt,
-                    title: parsed.title, secondaryTitle: parsed.secondaryTitle, year: parsed.year,
-                    mediaKind: parsed.mediaKind, seriesName: parsed.seriesName, seriesKey: parsed.seriesKey,
-                    seasonNumber: parsed.seasonNumber, episodeNumber: parsed.episodeNumber,
-                    qualityTags: parsed.qualityTags, duration: 0, width: 0, height: 0,
-                    videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
-                    thumbnailPath: nil, probeStatus: isDownloading ? .downloading : .pending, playbackPosition: 0,
-                    isWatched: false, lastPlayedAt: nil, addedAt: Date()
-                )
-            }
+            items = try scannedItems(for: source, entries: entries)
         case .smb, .webdav, .ftp, .nfs:
-            let entries = try access.listFilesRecursive { skipped.insert($0) }
-            var allLowerPaths: Set<String> = []
-            var mediaEntries: [(entry: SMBFileEntry, parsePath: String, isTempExt: Bool)] = []
-            for entry in entries where !entry.isDirectory {
-                try Task.checkCancellation()
-                let normRel = entry.relativePath.replacingOccurrences(of: "\\", with: "/")
-                if DownloadCompletenessDetector.isIgnoredPath(normRel) { continue }
-                allLowerPaths.insert(normRel.lowercased())
-                if FilenameParser.isVideoFile(entry.name) || (includePhotos && FilenameParser.isPhotoFile(entry.name)) {
-                    mediaEntries.append((entry, normRel, false))
-                } else if let strippedRel = DownloadCompletenessDetector.stripTempDownloadExtension(from: normRel) {
-                    mediaEntries.append((entry, strippedRel, true))
-                }
-            }
-            items = try mediaEntries.compactMap { m in
-                try Task.checkCancellation()
-                let entry = m.entry
-                if m.isTempExt && allLowerPaths.contains(m.parsePath.lowercased()) {
-                    return nil
-                }
-                let parsed = FilenameParser.parse(relativePath: m.parsePath, contentType: source.contentType)
-                let isVideo = parsed.mediaKind != .photo
-                let isDownloading = m.isTempExt
-                    || DownloadCompletenessDetector.isInIncompleteDirectory(entry.relativePath)
-                    || (isVideo && entry.size < 16 * 1024)
-                    || (isVideo && entry.isSparse)
-                    || (isVideo && DownloadCompletenessDetector.isSparseIncomplete(logicalSize: entry.size, allocatedSize: entry.allocatedSize))
-                    || DownloadCompletenessDetector.hasDownloadingCompanion(relativePath: entry.relativePath, allLowercasePaths: allLowerPaths)
-                return MediaItem(
-                    id: UUID(), sourceId: source.id, relativePath: entry.relativePath, fileName: entry.name,
-                    fileSize: entry.size, modifiedAt: entry.modifiedAt,
-                    title: parsed.title, secondaryTitle: parsed.secondaryTitle, year: parsed.year,
-                    mediaKind: parsed.mediaKind, seriesName: parsed.seriesName, seriesKey: parsed.seriesKey,
-                    seasonNumber: parsed.seasonNumber, episodeNumber: parsed.episodeNumber,
-                    qualityTags: parsed.qualityTags, duration: 0, width: 0, height: 0,
-                    videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
-                    thumbnailPath: nil, probeStatus: isDownloading ? .downloading : .pending, playbackPosition: 0,
-                    isWatched: false, lastPlayedAt: nil, addedAt: Date()
-                )
-            }
+            let entries = try access.listFilesRecursive(includePhotos: source.contentType == .homeMedia) { skipped.insert($0) }
+            items = try scannedItems(for: source, entries: entries)
         }
         try Task.checkCancellation()
         return ScanSnapshot(items: items, skipped: skipped)
+    }
+
+    nonisolated static func scannedItems(for source: MediaSource, entries: [MediaFileEntry]) throws -> [MediaItem] {
+        let includePhotos = source.contentType == .homeMedia
+        var allLowerPaths: Set<String> = []
+        var mediaEntries: [(entry: MediaFileEntry, parsePath: String, isTempExt: Bool)] = []
+        for entry in entries where !entry.isDirectory {
+            try Task.checkCancellation()
+            let normRel = entry.relativePath.replacingOccurrences(of: "\\", with: "/")
+            if DownloadCompletenessDetector.isIgnoredPath(normRel) { continue }
+            allLowerPaths.insert(normRel.lowercased())
+            if FilenameParser.isVideoFile(entry.name) || (includePhotos && FilenameParser.isPhotoFile(entry.name)) {
+                mediaEntries.append((entry, normRel, false))
+            } else if let strippedRel = DownloadCompletenessDetector.stripTempDownloadExtension(from: normRel) {
+                mediaEntries.append((entry, strippedRel, true))
+            }
+        }
+        return try mediaEntries.compactMap { m in
+            try Task.checkCancellation()
+            let entry = m.entry
+            if m.isTempExt && allLowerPaths.contains(m.parsePath.lowercased()) {
+                return nil
+            }
+            let parsed = FilenameParser.parse(relativePath: m.parsePath, contentType: source.contentType)
+            let isVideo = parsed.mediaKind != .photo
+            let isDownloading = DownloadCompletenessDetector.hasDownloadMarker(
+                path: entry.relativePath, size: entry.size, isVideo: isVideo, paths: allLowerPaths)
+            return MediaItem(
+                id: UUID(), sourceId: source.id, relativePath: entry.relativePath, fileName: entry.name,
+                fileSize: entry.size, modifiedAt: entry.modifiedAt,
+                title: parsed.title, secondaryTitle: parsed.secondaryTitle, year: parsed.year,
+                mediaKind: parsed.mediaKind, seriesName: parsed.seriesName, seriesKey: parsed.seriesKey,
+                seasonNumber: parsed.seasonNumber, episodeNumber: parsed.episodeNumber,
+                qualityTags: parsed.qualityTags, duration: 0, width: 0, height: 0,
+                videoCodec: nil, audioCodec: nil, frameRate: nil, hdrType: nil,
+                thumbnailPath: nil, probeStatus: isDownloading ? .downloading : .pending, playbackPosition: 0,
+                isWatched: false, lastPlayedAt: nil, addedAt: Date()
+            )
+        }
     }
 
     // MARK: - Stage 2: Background Throttled Metadata Probe & Smart Thumbnailing
@@ -1113,7 +1088,7 @@ final class LibraryManager: ObservableObject {
             if Task.isCancelled || cancellation.isSet { return [] }
             if item.probeStatus == .downloading || item.probeStatus == .failed { continue }
             if item.probeStatus == .pending || item.thumbnailVersion < AppVersions.thumbnailVersion ||
-                (item.probeStatus == .done && item.thumbnailPath.map { FileManager.default.fileExists(atPath: $0) } != true) {
+                (item.probeStatus == .done && item.thumbnailPath.map { FileManager.default.fileExists(atPath: $0) } == false) {
                 pending.append(item)
             }
         }
@@ -1142,10 +1117,9 @@ final class LibraryManager: ObservableObject {
 
             // Only resolve stream targets when a probe slot opens.
             let total = pending.count
-            let maxConcurrency = PowerStateMonitor.canRunBackgroundWorkNow ? 3 : 1
+            let maxConcurrency = LibraryProbeQueue.configureConcurrency()
             let privateGen: UInt64? = capturedPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
             if capturedPrivate && privateGen == nil { return }
-            let blockingQueue = DispatchQueue(label: "com.lumina.library.probe", qos: .utility, attributes: .concurrent)
 
             var report = ProbeWriteReport()
             var pendingDBUpdates: [DatabaseManager.ProbeUpdateBatchItem] = []
@@ -1218,17 +1192,11 @@ final class LibraryManager: ObservableObject {
                 func enqueueNext() {
                     guard let (item, inputTarget, access) = nextInput() else { return }
                     group.addTask(priority: .utility) {
-                        // Offload blocking C/SMB/ffmpeg probe I/O to GCD utility queue so Swift's cooperative pool never starves!
-                        let probed: MediaProbeResult? = await withCheckedContinuation { cont in
-                            blockingQueue.async {
-                                if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
-                                    cont.resume(returning: nil)
-                                    return
-                                }
-                                cont.resume(returning: MediaProbeService.probeLibraryItem(
-                                    item, input: inputTarget, access: access, isPrivate: capturedPrivate
-                                ))
-                            }
+                        let probed = await LibraryProbeQueue.probe(item, input: inputTarget, access: access,
+                                                                   isPrivate: capturedPrivate) {
+                            !cancellation.isSet && (privateGen.map {
+                                PrivateSpaceManager.shared.isSessionValid(generation: $0)
+                            } ?? !capturedPrivate)
                         }
                         return (item, probed)
                     }
@@ -1301,44 +1269,7 @@ final class LibraryManager: ObservableObject {
     func streamTarget(for item: MediaItem) -> SMBStreamingServer.StreamTarget? {
         guard let src = source(for: item),
               let access = remoteAccess(for: src) else { return nil }
-        let priv = isPrivateMode
-        switch access {
-        case .local(let base):
-            let full = URL(fileURLWithPath: base).appendingPathComponent(item.relativePath).path
-            return SMBStreamingServer.StreamTarget(localPath: full, fileName: item.fileName, isPrivate: priv)
-        case .smb(let config):
-            return SMBStreamingServer.StreamTarget(
-                config: config,
-                relativePath: item.relativePath,
-                fileName: item.fileName,
-                fileSize: item.fileSize,
-                isPrivate: priv
-            )
-        case .webdav(let config):
-            return SMBStreamingServer.StreamTarget(
-                webdavConfig: config,
-                relativePath: item.relativePath,
-                fileName: item.fileName,
-                fileSize: item.fileSize,
-                isPrivate: priv
-            )
-        case .ftp(let config):
-            return SMBStreamingServer.StreamTarget(
-                ftpConfig: config,
-                relativePath: item.relativePath,
-                fileName: item.fileName,
-                fileSize: item.fileSize,
-                isPrivate: priv
-            )
-        case .nfs(let config):
-            return SMBStreamingServer.StreamTarget(
-                nfsConfig: config,
-                relativePath: item.relativePath,
-                fileName: item.fileName,
-                fileSize: item.fileSize,
-                isPrivate: priv
-            )
-        }
+        return SMBStreamingServer.StreamTarget(access: access, source: src, item: item, isPrivate: isPrivateMode)
     }
 
     func mediaInputString(

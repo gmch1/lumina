@@ -143,7 +143,13 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
             {src ? '编辑' : '添加'}
             {api.token ? '隐私' : ''}媒体库
           </div>
-          <button className="btn-secondary" type="button" onClick={close} disabled={busy}>
+          <button
+            className="btn-secondary close-icon"
+            aria-label="关闭"
+            type="button"
+            onClick={close}
+            disabled={busy}
+          >
             ✕
           </button>
         </div>
@@ -158,7 +164,7 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
                 if (form.kind !== k) update({ kind: k, port: defaultPort(k, true), useTLS: true })
               }}
             >
-              {k.toUpperCase()}
+              {k === 'webdav' ? 'WebDAV' : k.toUpperCase()}
             </button>
           ))}
         </div>

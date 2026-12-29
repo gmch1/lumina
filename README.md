@@ -97,9 +97,10 @@
   <img src="docs/images/architecture-pipeline.jpg" alt="Lumina Architecture: Zero-Mount User-Space I/O, In-Process CLibAV Preview, RAM-Only Transcode Pipe, and VideoToolbox 4K Decode" width="100%" />
 </p>
 
-如果你对技术实现感兴趣，Lumina 针对 2.5G NAS + Wi-Fi 6E/7 局域网做了几项硬核优化：
+[媒体协议架构与改造计划](docs/protocol-architecture.md) 记录了各协议的读取方式、下载状态误判原因、扫描与删除保护，以及跨端验收清单。
+[三端控件与布局约定](docs/interface-controls.md) 说明按钮尺寸、播放器布局与界面验收方式。
 
-- **零拷贝感的用户态并行读取**：内置静态编译 `libsmb2`（4 路异步流水线 + 20s 句柄复用池 + 256 KB 首尾热缓存）、`libnfs`（`nfs_pread_async` 4 并发异步流水线 + v3/v4 版本缓存）和持久化 `URLSession` WebDAV 连接池，并统一接入双缓冲 `ReadAheadPipeline` 预读管线。
+- **局域网读取**：SMB 和 NFS 的分片读取最多各有 8 个请求在途。SMB 使用自适应预读，空闲句柄复用期限为 25 秒。WebDAV 复用 URLSession，FTP 与 FTPS 顺序播放使用连续传输。
 - **进程内 `CLibAV` 抽帧引擎**：直接链接 Homebrew `libavformat / libavcodec / libswscale`，一次解析 MKV Cues / MP4 `moov` 索引常驻内存，跳帧解码直走 `CGImageDestination` 硬件 JPEG 编码，彻底摆脱频繁 `fork/exec` 外部进程。
 - **缩略图 RAM 缓存 + ETag 304**：Web 端 `/api/thumb/:id` 命中纯内存字节缓存 0ms 返回并支持 `304 Not Modified`，冷读与隐私 AES-GCM 解密全部离屏异步执行，不卡 UI 主线程；Mac 启动自动预解首屏 24 张封面。
 - **硬件绑定静态加密**：隐私空间主密钥由 `PBKDF2-HMAC-SHA256`（绑定本机 `IOPlatformUUID`）封存，库路径、封面与凭据全部通过 `AES-256-GCM` 隔离加密，锁定时通过代次号（`sessionGeneration`）杜绝任何异步任务回写缓存或泄露响应。

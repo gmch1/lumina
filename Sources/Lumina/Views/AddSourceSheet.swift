@@ -28,7 +28,7 @@ struct AddSourceSheet: View {
     @State private var username = ""
     @State private var password = ""
     @State private var useTLS = true
-    @State private var allowInsecureTLS = true
+    @State private var allowInsecureTLS = false
 
     @State private var connectionTask: Task<Void, Never>?
     @State private var isTesting = false
@@ -194,7 +194,7 @@ struct AddSourceSheet: View {
         let oldDefault = "\(oldKind.defaultPort)"
         if portText.isEmpty || portText == oldDefault || portText == "80" || portText == "443" || portText == "5006" || portText == "5005" {
             if newKind == .webdav {
-                portText = useTLS ? "5006" : "5005"
+                portText = "5006"
             } else if newKind != .local {
                 portText = "\(newKind.defaultPort)"
             }
@@ -507,7 +507,7 @@ struct AddSourceSheet: View {
                                     }
                             }
                             if selectedKind == .ftps || useTLS {
-                                Toggle("允许局域网自签名证书", isOn: $allowInsecureTLS)
+                                Toggle("跳过证书验证（有风险）", isOn: $allowInsecureTLS)
                                     .toggleStyle(.switch)
                                     .controlSize(.small)
                             }

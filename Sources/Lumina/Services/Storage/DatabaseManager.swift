@@ -467,7 +467,7 @@ final class DatabaseManager: @unchecked Sendable {
             try executeMigrationSQL("ALTER TABLE media_sources ADD COLUMN use_tls INTEGER NOT NULL DEFAULT 1;")
         }
         if !srcCols.contains("allow_insecure_tls") {
-            try executeMigrationSQL("ALTER TABLE media_sources ADD COLUMN allow_insecure_tls INTEGER NOT NULL DEFAULT 1;")
+            try executeMigrationSQL("ALTER TABLE media_sources ADD COLUMN allow_insecure_tls INTEGER NOT NULL DEFAULT 0;")
         }
     }
 
@@ -542,7 +542,7 @@ final class DatabaseManager: @unchecked Sendable {
             let ctStr = columnText(stmt, 13) ?? "mixed"
             let contentType = LibraryContentType(rawValue: ctStr) ?? .mixed
             let useTLS = sqlite3_column_type(stmt, 14) == SQLITE_NULL ? (kind == .webdav || kind == .ftps) : (sqlite3_column_int(stmt, 14) != 0)
-            let allowInsecureTLS = sqlite3_column_type(stmt, 15) == SQLITE_NULL ? true : (sqlite3_column_int(stmt, 15) != 0)
+            let allowInsecureTLS = sqlite3_column_type(stmt, 15) == SQLITE_NULL ? false : (sqlite3_column_int(stmt, 15) != 0)
 
             let source = MediaSource(
                 id: id,
@@ -1135,7 +1135,7 @@ final class DatabaseManager: @unchecked Sendable {
             else { throw CocoaError(.fileWriteUnknown) }
         }
         let incomingPaths = Set(items.map(\.relativePath))
-        guard items.allSatisfy({ $0.sourceId == sourceId }) else { throw CocoaError(.fileWriteUnknown) }
+        guard incomingPaths.count == items.count, items.allSatisfy({ $0.sourceId == sourceId }) else { throw CocoaError(.fileWriteUnknown) }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, "DELETE FROM media_items WHERE id = ?", -1, &stmt, nil) == SQLITE_OK else {
@@ -1161,7 +1161,9 @@ final class DatabaseManager: @unchecked Sendable {
                     ? MediaItem.makeFingerprint(size: old.fileSize, modifiedAt: old.modifiedAt)
                     : old.fileFingerprint
                 let unchanged = (oldFp == fp)
-                let thumbStillExists = old.thumbnailPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+                // A successful metadata probe can legitimately have no cover.
+                // Retry absent covers on manual refresh, deleted covers on any scan.
+                let thumbStillExists = old.thumbnailPath.map { FileManager.default.fileExists(atPath: $0) } ?? !retryFailed
                 let isMarkedDownloading = (item.probeStatus == .downloading)
                 let keepProbe = !forceRefresh && !isMarkedDownloading && unchanged && old.probeStatus == .done && thumbStillExists && old.thumbnailVersion >= AppVersions.thumbnailVersion
                 // Keep `.failed` terminal for unchanged files so broken/unsupported media does NOT get re-probed & rewritten on every scan!
