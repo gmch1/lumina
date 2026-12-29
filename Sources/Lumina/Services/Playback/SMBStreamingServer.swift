@@ -202,7 +202,7 @@ final class SMBStreamingServer {
     private let nfsPoolMaxTotal = 8
     private let nfsPoolIdleTTL: TimeInterval = 20
 
-    /// RAM-only metadata cache: 256 KiB head, 256 KiB SMB tail, 2 MiB NFS/WebDAV tail.
+    /// RAM-only metadata cache: up to 256 KiB at each end, populated only from requested bytes.
     /// Repeat reads of cached headers and indexes need no NAS round trip.
     private final class FileEdgeCacheEntry {
         let fileSize: Int64
@@ -219,8 +219,6 @@ final class SMBStreamingServer {
     private let normalEdgeCache = NSCache<NSString, FileEdgeCacheEntry>()
     private let privateEdgeCache = NSCache<NSString, FileEdgeCacheEntry>()
     private let edgeCacheLock = NSLock()
-    private static let edgeHeadSize: Int = 256 * 1024        // 256 KB
-    private static let edgeTailSize: Int64 = 2 * 1024 * 1024 // 2 MB
     private static let edgeCacheTTL: TimeInterval = 300      // 5 min TTL to prevent stale replaced files
 
     private var listener: NWListener?
@@ -461,67 +459,35 @@ final class SMBStreamingServer {
         return validEdgeEntryLocked(cache: cache, key: key, expectedFileSize: expectedFileSize)?.fileSize
     }
 
+    // Pooled SMB/NFS handles can be stale. Validate them on edge reads before
+    // sending headers, but never expand a small range to fill the cache.
     private func populateEdgeCacheIfNeeded(
-        key: StreamKey,
-        isPrivate: Bool,
-        handle: SMBReadHandle,
-        requestedStart: Int64
-    ) {
-        populateGenericEdgeCacheIfNeeded(
-            key: key,
-            isPrivate: isPrivate,
-            totalSize: handle.fileSize,
-            // MP4/MKV duration probes often need just the last few KiB.
-            tailCapacity: Int64(Self.edgeHeadSize),
-            requestedStart: requestedStart
-        ) { off, len in
-            try? handle.pread(offset: off, length: len)
-        }
-    }
-
-    private func populateGenericEdgeCacheIfNeeded(
-        key: StreamKey,
-        isPrivate: Bool,
-        totalSize: Int64,
-        tailCapacity: Int64 = SMBStreamingServer.edgeTailSize,
-        requestedStart: Int64,
+        key: StreamKey, isPrivate: Bool, totalSize: Int64, start: Int64, end: Int64,
         readSlice: (UInt64, Int) -> Data?
     ) {
-        guard totalSize > 0 else { return }
+        guard key.isCurrent, let length = MediaEdgeRead.length(start: start, end: end, size: totalSize),
+              let data = readSlice(UInt64(start), length), data.count == length else { return }
+        storeEdge(key: key, isPrivate: isPrivate, totalSize: totalSize, start: start, data: data)
+    }
+
+    private func storeEdge(key: StreamKey, isPrivate: Bool, totalSize: Int64, start: Int64, data: Data) {
         let cache = isPrivate ? privateEdgeCache : normalEdgeCache
-
         edgeCacheLock.lock()
-        let existing = validEdgeEntryLocked(cache: cache, key: key, expectedFileSize: totalSize)
-        let needHead = (requestedStart < Int64(Self.edgeHeadSize)) && (existing?.headData == nil)
-        // Avoid double-reading small files (<= edgeHeadSize) into both headData and tailData!
-        let tailStart = max(Int64(Self.edgeHeadSize), totalSize - tailCapacity)
-        let needTail = (totalSize > Int64(Self.edgeHeadSize)) && (requestedStart >= tailStart) && (existing?.tailData == nil)
-        edgeCacheLock.unlock()
-
-        guard needHead || needTail else { return }
-
-        var newHead: Data?
-        var newTail: Data?
-        if needHead {
-            let len = Int(min(Int64(Self.edgeHeadSize), totalSize))
-            newHead = readSlice(0, len)
-        }
-        if needTail {
-            let len = Int(totalSize - tailStart)
-            newTail = readSlice(UInt64(tailStart), len)
-        }
-
-        edgeCacheLock.lock()
-        guard key.isCurrent else { edgeCacheLock.unlock(); return }
-        let entry = validEdgeEntryLocked(cache: cache, key: key, expectedFileSize: totalSize) ?? FileEdgeCacheEntry(fileSize: totalSize)
-        if let newHead, !newHead.isEmpty { entry.headData = newHead }
-        if let newTail, !newTail.isEmpty {
-            entry.tailOffset = tailStart
-            entry.tailData = newTail
+        defer { edgeCacheLock.unlock() }
+        guard key.isCurrent else { return }
+        let entry = validEdgeEntryLocked(cache: cache, key: key, expectedFileSize: totalSize)
+            ?? FileEdgeCacheEntry(fileSize: totalSize)
+        if start == 0 {
+            guard data.count > (entry.headData?.count ?? 0) else { return }
+            entry.headData = data
+        } else {
+            guard start + Int64(data.count) == totalSize,
+                  data.count > (entry.tailData?.count ?? 0) else { return }
+            entry.tailOffset = start
+            entry.tailData = data
         }
         let cost = (entry.headData?.count ?? 0) + (entry.tailData?.count ?? 0)
-        cache.setObject(entry, forKey: key.identity as NSString, cost: max(1, cost))
-        edgeCacheLock.unlock()
+        cache.setObject(entry, forKey: key.identity as NSString, cost: cost)
     }
 
     private func purgeNormalSMBHandles() {
@@ -1169,15 +1135,19 @@ final class SMBStreamingServer {
             }
 
             // Validate/populate edge cache BEFORE building HTTP headers so a stale-handle reopen reflects live file size!
-            if let (probeStart, _, _) = parseRange(rangeHeader, totalSize: totalSize) {
-                populateEdgeCacheIfNeeded(key: poolKey, isPrivate: isPrivate, handle: handle, requestedStart: probeStart)
+            if let (probeStart, probeEnd, _) = parseRange(rangeHeader, totalSize: totalSize) {
+                populateEdgeCacheIfNeeded(key: poolKey, isPrivate: isPrivate, totalSize: totalSize, start: probeStart, end: probeEnd) { off, len in
+                    try? handle.pread(offset: off, length: len)
+                }
                 if !handle.isHealthy && canRetryStale {
                     handle.close()
                     handle = try SMBReadHandle(config: config, relativePath: relativePath)
                     canRetryStale = false
                     totalSize = handle.fileSize
-                    if totalSize > 0, let (freshStart, _, _) = parseRange(rangeHeader, totalSize: totalSize) {
-                        populateEdgeCacheIfNeeded(key: poolKey, isPrivate: isPrivate, handle: handle, requestedStart: freshStart)
+                    if totalSize > 0, let (freshStart, freshEnd, _) = parseRange(rangeHeader, totalSize: totalSize) {
+                        populateEdgeCacheIfNeeded(key: poolKey, isPrivate: isPrivate, totalSize: totalSize, start: freshStart, end: freshEnd) { off, len in
+                            try? handle.pread(offset: off, length: len)
+                        }
                     }
                 }
             }
@@ -1621,7 +1591,7 @@ final class SMBStreamingServer {
             return
         }
         let toRead = Int(min(chunkSize, endInclusive - offset + 1))
-        guard let chunk = readChunk(offset, toRead), !chunk.isEmpty, !cancelled.isSet else {
+        guard let chunk = readChunk(offset, toRead), !chunk.isEmpty, chunk.count <= toRead, !cancelled.isSet else {
             closeOnce()
             connection.cancel()
             return
@@ -1721,21 +1691,16 @@ final class SMBStreamingServer {
                 return
             }
 
-            populateGenericEdgeCacheIfNeeded(key: edgeKey, isPrivate: isPrivate, totalSize: totalSize, requestedStart: start) { off, len in
-                try? handle.pread(offset: off, length: len)
-            }
-            var initialPayload = Data(header.utf8)
-            var streamStart = start
-            var firstChunkFlag = true
-            if let hit = cachedEdgeSlice(key: edgeKey, isPrivate: isPrivate, start: start, endInclusive: end, expectedFileSize: totalSize) {
-                initialPayload.append(hit.data)
-                streamStart = start + Int64(hit.data.count)
-                firstChunkFlag = false
-                if streamStart > end {
-                    handle.close()
-                    connection.send(content: initialPayload, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
-                    return
+            // The cache-hit path already returned above. Install disconnect hooks
+            // before issuing the first GET, and reuse its bytes for the edge cache.
+            let initialPayload = Data(header.utf8)
+            let edgeLength = MediaEdgeRead.length(start: start, end: end, size: totalSize)
+            let read: (UInt64, Int) throws -> Data = { [weak self] off, len in
+                let data = try handle.pread(offset: off, length: len)
+                if let edgeLength, off == UInt64(start), data.count == edgeLength {
+                    self?.storeEdge(key: edgeKey, isPrivate: isPrivate, totalSize: totalSize, start: start, data: data)
                 }
+                return data
             }
 
             if isPreview {
@@ -1753,12 +1718,12 @@ final class SMBStreamingServer {
                     if error != nil || cancelled.isSet { closeOnce(); connection.cancel(); return }
                     self?.streamChunkedLoop(
                         connection: connection,
-                        offset: UInt64(streamStart),
+                        offset: UInt64(start),
                         endInclusive: UInt64(end),
                         chunkSize: 128 * 1024,
                         cancelled: cancelled,
                         closeOnce: closeOnce,
-                        readChunk: { off, len in try? handle.pread(offset: off, length: len) },
+                        readChunk: { off, len in try? read(off, len) },
                         queue: queue
                     )
                 })
@@ -1768,12 +1733,12 @@ final class SMBStreamingServer {
             startGenericPipelinedResponse(
                 connection: connection,
                 initialPayload: initialPayload,
-                startOffset: UInt64(streamStart),
+                startOffset: UInt64(start),
                 endInclusive: UInt64(end),
-                firstChunkSize: firstChunkFlag ? (1024 * 1024) : (2 * 1024 * 1024),
+                firstChunkSize: MediaEdgeRead.firstChunk,
                 steadyChunkSize: 2 * 1024 * 1024,
                 queue: queue,
-                readChunk: { off, len in try handle.pread(offset: off, length: len) },
+                readChunk: read,
                 onCancel: { handle.close() },
                 onRelease: { _ in handle.close() }
             )
@@ -1921,6 +1886,7 @@ final class SMBStreamingServer {
                 }
                 var activeHandle = lease.handle
                 var allowStaleRetry = lease.reused
+                let stopped = AtomicFlag()
                 return (
                     readChunk: { off, len in
                         do {
@@ -1929,7 +1895,7 @@ final class SMBStreamingServer {
                             return d
                         } catch {
                             activeHandle.close()
-                            if allowStaleRetry,
+                            if allowStaleRetry, !stopped.isSet, poolKey.isCurrent,
                                let fresh = try? NFSReadHandle(config: config, relativePath: relativePath),
                                let retried = try? fresh.pread(offset: off, length: len) {
                                 activeHandle = fresh
@@ -1939,7 +1905,7 @@ final class SMBStreamingServer {
                             throw error
                         }
                     },
-                    onCancel: nil,
+                    onCancel: { stopped.set() },
                     onRelease: { [weak self] healthy in
                         if let self {
                             self.releaseNFSHandle(activeHandle, key: poolKey, isPrivate: isPrivate, healthy: healthy && activeHandle.isHealthy)
@@ -1982,8 +1948,8 @@ final class SMBStreamingServer {
             }
 
             // Populate/verify edge cache & reopen stale pooled NFS handle BEFORE building HTTP headers!
-            if let (probeStart, _, _) = HTTPMediaHelper.parseByteRange(rangeHeader, totalSize: totalSize) {
-                populateGenericEdgeCacheIfNeeded(key: poolKey, isPrivate: isPrivate, totalSize: totalSize, requestedStart: probeStart) { off, len in
+            if let (probeStart, probeEnd, _) = HTTPMediaHelper.parseByteRange(rangeHeader, totalSize: totalSize) {
+                populateEdgeCacheIfNeeded(key: poolKey, isPrivate: isPrivate, totalSize: totalSize, start: probeStart, end: probeEnd) { off, len in
                     try? handle.pread(offset: off, length: len)
                 }
                 if !handle.isHealthy && canRetryStale {
@@ -1991,8 +1957,8 @@ final class SMBStreamingServer {
                     handle = try NFSReadHandle(config: config, relativePath: relativePath)
                     canRetryStale = false
                     totalSize = handle.fileSize
-                    if totalSize > 0, let (freshStart, _, _) = HTTPMediaHelper.parseByteRange(rangeHeader, totalSize: totalSize) {
-                        populateGenericEdgeCacheIfNeeded(key: poolKey, isPrivate: isPrivate, totalSize: totalSize, requestedStart: freshStart) { off, len in
+                    if totalSize > 0, let (freshStart, freshEnd, _) = HTTPMediaHelper.parseByteRange(rangeHeader, totalSize: totalSize) {
+                        populateEdgeCacheIfNeeded(key: poolKey, isPrivate: isPrivate, totalSize: totalSize, start: freshStart, end: freshEnd) { off, len in
                             try? handle.pread(offset: off, length: len)
                         }
                     }
@@ -2032,8 +1998,8 @@ final class SMBStreamingServer {
 
             var activeHandle = handle
             var allowRetry = canRetryStale
+            let cancelled = AtomicFlag()
             if isPreview {
-                let cancelled = AtomicFlag()
                 let closed = AtomicFlag()
                 let closeOnce: () -> Void = { [weak self] in
                     if closed.claimOnce() {
@@ -2044,12 +2010,13 @@ final class SMBStreamingServer {
                         }
                     }
                 }
+                // Only the read/send completion may return the C handle to its pool.
                 connection.stateUpdateHandler = { state in
-                    if case .cancelled = state { cancelled.set(); closeOnce() }
-                    if case .failed = state { cancelled.set(); closeOnce() }
+                    if case .cancelled = state { cancelled.set() }
+                    if case .failed = state { cancelled.set() }
                 }
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, err in
-                    if isComplete || err != nil { cancelled.set(); closeOnce(); connection.cancel() }
+                    if isComplete || err != nil { cancelled.set(); connection.cancel() }
                 }
                 connection.send(content: initialPayload, completion: .contentProcessed { [weak self] error in
                     if error != nil || cancelled.isSet { closeOnce(); connection.cancel(); return }
@@ -2067,7 +2034,7 @@ final class SMBStreamingServer {
                                 return d
                             } catch {
                                 activeHandle.close()
-                                if allowRetry,
+                                if allowRetry, !cancelled.isSet, poolKey.isCurrent,
                                    let fresh = try? NFSReadHandle(config: config, relativePath: relativePath),
                                    let retried = try? fresh.pread(offset: off, length: len) {
                                     activeHandle = fresh
@@ -2088,7 +2055,7 @@ final class SMBStreamingServer {
                 initialPayload: initialPayload,
                 startOffset: UInt64(streamStart),
                 endInclusive: UInt64(end),
-                firstChunkSize: firstChunkFlag ? (1024 * 1024) : (4 * 1024 * 1024),
+                firstChunkSize: firstChunkFlag ? MediaEdgeRead.firstChunk : 1024 * 1024,
                 steadyChunkSize: 4 * 1024 * 1024,
                 queue: queue,
                 readChunk: { off, len in
@@ -2098,7 +2065,7 @@ final class SMBStreamingServer {
                         return d
                     } catch {
                         activeHandle.close()
-                        if allowRetry,
+                        if allowRetry, !cancelled.isSet, poolKey.isCurrent,
                            let fresh = try? NFSReadHandle(config: config, relativePath: relativePath),
                            let retried = try? fresh.pread(offset: off, length: len) {
                             activeHandle = fresh
@@ -2108,6 +2075,7 @@ final class SMBStreamingServer {
                         throw error
                     }
                 },
+                onCancel: { cancelled.set() },
                 onRelease: { [weak self] healthy in
                     if let self {
                         self.releaseNFSHandle(activeHandle, key: poolKey, isPrivate: isPrivate, healthy: healthy && activeHandle.isHealthy)
@@ -2272,7 +2240,9 @@ final class SMBStreamingServer {
                         connection.cancel()
                         return
                     }
-                    onCancelExtra = closeOnce
+                    // Cancel network I/O immediately, but let streamChunkedLoop release
+                    // the handle after any in-flight synchronous pread returns.
+                    onCancelExtra = cont.onCancel
                     cancelCallbackLock.unlock()
                     self.streamChunkedLoop(
                         connection: connection,
@@ -2289,7 +2259,7 @@ final class SMBStreamingServer {
                 let pipeline = ReadAheadPipeline(
                     startOffset: UInt64(nextOffset),
                     endInclusive: UInt64(end),
-                    firstChunkSize: 2 * 1024 * 1024,
+                    firstChunkSize: 1024 * 1024,
                     steadyChunkSize: 4 * 1024 * 1024,
                     deliveryQueue: queue,
                     readChunk: cont.readChunk,
@@ -2625,11 +2595,28 @@ final class SMBStreamingServer {
 
 private typealias ManagedFlag = AtomicFlag
 
+enum MediaEdgeRead {
+    static let firstChunk: UInt64 = 256 * 1024
+
+    static func length(start: Int64, end: Int64, size: Int64) -> Int? {
+        guard start >= 0, start <= end, end < size else { return nil }
+        let length = end - start + 1
+        if start == 0 {
+            // Tiny probes (e.g. bytes=0-1) go through the bounded range reader.
+            // A two-byte cached prefix would fragment the next open-ended GET.
+            let head = min(size, Int64(firstChunk))
+            return length >= head ? Int(head) : nil
+        }
+        guard end == size - 1, length <= Int64(firstChunk) else { return nil }
+        return Int(length)
+    }
+}
+
 /// Batch sizes for sequential SMB playback, independent of the per-PDU limit.
 /// Budget about 100 ms of NAS data per batch. Hysteresis avoids switching sizes
 /// on every read when bandwidth is close to a boundary.
 enum SMBReadWindow {
-    static let initial: UInt64 = 256 * 1024
+    static let initial = MediaEdgeRead.firstChunk
     static let remainder: UInt64 = 1024 * 1024 - initial
 
     static func limit(slice: UInt32) -> UInt64 {
@@ -2803,7 +2790,7 @@ final class ReadAheadPipeline: @unchecked Sendable {
             return
         }
 
-        if chunk.isEmpty {
+        if chunk.isEmpty || chunk.count > toRead {
             // Premature EOF before `endInclusive`: mark as failed (not clean EOF) so truncated streams abort cleanly!
             finishOnIOQueue(eof: false, failed: true, healthy: false)
             return

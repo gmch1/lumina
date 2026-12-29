@@ -45,6 +45,33 @@ final class ThumbnailMemoryCache: @unchecked Sendable {
         cache.object(forKey: path as NSString)
     }
 
+    static func load(path: String, generation: UInt64?) async -> NSImage? {
+        guard !Task.isCancelled else { return nil }
+        let cancelled = AtomicFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                ThumbnailWork.enqueue(path: path) {
+                    guard !cancelled.isSet else { continuation.resume(returning: nil); return }
+                    if let generation {
+                        let image = PrivateSpaceManager.shared.loadDecryptedThumbnail(at: path, generation: generation)
+                        continuation.resume(returning: image)
+                        return
+                    }
+                    guard !path.hasSuffix(".enc") else { continuation.resume(returning: nil); return }
+                    if let hit = shared.image(for: path) {
+                        continuation.resume(returning: hit)
+                        return
+                    }
+                    let image = decodeEagerly(fromFile: path)
+                    if let image, !cancelled.isSet { shared.store(image, for: path) }
+                    continuation.resume(returning: image)
+                }
+            }
+        } onCancel: {
+            cancelled.set()
+        }
+    }
+
     func store(_ image: NSImage, for path: String) {
         let rep = image.representations.first
         let cost = max(1, (rep?.pixelsWide ?? Int(image.size.width)) * (rep?.pixelsHigh ?? Int(image.size.height)) * 4)
@@ -65,15 +92,25 @@ final class ThumbnailMemoryCache: @unchecked Sendable {
 /// Async disk image view with bounded RAM cache and smooth fade-in for cached smart-extracted thumbnails.
 struct LocalThumbnailImage: View {
     let path: String?
-    @State private var nsImage: NSImage?
+    private struct Key: Equatable {
+        let path: String
+        let generation: UInt64?
+    }
+    @State private var rendered: (key: Key, image: NSImage)?
 
-    private var cachedImmediate: NSImage? {
-        guard let path, !path.isEmpty, !path.hasSuffix(".enc") else { return nil }
-        return ThumbnailMemoryCache.shared.image(for: path)
+    private var key: Key? {
+        guard let path, !path.isEmpty else { return nil }
+        if !path.hasSuffix(".enc") { return Key(path: path, generation: nil) }
+        guard let generation = PrivateSpaceManager.shared.currentSessionGeneration() else { return nil }
+        return Key(path: path, generation: generation)
     }
 
     var body: some View {
-        let activeImage = nsImage ?? cachedImmediate
+        let request = key
+        let activeImage = request.flatMap { key -> NSImage? in
+            if let rendered, rendered.key == key { return rendered.image }
+            return key.generation == nil ? ThumbnailMemoryCache.shared.image(for: key.path) : nil
+        }
         Group {
             if let activeImage {
                 // Always size to parent bounds via Color.clear + overlay so ultrawide (2.39:1) or
@@ -102,25 +139,15 @@ struct LocalThumbnailImage: View {
                 }
             }
         }
-        .task(id: path) {
-            guard let path, !path.isEmpty else {
-                nsImage = nil
-                return
-            }
-            if !path.hasSuffix(".enc"), let hit = ThumbnailMemoryCache.shared.image(for: path) {
-                nsImage = hit
-                return
-            }
-            let loaded = await Task.detached(priority: .userInitiated) { () -> NSImage? in
-                if path.hasSuffix(".enc") {
-                    return PrivateSpaceManager.shared.loadDecryptedThumbnail(at: path)
-                }
-                guard let img = ThumbnailMemoryCache.decodeEagerly(fromFile: path) else { return nil }
-                ThumbnailMemoryCache.shared.store(img, for: path)
-                return img
-            }.value
-            nsImage = loaded
+        .task(id: request) {
+            guard let request else { rendered = nil; return }
+            if let activeImage { rendered = (request, activeImage); return }
+            rendered = nil
+            guard let image = await ThumbnailMemoryCache.load(path: request.path, generation: request.generation),
+                  !Task.isCancelled, key == request else { return }
+            rendered = (request, image)
         }
+        .onDisappear { rendered = nil }
     }
 }
 

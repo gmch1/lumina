@@ -26,7 +26,21 @@ export function useKey(fn) {
 }
 
 export async function json(url, options = {}) {
-  const res = await fetch(url, options)
+  return readJSON(await fetch(url, options))
+}
+
+export async function publicLibrary(tag, signal) {
+  const res = await fetch(tag ? '/api/library?delta=1' : '/api/library', {
+    signal,
+    cache: 'no-store',
+    headers: tag ? { 'If-None-Match': tag } : {},
+  })
+  if (tag && res.status === 304) return { tag, data: null }
+  const next = res.headers.get('etag')
+  return { tag: next?.startsWith('"lib-v8-') ? next : null, data: await readJSON(res) }
+}
+
+async function readJSON(res) {
   const data = await res.json().catch(() => null)
   if (!res.ok || !data)
     throw Object.assign(new Error(data?.error || '无法连接 Mac 服务（' + res.status + '）'), {
@@ -56,6 +70,29 @@ export function useSession(token, expire) {
       headers,
       token,
       controller: null,
+      async mediaStatus(url, signal) {
+        const lifetime = api.controller.signal
+        lifetime.throwIfAborted()
+        signal.throwIfAborted()
+        const controller = new AbortController()
+        const abort = () => controller.abort()
+        lifetime.addEventListener('abort', abort)
+        signal.addEventListener('abort', abort)
+        try {
+          const res = await fetch(url, {
+            method: 'HEAD',
+            cache: 'no-store',
+            redirect: 'error',
+            signal: controller.signal,
+          })
+          controller.signal.throwIfAborted()
+          if (token && [401, 403].includes(res.status)) expire()
+          return res.status
+        } finally {
+          lifetime.removeEventListener('abort', abort)
+          signal.removeEventListener('abort', abort)
+        }
+      },
       async request(path, body, signal) {
         const lifetime = api.controller.signal
         lifetime.throwIfAborted()
@@ -63,7 +100,9 @@ export function useSession(token, expire) {
           const options = body === undefined ? { headers } : post(body, headers)
           const url = path === '/library' ? (token ? '/api/private/library' : '/api/library') : prefix + path
           const combinedSignal =
-            signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, lifetime]) : signal || lifetime
+            signal && typeof AbortSignal.any === 'function'
+              ? AbortSignal.any([signal, lifetime])
+              : signal || lifetime
           const data = await json(url, { ...options, signal: combinedSignal, cache: 'no-store' })
           lifetime.throwIfAborted()
           return data

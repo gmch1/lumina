@@ -768,9 +768,6 @@
     border: 1px solid var(--border);
     box-shadow: 0 8px 22px rgba(0,0,0,0.34);
   }
-  .card-thumb.img-ready {
-    background: linear-gradient(135deg, #1d2333, #111520);
-  }
   .card:hover .card-thumb { border-color: var(--border-hover); box-shadow: 0 14px 32px rgba(0,0,0,0.52); }
   .cover-placeholder {
     position: absolute;
@@ -788,7 +785,7 @@
     object-fit: cover;
     display: block;
     opacity: 0;
-    transition: opacity 0.22s ease;
+    transition: opacity 0.12s ease;
   }
   .card-thumb img.loaded { opacity: 1; }
   .card-more-btn {

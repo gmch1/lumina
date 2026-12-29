@@ -42,6 +42,21 @@ final class Playback extends Dialog implements Player.Listener {
     private ExoPlayer player;
     private boolean compat, dragging, ready, warned, handedOff;
     private long offset, checkpoint, lastSaved = -1;
+    private long pendingSkip = -1;
+    private long loadStart, firstFrameMs = -1;
+    private static final long[] RETRY_MS = {700, 1600, 3200};
+    private int retries;
+    private String failureMessage;
+    private Runnable recovery;
+    private final Runnable clearRetries = () -> retries=0;
+    private final Runnable commitSkip = () -> {
+        if (player != null && pendingSkip >= 0) seekTo(pendingSkip);
+    };
+
+    private void cancelSkip() {
+        handler.removeCallbacks(commitSkip);
+        pendingSkip = -1;
+    }
     private float aspect = 16f / 9;
     private final Runnable clearHint = this::clearHint;
     private void clearHint() {
@@ -95,6 +110,7 @@ final class Playback extends Dialog implements Player.Listener {
         captions.view.setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(64));
         stage.addView(captions.view);
         var upperSpace = new View(host);
+        status = ui.label("",14,TEXT);
         controls = new LinearLayout(host) {
             @Override protected void onMeasure(int width, int height) {
                 var space = (LayoutParams)upperSpace.getLayoutParams();
@@ -114,8 +130,12 @@ final class Playback extends Dialog implements Player.Listener {
         if (server != null && server.canCast) top.addView(ui.icon(R.drawable.ic_cast,"投屏",() -> {
             ExoPlayer original = player;
             var castFilm = film;
-            new Cast(host,film,position(),() -> {
+            new Cast(host,film,pendingSkip>=0 ? pendingSkip : position(),() -> {
                 if (!isShowing() || player == null || player != original || film != castFilm) return;
+                cancelRecovery();
+                cancelSkip();
+                failureMessage=null;
+                status.setText("");
                 handedOff = true;
                 player.pause();
             }).show();
@@ -128,7 +148,7 @@ final class Playback extends Dialog implements Player.Listener {
         controls.addView(upperSpace, fill());
         play = ui.icon(R.drawable.ic_pause,"暂停",() -> {
             if (player == null) return;
-            if (player.getPlayerError() != null) load(position(),true);
+            if (player.getPlayerError() != null) { handedOff=false; load(position(),true); }
             else if (player.getPlaybackState() == Player.STATE_ENDED) load(0,true);
             else if (player.getPlayWhenReady()) player.pause();
             else { handedOff = false; player.play(); }
@@ -139,7 +159,6 @@ final class Playback extends Dialog implements Player.Listener {
         play.setPadding(playPad,playPad,playPad,playPad);
         var transport = ui.transportRow(skipButton(-10),play,skipButton(10));
         controls.addView(transport,FULL,WRAP);
-        status = ui.label("",14,TEXT);
         status.setGravity(Gravity.CENTER);
         status.setMaxLines(2);
         controls.addView(status,fill());
@@ -168,7 +187,7 @@ final class Playback extends Dialog implements Player.Listener {
         seek.setThumbTintList(ColorStateList.valueOf(ACCENT));
         seek.setContentDescription("播放进度");
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onStartTrackingTouch(SeekBar bar) { dragging = true; handler.removeCallbacks(hide); }
+            public void onStartTrackingTouch(SeekBar bar) { cancelSkip(); dragging = true; handler.removeCallbacks(hide); }
             public void onProgressChanged(SeekBar bar,int value,boolean fromUser) {
                 if (fromUser) clock.setText(time(film.duration * value / 10000));
             }
@@ -358,14 +377,36 @@ final class Playback extends Dialog implements Player.Listener {
 
     private void skip(int seconds) {
         if (player == null || !ready) return;
-        seekTo(position() + seconds * 1000L);
+        long target = clampPosition((pendingSkip >= 0 ? pendingSkip : position()) + seconds * 1000L);
+        if (server == null || (!compat && player.isCurrentMediaItemSeekable()
+                && target >= position() && target < player.getBufferedPosition())) {
+            seekTo(target);
+        } else {
+            // Accumulate remote skips without restarting the transcoder on each tap.
+            pendingSkip = target;
+            updateClock(target);
+            handler.removeCallbacks(commitSkip);
+            handler.postDelayed(commitSkip, compat ? 160 : 120);
+        }
         showControls();
     }
 
+    private void updateClock(long ms) {
+        String label = time(ms) + " / " + time(film.duration);
+        clock.setText(label);
+    }
+
+    private long clampPosition(long target) {
+        return Math.max(0,film.duration > 0 ? Math.min(target,film.duration - 500) : target);
+    }
+
     private void seekTo(long target) {
-        long ms = Math.max(0, target);
-        if (film.duration > 0) ms = Math.min(ms, Math.max(0,film.duration - 500));
-        if (!compat && player.isCurrentMediaItemSeekable()) player.seekTo(ms);
+        cancelSkip();
+        long ms = clampPosition(target);
+        if (server!=null && (failureMessage!=null || player.getPlayerError()!=null || recovery!=null)) {
+            handedOff=false;
+            load(ms,player.getPlayWhenReady());
+        } else if (!compat && player.isCurrentMediaItemSeekable()) player.seekTo(ms);
         else if (server == null) host.toast("此文件无法跳转");
         else {
             compat = true;
@@ -403,6 +444,11 @@ final class Playback extends Dialog implements Player.Listener {
             hideControls();
             unlock.setVisibility(View.VISIBLE);
         }),FULL,WRAP);
+        if (firstFrameMs>=0) {
+            var metric = host.ui.label("首帧耗时  "+firstFrameMs+" ms",12,DIM);
+            metric.setGravity(Gravity.CENTER);
+            options.addView(metric,FULL,host.ui.dp(32));
+        }
         host.present(dialog);
     }
 
@@ -600,10 +646,29 @@ final class Playback extends Dialog implements Player.Listener {
         handler.post(tick);
     }
 
-    private long position() { return player == null ? checkpoint : offset + player.getCurrentPosition(); }
+    private long position() {
+        return player==null || !ready || failureMessage!=null ? checkpoint : offset+player.getCurrentPosition();
+    }
+
+    private void cancelRecovery() {
+        if (recovery!=null) handler.removeCallbacks(recovery);
+        recovery=null;
+        handler.removeCallbacks(clearRetries);
+    }
+
+    private void load(long ms, boolean autoplay) {
+        retries=0;
+        prepare(ms,autoplay);
+    }
 
     @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
-    private void load(long ms, boolean autoplay) {
+    private void prepare(long ms, boolean autoplay) {
+        cancelRecovery();
+        cancelSkip();
+        checkpoint=ms;
+        failureMessage=null;
+        loadStart = SystemClock.elapsedRealtime();
+        firstFrameMs = -1;
         ready = false;
         offset = compat ? ms : 0;
         mode.setText(compat ? "兼容" : "原画");
@@ -615,7 +680,14 @@ final class Playback extends Dialog implements Player.Listener {
                 ? new androidx.media3.datasource.FileDataSource.Factory()
                 : new OkHttpDataSource.Factory(server.streamHttp());
         var uri = server == null ? android.net.Uri.fromFile(film.local) : android.net.Uri.parse(server.api + path);
-        var source = new ProgressiveMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri(uri));
+        var progressive = new ProgressiveMediaSource.Factory(factory);
+        // Own the retry budget here. A live transcode must restart at a time,
+        // not at a byte offset in a new ffmpeg output.
+        if (server!=null) progressive.setLoadErrorHandlingPolicy(
+                new androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy() {
+                    @Override public long getRetryDelayMsFor(LoadErrorInfo info) { return C.TIME_UNSET; }
+                });
+        var source = progressive.createMediaSource(MediaItem.fromUri(uri));
         player.setMediaSource(source, ms - offset);
         player.prepare();
         player.setPlayWhenReady(autoplay);
@@ -637,11 +709,65 @@ final class Playback extends Dialog implements Player.Listener {
         if (player != null && player.isPlaying()) handler.postDelayed(hide,3500);
     }
 
+    @Override public void onRenderedFirstFrame() {
+        if (firstFrameMs<0) firstFrameMs=SystemClock.elapsedRealtime()-loadStart;
+    }
+
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     @Override public void onPlayerError(PlaybackException error) {
-        if (!compat && server != null) {
-            compat = true;
-            load(position(),player.getPlayWhenReady());
+        if (player==null || handedOff) return;
+        cancelRecovery();
+        checkpoint=pendingSkip>=0 ? pendingSkip : position();
+        ready=false;
+        if (!dragging) seek.setEnabled(false);
+        cancelSkip();
+        int http=0;
+        for (Throwable cause=error; cause!=null; cause=cause.getCause()) {
+            if (cause instanceof androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException response) {
+                http=response.responseCode;
+                break;
+            }
         }
+        boolean format = switch (error.errorCode) {
+            case PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+                 PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                 PlaybackException.ERROR_CODE_DECODING_FAILED,
+                 PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+                 PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+                 PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED -> true;
+            default -> false;
+        };
+        boolean transientFailure = http!=0 ? http==408 || http==429 || http>=500 : switch (error.errorCode) {
+            case PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                 PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                 PlaybackException.ERROR_CODE_TIMEOUT -> true;
+            default -> false;
+        };
+        if (http==401 || http==403) failureMessage="无权访问，请检查媒体库权限";
+        else if (http==404 || http==410 || error.errorCode==PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND)
+            failureMessage="未找到文件，请刷新媒体库或检查存储设备";
+        else if (server==null) failureMessage="无法播放本地文件，请检查文件和格式";
+        else if (transientFailure) failureMessage="连接中断，请检查 Mac 和网络后重试";
+        else failureMessage="播放失败，请检查文件或切换播放模式";
+
+        // A drag already in progress owns the next position; its release restarts playback.
+        if (server==null || server.isClosed() || dragging) return;
+        boolean useCompat=http==0 && format && !compat;
+        if (!useCompat && (!transientFailure || retries>=RETRY_MS.length)) return;
+        long delay=useCompat ? 0 : RETRY_MS[retries++];
+        failureMessage=useCompat ? "正在切换兼容模式…" : "连接中断，正在重试（"+retries+"/"+RETRY_MS.length+"）";
+        recovery=() -> {
+            if (player==null || !host.started || host.server!=server || server.isClosed() || handedOff) return;
+            if (useCompat) compat=true;
+            prepare(checkpoint, player.getPlayWhenReady());
+        };
+        handler.postDelayed(recovery,delay);
+    }
+
+    @Override public void onIsPlayingChanged(boolean playing) {
+        handler.removeCallbacks(clearRetries);
+        if (playing && retries>0) handler.postDelayed(clearRetries,10000);
     }
 
     @Override public void onCues(androidx.media3.common.text.CueGroup cueGroup) {
@@ -658,7 +784,7 @@ final class Playback extends Dialog implements Player.Listener {
         boolean failed = p.getPlayerError() != null;
         boolean ended = state == Player.STATE_ENDED;
         if (ended || !p.getPlayWhenReady()) save();
-        if (ended && autoNext && events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED)) {
+        if (ended && pendingSkip < 0 && autoNext && events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED)) {
             var current = film;
             var next = Episodes.next(current);
             if (next != null) handler.post(()->{
@@ -668,7 +794,7 @@ final class Playback extends Dialog implements Player.Listener {
         play.setContentDescription(failed ? "重试" : ended ? "重播" : p.getPlayWhenReady() ? "暂停" : "播放");
         play.setImageResource(failed || ended ? R.drawable.ic_replay :
                 p.getPlayWhenReady() ? R.drawable.ic_pause : R.drawable.ic_play);
-        status.setText(failed ? (server == null ? "本机无法解码此文件" : "播放失败，请检查 Mac 连接或切换播放模式") :
+        status.setText(failed ? failureMessage :
                 state == Player.STATE_BUFFERING ? "正在加载…" : "");
         stage.setKeepScreenOn(p.isPlaying() || state == Player.STATE_BUFFERING);
         if (events.contains(Player.EVENT_IS_PLAYING_CHANGED) || failed || ended) showControls();
@@ -680,18 +806,19 @@ final class Playback extends Dialog implements Player.Listener {
             long ms = position();
             captions.update(ms);
             if (!dragging) {
+                if (pendingSkip >= 0) ms = pendingSkip;
                 seek.setEnabled(film.duration > 0 && ready);
                 seek.setProgress(film.duration > 0 ? (int)(ms * 10000 / film.duration) : 0);
-                clock.setText(time(ms) + " / " + time(film.duration));
+                updateClock(ms);
             }
-            if (player.isPlaying() && Math.abs(ms - lastSaved) >= 25000) save();
+            if (pendingSkip < 0 && player.isPlaying() && Math.abs(ms - lastSaved) >= 25000) save();
             handler.postDelayed(this,200);
         }
     };
 
     private void save() {
         long ms = position();
-        if (server == null || !ready || ms < 2000 || ms == lastSaved || handedOff) return;
+        if (server == null || failureMessage!=null || !ready || ms < 2000 || ms == lastSaved || handedOff) return;
         lastSaved = ms;
         server.save(film,ms,() -> host.runOnUiThread(() -> {
             if (!warned && !host.isDestroyed() && !server.isClosed())
@@ -707,10 +834,12 @@ final class Playback extends Dialog implements Player.Listener {
         multiTouch = false;
         boosted=false;
         swipeTarget=-1;
-        checkpoint = position();
+        checkpoint = pendingSkip>=0 ? pendingSkip : position();
         volume = player.getVolume();
         savedTracks = player.getTrackSelectionParameters();
         save();
+        cancelSkip();
+        cancelRecovery();
         handler.removeCallbacksAndMessages(null);
         player.removeListener(this);
         player.release();

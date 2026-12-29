@@ -30,6 +30,10 @@ public class SpaceTest {
     private final CountDownLatch revoked = new CountDownLatch(1), scanned = new CountDownLatch(1);
     private final AtomicBoolean leaked = new AtomicBoolean();
     private volatile boolean slow, disconnect;
+    private final BlockingQueue<Integer> streamErrors=new LinkedBlockingQueue<>();
+    private final BlockingQueue<String> covers=new LinkedBlockingQueue<>();
+    private final CountDownLatch allowFirstCover=new CountDownLatch(1);
+    private final BlockingQueue<String> streams=new LinkedBlockingQueue<>();
     private final CountDownLatch requested = new CountDownLatch(1);
     private final CountDownLatch writing = new CountDownLatch(1), unblock = new CountDownLatch(1);
     private final CountDownLatch casting = new CountDownLatch(1);
@@ -56,7 +60,19 @@ public class SpaceTest {
                     scanned.countDown();
                     return res.setBody("{\"ok\":true}");
                 }
+                if (path.startsWith("/api/thumb/")) {
+                    covers.add(path);
+                    if (path.endsWith(id)) {
+                        try { allowFirstCover.await(4,TimeUnit.SECONDS); }
+                        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    }
+                    return res.setBody(photo.clone());
+                }
+                if (path.startsWith("/api/transcode/")) streams.add("transcode");
                 if (path.equals("/api/direct/"+id+".mp4")) {
+                    streams.add("direct");
+                    var error=streamErrors.poll();
+                    if (error!=null) return res.setResponseCode(error);
                     requested.countDown();
                     res.setBody(video.clone());
                     if (slow) res.throttleBody(32,100,TimeUnit.MILLISECONDS);
@@ -98,6 +114,7 @@ public class SpaceTest {
 
     @After public void finish() throws Exception {
         unblock.countDown();
+        allowFirstCover.countDown();
         if (scene != null) scene.close();
         prefs.edit().putString("server",previous).commit();
         mac.shutdown();
@@ -108,7 +125,8 @@ public class SpaceTest {
         for (int i=0;i<80;i++) {
             boolean[] ready = {false};
             scene.onActivity(a -> {
-                ready[0] = a.server != null && a.server.privateSpace == privateSpace;
+                ready[0] = a.server != null && a.server.privateSpace == privateSpace
+                        && a.root.hasWindowFocus() && a.root.isLaidOut() && !a.root.isLayoutRequested();
                 wide = a.root.getWidth() - a.root.getPaddingLeft() - a.root.getPaddingRight() >= a.ui.dp(960);
                 if (ready[0] && privateSpace) {
                     assertFalse(a.server.canCast);
@@ -119,6 +137,147 @@ public class SpaceTest {
             SystemClock.sleep(100);
         }
         fail("Space switch timeout");
+    }
+
+    @Test public void sharedCoverSurvivesRebindAndVersionChange() throws Exception {
+        String next=UUID.randomUUID().toString();
+        var obj=new org.json.JSONObject().put("id",id).put("mediaKind","movie")
+                .put("fingerprint","v1").put("hasThumbnail",true);
+        var first=new Server.Film(obj.put("thumbUrl","/api/thumb/"+id+"?v="+id));
+        var second=new Server.Film(obj.put("thumbUrl","/api/thumb/"+id+"?v="+next));
+        ImageView[] views=new ImageView[2];
+        scene.onActivity(a -> {
+            for(int i=0;i<2;i++){
+                views[i]=a.ui.image();
+                a.server.cover(first,views[i]);
+                a.root.addView(views[i],60,60);
+            }
+        });
+        assertEquals("/api/thumb/"+id+"?v="+id,covers.poll(3,TimeUnit.SECONDS));
+        scene.onActivity(a -> a.server.cover(second,views[0]));
+        assertEquals("/api/thumb/"+id+"?v="+next,covers.poll(3,TimeUnit.SECONDS));
+        awaitCover(views[0]);
+        allowFirstCover.countDown();
+        awaitCover(views[1]);
+        scene.onActivity(a -> {
+            var old=((android.graphics.drawable.BitmapDrawable)views[1].getDrawable()).getBitmap();
+            var latest=((android.graphics.drawable.BitmapDrawable)views[0].getDrawable()).getBitmap();
+            assertNotSame(old,latest);
+            a.server.cover(second,views[1]);
+            assertSame(latest,((android.graphics.drawable.BitmapDrawable)views[1].getDrawable()).getBitmap());
+            a.server.covers.trim();
+            a.server.cover(second,views[1]);
+            assertSame(latest,((android.graphics.drawable.BitmapDrawable)views[1].getDrawable()).getBitmap());
+        });
+        assertNull(covers.poll(300,TimeUnit.MILLISECONDS));
+    }
+
+    private void awaitCover(ImageView view) {
+        for(int i=0;i<60;i++) {
+            boolean[] ready={false};
+            scene.onActivity(a->ready[0]=view.getDrawable() instanceof android.graphics.drawable.BitmapDrawable);
+            if(ready[0]) return;
+            SystemClock.sleep(50);
+        }
+        fail("Cover not displayed");
+    }
+
+    @Test public void obsoleteCoverCannotRefillCache() throws Exception {
+        var film=new Server.Film(new org.json.JSONObject().put("id",id).put("mediaKind","movie")
+                .put("fingerprint","v1").put("hasThumbnail",true).put("thumbUrl","/api/thumb/"+id+"?v="+id));
+        ImageView[] views=new ImageView[2];
+        scene.onActivity(a -> {
+            views[0]=a.ui.image();
+            a.server.cover(film,views[0]);
+            a.root.addView(views[0],60,60);
+        });
+        assertNotNull(covers.poll(3,TimeUnit.SECONDS));
+        scene.onActivity(a -> a.server.covers.retain(Collections.emptyMap()));
+        allowFirstCover.countDown();
+        SystemClock.sleep(200);
+        scene.onActivity(a -> {
+            assertFalse(views[0].getDrawable() instanceof android.graphics.drawable.BitmapDrawable);
+            views[1]=a.ui.image();
+            a.server.cover(film,views[1]);
+            a.root.addView(views[1],60,60);
+        });
+        assertNotNull(covers.poll(3,TimeUnit.SECONDS));
+        awaitCover(views[1]);
+    }
+
+    @Test public void transientStreamErrorRetriesOriginal() throws Exception {
+        streamErrors.add(503);
+        scene.onActivity(a -> a.play(a.server.films.get(0)));
+        assertEquals("direct",streams.poll(4,TimeUnit.SECONDS));
+        assertEquals("direct",streams.poll(4,TimeUnit.SECONDS));
+        assertTrue(requested.await(3,TimeUnit.SECONDS));
+        onView(withText("原画")).check(matches(isDisplayed()));
+    }
+
+    @Test public void manualSeekSupersedesScheduledRecovery() throws Exception {
+        streamErrors.add(503);
+        Playback[] active = new Playback[1];
+        scene.onActivity(a -> {
+            var film=a.server.films.get(0);
+            film.duration=12000;
+            active[0]=new Playback(a,film,0);
+            assertTrue(a.present(active[0]));
+        });
+        assertEquals("direct",streams.poll(4,TimeUnit.SECONDS));
+        var pending=Playback.class.getDeclaredField("recovery");
+        pending.setAccessible(true);
+        var seek=Playback.class.getDeclaredMethod("seekTo",long.class);
+        seek.setAccessible(true);
+        var checkpoint=Playback.class.getDeclaredField("checkpoint");
+        checkpoint.setAccessible(true);
+        var loadStart=Playback.class.getDeclaredField("loadStart");
+        loadStart.setAccessible(true);
+        long[] manualStart={0};
+        boolean[] jumped={false};
+        for(int i=0;i<80 && !jumped[0];i++){
+            scene.onActivity(a -> {
+                try {
+                    if (pending.get(active[0])==null) return;
+                    seek.invoke(active[0],4000L);
+                    assertNull(pending.get(active[0]));
+                    assertEquals(4000L,checkpoint.getLong(active[0]));
+                    manualStart[0]=loadStart.getLong(active[0]);
+                    jumped[0]=true;
+                } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+            });
+            SystemClock.sleep(25);
+        }
+        assertTrue(jumped[0]);
+        assertEquals("direct",streams.poll(3,TimeUnit.SECONDS));
+        // Media3 can issue multiple Range reads for one non-zero seek. Ensure
+        // the old timer did not prepare another source after its 700 ms deadline.
+        SystemClock.sleep(1100);
+        assertFalse(streams.contains("transcode"));
+        scene.onActivity(a -> {
+            try {
+                assertNull(pending.get(active[0]));
+                assertEquals(manualStart[0],loadStart.getLong(active[0]));
+                assertEquals(4000L,checkpoint.getLong(active[0]));
+            } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+            active[0].dismiss();
+        });
+    }
+
+    @Test public void missingFileDoesNotRetryOrTranscode() throws Exception {
+        streamErrors.add(404);
+        scene.onActivity(a -> a.play(a.server.films.get(0)));
+        assertEquals("direct",streams.poll(4,TimeUnit.SECONDS));
+        assertNull(streams.poll(1300,TimeUnit.MILLISECONDS));
+        onView(withText(org.hamcrest.Matchers.startsWith("未找到文件"))).check(matches(isDisplayed()));
+    }
+
+    @Test public void closeCancelsScheduledStreamRetry() throws Exception {
+        streamErrors.add(503);
+        scene.onActivity(a -> a.play(a.server.films.get(0)));
+        assertEquals("direct",streams.poll(4,TimeUnit.SECONDS));
+        SystemClock.sleep(150);
+        androidx.test.espresso.Espresso.pressBack();
+        assertNull(streams.poll(1200,TimeUnit.MILLISECONDS));
     }
 
     @Test public void browseSingleSourceAndReturn() {

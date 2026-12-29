@@ -47,7 +47,14 @@ async function check(browser, privateSpace) {
           },
         })
       if (p.endsWith('/audio-tracks/one'))
-        return r.fulfill({json:{tracks:[{index:0,language:'en',label:'English'},{index:1,language:'zh',label:'中文'}]}})
+        return r.fulfill({
+          json: {
+            tracks: [
+              { index: 0, language: 'en', label: 'English' },
+              { index: 1, language: 'zh', label: '中文' },
+            ],
+          },
+        })
       if (p.endsWith('/subtitles/one'))
         return r.fulfill({
           json: {
@@ -101,29 +108,31 @@ async function check(browser, privateSpace) {
   await page.waitForFunction(() =>
     [...document.querySelector('video').textTracks].some((t) => t.mode === 'showing' && t.cues?.length),
   )
-  const transport = await page.locator('.transport button').evaluateAll(buttons => buttons.map(b => {
-    const {x,y,width,height}=b.getBoundingClientRect()
-    return {x:x+width/2,y,width,height}
-  }))
-  const [back,center,forward]=transport
-  assert(transport.every(b=>b.width===b.height && b.width===center.width && b.y===center.y))
-  if(privateSpace){
-    const width=page.viewportSize().width
-    assert(Math.abs(center.x - width/2)<1)
-    assert(back.x < width/4 && forward.x > width*0.75)
+  const transport = await page.locator('.transport button').evaluateAll((buttons) =>
+    buttons.map((b) => {
+      const { x, y, width, height } = b.getBoundingClientRect()
+      return { x: x + width / 2, y, width, height }
+    }),
+  )
+  const [back, center, forward] = transport
+  assert(transport.every((b) => b.width === b.height && b.width === center.width && b.y === center.y))
+  if (privateSpace) {
+    const width = page.viewportSize().width
+    assert(Math.abs(center.x - width / 2) < 1)
+    assert(back.x < width / 4 && forward.x > width * 0.75)
   }
   if (privateSpace) {
     const main = page.locator('#playPauseBtn')
-    const background = await main.evaluate(el => getComputedStyle(el).backgroundColor)
+    const background = await main.evaluate((el) => getComputedStyle(el).backgroundColor)
     await main.hover()
-    assert.equal(await main.evaluate(el => getComputedStyle(el).backgroundColor), background)
-    assert.equal(await main.locator('svg').evaluate(el => el.getBoundingClientRect().width), 28)
+    assert.equal(await main.evaluate((el) => getComputedStyle(el).backgroundColor), background)
+    assert.equal(await main.locator('svg').evaluate((el) => el.getBoundingClientRect().width), 28)
     await page.locator('#seekbarWrap').hover()
     const preview = await page.locator('.seekbar-preview').boundingBox()
     assert(preview && preview.y + preview.height <= center.y, 'Preview overlaps playback buttons')
     for (const w of [880, 390]) {
       await page.setViewportSize({ width: w, height: w === 880 ? 1100 : 810 })
-      assert(await page.locator('.player-hud-top').evaluate(el => el.scrollWidth <= el.clientWidth))
+      assert(await page.locator('.player-hud-top').evaluate((el) => el.scrollWidth <= el.clientWidth))
     }
   }
   await page.focus('#speedSelect')
@@ -209,6 +218,32 @@ async function check(browser, privateSpace) {
     await page.locator('.grid [data-play-id=one]').waitFor()
     await page.goto('http://localhost/watch/one?t=3')
     await page.waitForFunction(() => document.querySelector('video')?.currentTime >= 3)
+    await page.locator('#playerStatsBtn').click()
+    await page.waitForFunction(() =>
+      /首帧耗时\s*\d+ ms/.test(document.querySelector('.web-stats-panel')?.innerText),
+    )
+    await page.locator('#playerStatsBtn').click()
+    // Simulate a cold range even when Chromium cached the entire fixture.
+    await video.evaluate((v) => {
+      v.pause()
+      Object.defineProperty(v, 'buffered', { value: { length: 0 }, configurable: true })
+      const descriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime')
+      window.seeks = []
+      Object.defineProperty(v, 'currentTime', {
+        get() {
+          return descriptor.get.call(v)
+        },
+        set(t) {
+          window.seeks.push(t)
+          descriptor.set.call(v, t)
+        },
+        configurable: true,
+      })
+      for (const code of ['ArrowLeft', 'ArrowLeft', 'ArrowRight', 'ArrowLeft', 'ArrowRight'])
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { code, bubbles: true }))
+    })
+    await page.waitForFunction(() => window.seeks.length > 0)
+    assert.deepEqual(await page.evaluate(() => window.seeks), [10])
     await page.locator('#closePlayerBtn').click()
   }
   await page.locator('video').waitFor({ state: 'detached' })
@@ -216,15 +251,26 @@ async function check(browser, privateSpace) {
     await page.goto('http://localhost/watch/one')
     await page.locator('#playOptions').click()
     await page.locator('#audioSelect').selectOption('1')
-    await page.waitForFunction(()=>document.querySelector('video').src.includes('audio=1'))
+    await page.waitForFunction(() => document.querySelector('video').src.includes('audio=1'))
     await page.locator('.play-options input').check()
     await page.locator('.play-options').getByText('关闭', { exact: true }).click()
+    // Wait for a decoded frame after the audio stream switch before exercising fullscreen.
+    await page.waitForFunction(() => document.querySelector('video').readyState >= 2)
+    await page.mouse.move(200, 200)
     await page.locator('#fsBtn').click()
-    await page.waitForFunction(() => !!document.fullscreenElement)
+    await page.waitForFunction(
+      () => (document.fullscreenElement || document.webkitFullscreenElement)?.id === 'playerOverlay',
+      undefined,
+      { timeout: 10000 },
+    )
     await video.evaluate((v) => v.dispatchEvent(new Event('ended')))
     await page.waitForURL('http://localhost/watch/two')
     await page.waitForFunction(() => document.querySelector('video').src.includes('two.mp4'))
-    assert(await page.evaluate(() => !!document.fullscreenElement))
+    assert(
+      await page.evaluate(
+        () => (document.fullscreenElement || document.webkitFullscreenElement)?.id === 'playerOverlay',
+      ),
+    )
   }
   assert(!requests.some((x) => x.startsWith('/_next/')))
   assert.deepEqual(errors, [])

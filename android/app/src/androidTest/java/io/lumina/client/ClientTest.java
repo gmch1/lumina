@@ -19,6 +19,93 @@ import static androidx.test.espresso.assertion.ViewAssertions.matches;
 import static org.junit.Assert.*;
 
 public class ClientTest {
+    @Test public void refreshKeepsIndexUntilInstalled() throws Exception {
+        String id="AABBCCDD-0102-0304-0506-010203040506";
+        String first="\"lib-v8-index-1\"", second="\"lib-v8-index-2\"";
+        String info="{\"name\":\"Lumina\"}";
+        String saved="{\"name\":\"Lumina\",\"saved\":{\"favorites\":[\""+id+"\"]}}";
+        var film=new JSONObject().put("id",id).put("mediaKind","movie").put("title","电影")
+                .put("fingerprint","v1").put("duration",120);
+        String full="{\"allItems\":["+film+"],\"series\":[{\"ignored\":[1,2]}]}";
+        film.put("isInProgress",true).put("playbackPosition",12.5);
+        String patch="{\"progressItems\":["+film+"],\"continueWatchingIds\":[\""+id+"\"]}";
+        try (var mac=new MockWebServer()) {
+            var ip=lan();
+            mac.start(ip,0);
+            var server=new Server("http://"+ip.getHostAddress()+":"+mac.getPort());
+            try {
+                mac.enqueue(new MockResponse().setBody(info));
+                mac.enqueue(new MockResponse().setHeader("ETag",first).setBody(full));
+                server.load().run();
+                var original=server.films.get(0);
+                mac.enqueue(new MockResponse().setBody(info));
+                mac.enqueue(new MockResponse().setResponseCode(304));
+                assertNull(server.load());
+                mac.enqueue(new MockResponse().setBody(saved));
+                mac.enqueue(new MockResponse().setResponseCode(304));
+                server.load().run();
+                assertTrue(original.favorite);
+                for(int i=0;i<2;i++) {
+                    mac.enqueue(new MockResponse().setBody(saved));
+                    mac.enqueue(new MockResponse().setHeader("ETag",second).setBody(patch));
+                    var result=server.load();
+                    assertFalse(result.rebuild());
+                    assertEquals(0,original.position);
+                    if (i==1) result.run(); // Drop the first response as if navigation cancelled it.
+                }
+                assertSame(original,server.resume.get(0));
+                assertEquals(12500,original.position);
+                mac.enqueue(new MockResponse().setBody(info));
+                mac.enqueue(new MockResponse().setBody(full));
+                server.load().run();
+                assertNotSame(original,server.films.get(0));
+                for(int i=0;i<6;i++) {
+                    assertEquals("/api/info",mac.takeRequest().getPath());
+                    var req=mac.takeRequest();
+                    assertEquals(i==0?"/api/library":"/api/library?delta=1",req.getPath());
+                    assertEquals(i==0?null:i==5?second:first,req.getHeader("If-None-Match"));
+                }
+            } finally { server.close(); }
+        }
+    }
+
+    @Test public void failedProgressInvalidatesOutstandingRefresh() throws Exception {
+        String id="AABBCCDD-0102-0304-0506-010203040506";
+        String meta="{\"name\":\"Lumina\",\"saved\":{\"later\":[],\"favorites\":[]},\"scanWarnings\":{\"a\":\"a\",\"b\":\"b\"}}";
+        String reordered="{\"name\":\"Lumina\",\"saved\":{\"favorites\":[],\"later\":[]},\"scanWarnings\":{\"b\":\"b\",\"a\":\"a\"}}";
+        String film=new JSONObject().put("id",id).put("mediaKind","movie").put("title","节选")
+                .put("fingerprint","v1").put("duration",120).toString();
+        try (var mac=new MockWebServer()) {
+            var ip=lan();
+            mac.start(ip,0);
+            var server=new Server("http://"+ip.getHostAddress()+":"+mac.getPort());
+            try {
+                mac.enqueue(new MockResponse().setBody(meta));
+                mac.enqueue(new MockResponse().setHeader("ETag","\"lib-v8-test-1\"").setBody("{\"allItems\":["+film+"]}"));
+                server.load().run();
+                mac.enqueue(new MockResponse().setBody(reordered));
+                mac.enqueue(new MockResponse().setResponseCode(304));
+                assertNull(server.load());
+                mac.enqueue(new MockResponse().setBody(meta));
+                mac.enqueue(new MockResponse().setHeader("ETag","\"lib-v8-test-2\"").setBody("{\"progressItems\":["+film+"]}"));
+                var stale=server.load();
+                mac.enqueue(new MockResponse().setResponseCode(409));
+                CountDownLatch failed=new CountDownLatch(1);
+                server.save(server.films.get(0),15000,failed::countDown);
+                assertTrue(failed.await(4,TimeUnit.SECONDS));
+                stale.run();
+                assertEquals(15000,server.films.get(0).position);
+                mac.enqueue(new MockResponse().setBody(meta));
+                mac.enqueue(new MockResponse().setBody("{\"allItems\":["+film+"]}"));
+                server.load().run();
+                for(int i=0;i<8;i++) assertNotNull(mac.takeRequest(1,TimeUnit.SECONDS));
+                var fresh=mac.takeRequest(1,TimeUnit.SECONDS);
+                assertEquals("/api/library",fresh.getPath());
+                assertNull(fresh.getHeader("If-None-Match"));
+            } finally { server.close(); }
+        }
+    }
+
     @Test public void restrictServerAddress() {
         assertEquals("http://192.168.1.2:8096",new Server("192.168.1.2").base);
         assertEquals("http://172.31.0.8:9000",new Server("http://172.31.0.8:9000/").base);
@@ -218,6 +305,7 @@ public class ClientTest {
                 onView(withContentDescription("暂停")).perform(click());
                 checkTransportPosition();
                 onView(withContentDescription("播放设置")).perform(click());
+                onView(withText(org.hamcrest.Matchers.startsWith("首帧耗时"))).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).check(matches(isDisplayed()));
                 onView(withText("锁定触摸")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
                 onView(withContentDescription("解除触摸锁定")).perform(click());
                 onView(withContentDescription("全屏")).perform(click());
@@ -255,6 +343,34 @@ public class ClientTest {
                 assertNotNull(stream);
                 assertTrue(Double.parseDouble(stream.getRequestUrl().queryParameter("ss")) >= 2);
                 assertNotNull(stream.getRequestUrl().queryParameter("sid"));
+                // A burst of relative skips should create a single new transcode at the final target.
+                onView(withContentDescription("播放进度")).check(matches(isDisplayed()));
+                for (int i=0; i<50; i++) {
+                    boolean[] sent={false};
+                    scene.onActivity(a -> {
+                        try {
+                            var field=MainActivity.class.getDeclaredField("playback");
+                            field.setAccessible(true);
+                            Playback dialog=(Playback)field.get(a);
+                            var ready=Playback.class.getDeclaredField("ready");
+                            ready.setAccessible(true);
+                            if (!ready.getBoolean(dialog)) return;
+                            var skip=Playback.class.getDeclaredMethod("skip",int.class);
+                            skip.setAccessible(true);
+                            // The fixture is 12s. Two skips always reach zero, even on slow devices.
+                            skip.invoke(dialog,-10);
+                            skip.invoke(dialog,-10);
+                            skip.invoke(dialog,10);
+                            sent[0]=true;
+                        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+                    });
+                    if (sent[0]) break;
+                    SystemClock.sleep(100);
+                }
+                var jump=transcodes.poll(5,TimeUnit.SECONDS);
+                assertNotNull(jump);
+                assertEquals(10.0,Double.parseDouble(jump.getRequestUrl().queryParameter("ss")),0.05);
+                assertNull(transcodes.poll(300,TimeUnit.MILLISECONDS));
                 onView(withContentDescription("投屏")).perform(click());
                 SystemClock.sleep(500);
                 onView(withText("客厅投影")).check(matches(isDisplayed()));

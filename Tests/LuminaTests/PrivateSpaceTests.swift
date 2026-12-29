@@ -204,6 +204,29 @@ final class PrivateSpaceTests: XCTestCase {
         XCTAssertNotEqual(target().cacheKey("test"), key)
     }
 
+    func testThumbnailLoadsCannotCrossPrivateSessions() async throws {
+        let manager = PrivateSpaceManager.shared
+        manager.resetAndEraseSpace()
+        try manager.setupNewSpace(pin: "4826")
+        let generation = try XCTUnwrap(manager.currentSessionGeneration())
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+        let path = try XCTUnwrap(manager.writeEncryptedThumbnail(png, itemId: UUID()))
+        async let first = ThumbnailMemoryCache.load(path: path, generation: generation)
+        async let second = ThumbnailMemoryCache.load(path: path, generation: generation)
+        let (image, duplicate) = await (first, second)
+        XCTAssertNotNil(image)
+        XCTAssertTrue(image === duplicate)
+        XCTAssertNil(ThumbnailMemoryCache.shared.image(for: path))
+        manager.lock()
+        XCTAssertNil(PrivateThumbnailCache.shared.image(forPath: path))
+        try manager.unlock(pin: "4826")
+        let stale = await ThumbnailMemoryCache.load(path: path, generation: generation)
+        XCTAssertNil(stale)
+        XCTAssertNil(PrivateThumbnailCache.shared.image(forPath: path))
+        let fresh = await ThumbnailMemoryCache.load(path: path, generation: manager.currentSessionGeneration())
+        XCTAssertNotNil(fresh)
+    }
+
     func testPrivateSMBRescanRechecksUnchangedDownloadingItem() throws {
         let mgr = PrivateSpaceManager.shared
         mgr.resetAndEraseSpace()

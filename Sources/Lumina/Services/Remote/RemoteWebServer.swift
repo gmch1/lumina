@@ -692,18 +692,16 @@ final class RemoteWebServer: ObservableObject {
         return found.map { .valid($0) } ?? .absent
     }
 
-    nonisolated private static func etagMatches(ifNoneMatch: String?, etag: String) -> Bool {
-        guard let ifNoneMatch, !ifNoneMatch.isEmpty else { return false }
-        let trimmed = ifNoneMatch.trimmingCharacters(in: .whitespaces)
-        if trimmed == "*" { return true }
-        for part in trimmed.split(separator: ",") {
-            var candidate = part.trimmingCharacters(in: .whitespaces)
-            if candidate.hasPrefix("W/") {
-                candidate = String(candidate.dropFirst(2))
-            }
-            if candidate == etag { return true }
+    nonisolated private static func validators(_ header: String) -> [String] {
+        header.split(separator: ",").map { part in
+            let tag = part.trimmingCharacters(in: .whitespaces)
+            return tag.hasPrefix("W/") ? String(tag.dropFirst(2)) : tag
         }
-        return false
+    }
+
+    nonisolated private static func etagMatches(ifNoneMatch: String?, etag: String) -> Bool {
+        guard let ifNoneMatch else { return false }
+        return validators(ifNoneMatch).contains { $0 == "*" || $0 == etag }
     }
 
     nonisolated private func parseHeader(_ headerText: String, name: String) -> String? {
@@ -965,7 +963,26 @@ final class RemoteWebServer: ObservableObject {
         let sourcesById: [UUID: MediaSource]
         private let baseItems: [MediaItem]
         private let offsets: [UUID: Int]
-        private var progress: [UUID: MediaItem] = [:]
+        // SQLite connection counters can repeat after a restart. Only in-place progress
+        // patches retain the same base. A new scan or a missed version forces a full GET.
+        private let baseID = UUID()
+        private let baseVersion: Int64
+        private var progress: [UUID: (item: MediaItem, version: Int64)] = [:]
+        private var tagPrefix: String { "\"lib-v8-\(baseID.uuidString)-" }
+        var libraryETag: String { "\(tagPrefix)\(dataVersion)\"" }
+
+        func changes(since header: String) -> [MediaItem]? {
+            // Include all edits since the oldest compatible validator in the list.
+            let versions = RemoteWebServer.validators(header).compactMap { tag -> Int64? in
+                guard tag.hasPrefix(tagPrefix), tag.hasSuffix("\""),
+                      let version = Int64(tag.dropFirst(tagPrefix.count).dropLast()),
+                      version >= baseVersion, version < dataVersion else { return nil }
+                return version
+            }
+            guard let version = versions.min() else { return nil }
+            let items = progress.values.compactMap { $0.version > version ? $0.item : nil }
+            return items.isEmpty || items.count > 256 ? nil : items
+        }
         private let homeMediaSourceIds: Set<UUID>
         let cinemaCount: Int
         let homeMediaIds: [UUID]
@@ -987,6 +1004,7 @@ final class RemoteWebServer: ObservableObject {
         let summaries: [UUID: SourceSummary]
 
         init(dataVersion: Int64, sources: [MediaSource], items: [MediaItem]) {
+            self.baseVersion = dataVersion
             self.dataVersion = dataVersion
             self.sources = sources
             self.baseItems = items
@@ -1029,20 +1047,22 @@ final class RemoteWebServer: ObservableObject {
         }
 
         func item(id: UUID) -> MediaItem? {
-            progress[id] ?? offsets[id].map { baseItems[$0] }
+            progress[id]?.item ?? offsets[id].map { baseItems[$0] }
         }
         func source(for item: MediaItem) -> MediaSource? { sourcesById[item.sourceId] }
 
         func mapItems<T>(_ transform: (MediaItem) -> T) -> [T] {
-            baseItems.map { transform(progress[$0.id] ?? $0) }
+            baseItems.map { transform(progress[$0.id]?.item ?? $0) }
         }
 
-        func mapSeries<T>(_ transform: (SeriesGroup) -> T) -> [T] {
-            series.map { group in
+        func mapSeries<T>(matching ids: Set<String>? = nil, _ transform: (SeriesGroup) -> T) -> [T] {
+            if let ids, ids.isEmpty { return [] }
+            return series.compactMap { group -> T? in
+                if let ids, !ids.contains(group.id) { return nil }
                 guard !progress.isEmpty else { return transform(group) }
                 var updated = group
                 for (i, episode) in group.episodes.enumerated() {
-                    if let change = progress[episode.id] { updated.episodes[i] = change }
+                    if let change = progress[episode.id]?.item { updated.episodes[i] = change }
                 }
                 return transform(updated)
             }
@@ -1064,7 +1084,7 @@ final class RemoteWebServer: ObservableObject {
             changed.lastPlayedAt = playedAt
             var next = self
             next.dataVersion = newVersion
-            next.progress[itemId] = changed
+            next.progress[itemId] = (changed, newVersion)
             next.continueWatchingItems.removeAll { $0.id == itemId }
             if changed.isInProgress && changed.mediaKind != .photo && !homeMediaSourceIds.contains(changed.sourceId) {
                 let i = next.continueWatchingItems.firstIndex {
@@ -1325,10 +1345,19 @@ final class RemoteWebServer: ObservableObject {
         let sourceSession = context.sourceSession
 
         if method == "GET" && segments == ["library"] {
-            let etag = "\"lib-v7-\(isPriv ? "p" : "n")-\(snap.dataVersion)\""
+            let etag = snap.libraryETag
             if !isPriv && Self.etagMatches(ifNoneMatch: ifNoneMatch, etag: etag) {
                 sendNotModified(connection, etag: etag, cacheControl: "no-cache")
                 return
+            }
+            if !isPriv, queryItems.contains(where: { $0.name == "delta" && $0.value == "1" }),
+               let tag = ifNoneMatch, let changes = snap.changes(since: tag) {
+                let payload = Self.buildLibraryPayload(snap: snap, changes: changes)
+                if let data = try? JSONSerialization.data(withJSONObject: payload) {
+                    sendData(connection, status: "200 OK", contentType: "application/json; charset=utf-8",
+                             data: data, extraHeaders: "Cache-Control: no-store\r\nETag: \(etag)\r\n")
+                    return
+                }
             }
             let (data, gzipData) = encodedLibrary(context)
             if isPriv {
@@ -1651,56 +1680,23 @@ final class RemoteWebServer: ObservableObject {
         }
 
         if (method == "GET" || method == "HEAD") && segments.count == 2 && segments[0] == "thumb" {
-            let privateGen: UInt64? = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
-            if isPriv && privateGen == nil {
-                sendPlain(connection, status: "401 Unauthorized", body: "Locked")
-                return
-            }
             guard let itemId = UUID(uuidString: segments[1]),
                   let item = snap.item(id: itemId),
                   let thumbPath = item.thumbnailPath else {
                 sendPlain(connection, status: "404 Not Found", body: "Not found")
                 return
             }
-            let cacheHdr = context.mediaCacheHeader
-            // 0ms RAM hit: zero SSD reads, zero repeated AES-GCM decryptions!
-            if let hit = WebThumbnailByteCache.shared.entry(forPath: thumbPath, isPrivate: isPriv) {
-                if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
-                    sendPlain(connection, status: "401 Unauthorized", body: "Locked")
-                    return
-                }
-                if !isPriv && Self.etagMatches(ifNoneMatch: ifNoneMatch, etag: hit.etag) {
-                    sendNotModified(connection, etag: hit.etag, cacheControl: "public, max-age=86400")
-                    return
-                }
-                let hdrs = isPriv ? cacheHdr : "\(cacheHdr)ETag: \(hit.etag)\r\n"
-                sendData(connection, status: "200 OK", contentType: "image/jpeg", data: hit.data, extraHeaders: hdrs)
+            // Never cache a replacement image under an old versioned URL.
+            let versions = queryItems.filter { $0.name == "v" }
+            if versions.count > 1 || versions.contains(where: { UUID(uuidString: $0.value ?? "") != item.webThumbnailVersion }) {
+                sendPlain(connection, status: "404 Not Found", body: "Cover changed")
                 return
             }
-            // Offload disk I/O + Private Space AES-GCM decryption off @MainActor!
-            Task.detached(priority: .userInitiated) { [weak self] in
+            let cache = WebThumbnailByteCache.shared
+            let cacheHdr = context.mediaCacheHeader
+            let respond: @Sendable (WebThumbnailByteCache.Entry) -> Void = { [weak self] entry in
                 guard let self else { return }
-                guard let raw = try? Data(contentsOf: URL(fileURLWithPath: thumbPath)) else {
-                    self.sendPlain(connection, status: "404 Not Found", body: "Not found")
-                    return
-                }
-                let jpegData: Data? = (isPriv && thumbPath.hasSuffix(".enc"))
-                    ? PrivateSpaceManager.shared.decryptData(raw)
-                    : raw
-                guard let jpegData else {
-                    self.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
-                    return
-                }
-                if isPriv {
-                    // Atomically verify Private Space was NOT locked mid-decrypt so plaintext never re-enters RAM or LAN!
-                    guard let gen = privateGen, PrivateSpaceManager.shared.isSessionValid(generation: gen) else {
-                        self.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
-                        return
-                    }
-                }
-                let entry = WebThumbnailByteCache.shared.store(jpegData, forPath: thumbPath, isPrivate: isPriv)
-                if isPriv, let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
-                    WebThumbnailByteCache.shared.clear(isPrivate: true)
+                guard self.apiState.isCurrent(sourceSession) else {
                     self.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
                     return
                 }
@@ -1710,6 +1706,52 @@ final class RemoteWebServer: ObservableObject {
                 }
                 let hdrs = isPriv ? cacheHdr : "\(cacheHdr)ETag: \(entry.etag)\r\n"
                 self.sendData(connection, status: "200 OK", contentType: "image/jpeg", data: entry.data, extraHeaders: hdrs)
+            }
+            if let hit = cache.entry(forPath: thumbPath, isPrivate: isPriv) {
+                respond(hit)
+                return
+            }
+            ThumbnailWork.enqueue(path: thumbPath) { [weak self] in
+                guard let self else { return }
+                if let hit = cache.entry(forPath: thumbPath, isPrivate: isPriv) {
+                    respond(hit)
+                    return
+                }
+                guard self.apiState.isCurrent(sourceSession) else {
+                    self.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                    return
+                }
+                guard let raw = try? Data(contentsOf: URL(fileURLWithPath: thumbPath)) else {
+                    self.sendPlain(connection, status: "404 Not Found", body: "Not found")
+                    return
+                }
+                if isPriv {
+                    let space = PrivateSpaceManager.shared
+                    guard let generation = sourceSession.generation, let jpeg = space.decryptData(raw) else {
+                        if self.apiState.isCurrent(sourceSession) {
+                            self.sendPlain(connection, status: "404 Not Found", body: "Cover unavailable")
+                        } else {
+                            self.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                        }
+                        return
+                    }
+                    // Hash outside the session locks. Never let a late decode repopulate
+                    // a locked vault or clear a newer session's covers.
+                    let entry = WebThumbnailByteCache.makeEntry(jpeg)
+                    do {
+                        try self.apiState.withSourceSession(sourceSession) {
+                            try space.withSession(generation: generation) {
+                                cache.store(entry, forPath: thumbPath, isPrivate: true)
+                            }
+                        }
+                    } catch {
+                        self.sendPlain(connection, status: "401 Unauthorized", body: "Locked")
+                        return
+                    }
+                    respond(entry)
+                } else {
+                    respond(cache.store(raw, forPath: thumbPath, isPrivate: false))
+                }
             }
             return
         }
@@ -2698,7 +2740,7 @@ final class RemoteWebServer: ObservableObject {
             return cached
         }
         guard apiState.isCurrent(context.sourceSession) else { return (Data(), nil) }
-        let payload = buildLibraryPayload(snap: snap, privateToken: token)
+        let payload = Self.buildLibraryPayload(snap: snap, privateToken: token)
         let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
         let gzip = GzipCompressor.compress(data)
         apiState.storeLibraryJSON(data: data, gzip: gzip, isPrivate: isPriv, version: snap.dataVersion,
@@ -2706,7 +2748,9 @@ final class RemoteWebServer: ObservableObject {
         return (data, gzip)
     }
 
-    nonisolated private func buildLibraryPayload(snap: NormalLibrarySnapshot, privateToken: String? = nil) -> [String: Any] {
+    nonisolated static func buildLibraryPayload(
+        snap: NormalLibrarySnapshot, privateToken: String? = nil, changes: [MediaItem]? = nil
+    ) -> [String: Any] {
         let sourceMap = snap.sourcesById
 
         func serializeItem(_ item: MediaItem) -> [String: Any] {
@@ -2765,34 +2809,10 @@ final class RemoteWebServer: ObservableObject {
             return dict
         }
 
-        let serializedSources: [[String: Any]] = snap.sources.map { src in
-            let summary = snap.summaries[src.id] ?? NormalLibrarySnapshot.SourceSummary()
-            let coverItem = summary.cover
-            let videoCount = summary.videos
-            let photoCount = summary.photos
-            return [
-                "id": src.id.uuidString,
-                "name": src.name,
-                "kind": src.kind.shortBadge,
-                "kindRaw": src.kind.rawValue,
-                "contentType": src.contentType.rawValue,
-                "contentTypeLabel": src.contentType.label,
-                "host": src.smbHost ?? "",
-                "port": src.smbPort,
-                "share": src.smbShare ?? "",
-                "subpath": src.smbSubpath,
-                "username": src.smbUsername ?? "",
-                "useTLS": src.useTLS,
-                "allowInsecureTLS": src.allowInsecureTLS,
-                "hasPassword": src.keychainAccount != nil,
-                "itemCount": videoCount + photoCount,
-                "videoCount": videoCount,
-                "photoCount": photoCount,
-                "thumbUrl": coverItem?.webThumbnailURL(privateToken: privateToken) ?? ""
-            ]
+        let seriesIDs = changes.map { items in
+            Set(items.filter { $0.mediaKind == .episode }.map(\.seriesGroupID))
         }
-
-        let serializedSeries: [[String: Any]] = snap.mapSeries { group in
+        let serializedSeries: [[String: Any]] = snap.mapSeries(matching: seriesIDs) { group in
             let nextEp = group.nextUpEpisode ?? group.episodes.first
             var d: [String: Any] = [
                 "id": group.id,
@@ -2818,6 +2838,43 @@ final class RemoteWebServer: ObservableObject {
             }
             if let nextEp { d["nextUpId"] = nextEp.id.uuidString }
             return d
+        }
+
+        if let changes {
+            var delta: [String: Any] = [
+                "progressItems": changes.map(serializeItem),
+                "continueWatchingIds": snap.continueWatchingItems.map { $0.id.uuidString },
+                "series": serializedSeries
+            ]
+            if let hero = snap.heroItem { delta["heroId"] = hero.id.uuidString }
+            return delta
+        }
+
+        let serializedSources: [[String: Any]] = snap.sources.map { src in
+            let summary = snap.summaries[src.id] ?? NormalLibrarySnapshot.SourceSummary()
+            let coverItem = summary.cover
+            let videoCount = summary.videos
+            let photoCount = summary.photos
+            return [
+                "id": src.id.uuidString,
+                "name": src.name,
+                "kind": src.kind.shortBadge,
+                "kindRaw": src.kind.rawValue,
+                "contentType": src.contentType.rawValue,
+                "contentTypeLabel": src.contentType.label,
+                "host": src.smbHost ?? "",
+                "port": src.smbPort,
+                "share": src.smbShare ?? "",
+                "subpath": src.smbSubpath,
+                "username": src.smbUsername ?? "",
+                "useTLS": src.useTLS,
+                "allowInsecureTLS": src.allowInsecureTLS,
+                "hasPassword": src.keychainAccount != nil,
+                "itemCount": videoCount + photoCount,
+                "videoCount": videoCount,
+                "photoCount": photoCount,
+                "thumbUrl": coverItem?.webThumbnailURL(privateToken: privateToken) ?? ""
+            ]
         }
 
         // Deduplicated library payload: serialize every MediaItem strictly ONCE in `allItems`,

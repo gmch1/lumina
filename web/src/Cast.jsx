@@ -41,7 +41,7 @@ export default function Cast({ item, player, api, close, onStatus }) {
       if (action === 'subtitle') body.subtitle = value
       const result = await api.request('/cast', silent ? undefined : body)
       if (ticket !== seq.current) return
-      if (action === 'cast' && player?.video.isConnected) player.video.pause()
+      if (action === 'cast' && player?.video.isConnected) player.handoff()
       setData(result)
       const reported = result.position || 0
       if (action === 'seek') {

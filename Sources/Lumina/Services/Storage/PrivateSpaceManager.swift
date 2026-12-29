@@ -368,11 +368,12 @@ final class PrivateSpaceManager: ObservableObject {
         }
     }
 
-    func loadDecryptedThumbnail(at path: String) -> NSImage? {
-        guard let gen = currentSessionGeneration() else { return nil }
-        if let cached = PrivateThumbnailCache.shared.image(forPath: path) {
-            return cached
-        }
+    func loadDecryptedThumbnail(at path: String, generation gen: UInt64) -> NSImage? {
+        lockObj.lock()
+        guard masterKey != nil, sessionGeneration == gen else { lockObj.unlock(); return nil }
+        let cached = PrivateThumbnailCache.shared.image(forPath: path)
+        lockObj.unlock()
+        if let cached { return cached }
         guard let raw = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let plain = decryptData(raw),
               let img = ThumbnailMemoryCache.decodeEagerly(fromData: plain) else {

@@ -272,16 +272,8 @@ final class LibraryManager: ObservableObject {
         prewarmTask = Task.detached(priority: .utility) {
             for path in paths {
                 if Task.isCancelled { break }
-                if isPriv || path.hasSuffix(".enc") {
-                    guard let gen = privateGen, PrivateSpaceManager.shared.isSessionValid(generation: gen) else { break }
-                    if PrivateThumbnailCache.shared.image(forPath: path) != nil { continue }
-                    _ = PrivateSpaceManager.shared.loadDecryptedThumbnail(at: path)
-                } else {
-                    if ThumbnailMemoryCache.shared.image(for: path) != nil { continue }
-                    if let img = ThumbnailMemoryCache.decodeEagerly(fromFile: path) {
-                        ThumbnailMemoryCache.shared.store(img, for: path)
-                    }
-                }
+                if let privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: privateGen) { break }
+                _ = await ThumbnailMemoryCache.load(path: path, generation: privateGen)
             }
         }
     }

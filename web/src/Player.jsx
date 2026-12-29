@@ -5,6 +5,7 @@ import { itemSupportsDirectPlay, browserSupportsHEVCFor, diagnostics, copyTextRe
 import { useSubtitles } from './subtitles'
 import Timeline from './Timeline'
 import Icon from './Icon'
+const retryDelays = [700, 1600, 3200]
 const qualities = {
   original: '原画',
   '1080p_12m': '1080p · 12 Mbps',
@@ -66,6 +67,10 @@ function Session({
   const { from, quality, fallback, revision } = stream
   const direct = stream.audioIndex < 0 && quality === 'original' && !fallback && itemSupportsDirectPlay(item)
   const offset = direct ? 0 : from
+  const retries = useRef(0),
+    probe = useRef(null),
+    wantsPlay = useRef(true)
+  const [failure, setFailure] = useState(null)
   const [status, setStatus] = useState('loading'),
     [paused, pause] = useState(true)
   const [time, setTime] = useState(from),
@@ -142,6 +147,7 @@ function Session({
     if (index < 0) return null
     return episodes.find((e, i) => i > index && !e.isDownloading && !e.isTempDownload)
   }, [episodes, item])
+  const [firstFrameMs, setFirstFrameMs] = useState(null)
   const [backdrop, setBackdrop] = useState('')
   function after(key, fn, ms) {
     clearTimeout(timers.current[key])
@@ -163,10 +169,19 @@ function Session({
       2800,
     )
   }
-  function restart(target, changes = {}) {
+  function cancelRecovery() {
+    clearTimeout(timers.current.retry)
+    clearTimeout(timers.current.stable)
+    probe.current?.abort()
+    probe.current = null
+  }
+  function restart(target, changes = {}, automatic = false) {
+    cancelRecovery()
+    if (!automatic) retries.current = 0
+    const autoplay = !automatic || wantsPlay.current
     clearTimeout(timers.current.seek)
     pending.current = null
-    setStream((old) => ({ ...old, from: target, ...changes, revision: old.revision + 1 }))
+    setStream((old) => ({ ...old, from: target, ...changes, autoplay, revision: old.revision + 1 }))
   }
   const last = useRef(-1)
   const report = useEvent((keepalive = false) => {
@@ -180,13 +195,27 @@ function Session({
   })
   const resume = useEvent(() => {
     const v = video.current
+    wantsPlay.current = true
     v.play().catch((e) => {
       if (e.name === 'NotAllowedError' && v.isConnected) setStatus('autoplay')
     })
   })
   useLayoutEffect(() => {
     const v = video.current
-    player.current = { video: v, position, flush: report }
+    player.current = {
+      video: v,
+      position: currentPos,
+      flush: report,
+      handoff() {
+        wantsPlay.current = false
+        cancelRecovery()
+        clearTimeout(timers.current.seek)
+        pending.current = null
+        v.pause()
+        pause(true)
+        setStatus('')
+      },
+    }
     const q = new URLSearchParams()
     if (!direct) {
       q.set('ss', from.toFixed(1))
@@ -201,19 +230,30 @@ function Session({
       if (direct && from > 0.5)
         v.currentTime = Number.isFinite(v.duration) ? Math.min(from, Math.max(0, v.duration - 1)) : from
       appliedFrom.current = true
+      // A paused reload may stop at metadata without canplay or seeked.
+      if (!wantsPlay.current) setStatus((s) => (s === 'loading' ? '' : s))
     }
     v.addEventListener('loadedmetadata', loaded, { once: true })
-    setStatus('loading')
+    setStatus(stream.autoplay === false ? '' : 'loading')
     setTime(from)
     buffer(0)
     const query = q.toString()
+    const loadStart = performance.now()
+    setFirstFrameMs(null)
     v.src = api.prefix + (direct ? '/direct/' : '/transcode/') + item.id + '.mp4' + (query ? '?' + query : '')
+    const frame = v.requestVideoFrameCallback?.(() => {
+      setFirstFrameMs(Math.round(performance.now() - loadStart))
+    })
     v.defaultPlaybackRate = speed
     v.playbackRate = speed
     v.volume = volume
     v.muted = muted
-    resume()
+    wantsPlay.current = stream.autoplay !== false
+    if (wantsPlay.current) resume()
+    else pause(true)
     return () => {
+      cancelRecovery()
+      if (frame != null) v.cancelVideoFrameCallback(frame)
       v.removeEventListener('loadedmetadata', loaded)
       player.current = null
     }
@@ -246,28 +286,46 @@ function Session({
     const target = Math.max(0, Math.min(value, duration ? duration - 0.5 : value))
     const v = video.current,
       relative = target - offset
-    let local = direct
+    const failed = !!v.error || status === 'retry' || status === 'error'
+    if (failed) cancelRecovery()
+    let local = false
     for (let i = 0; i < v.buffered.length; i++)
       if (relative >= v.buffered.start(i) && relative < v.buffered.end(i) - 0.35) local = true
     clearTimeout(timers.current.seek)
     pending.current = null
-    if (local) v.currentTime = relative
-    else if (immediate) {
-      setBackdrop(preview)
-      restart(target)
-    } else {
+    const commit = () => {
+      pending.current = null
+      if (!failed && (direct || local)) v.currentTime = relative
+      else {
+        setBackdrop(preview)
+        restart(target)
+      }
+    }
+    // Scrub releases and buffered jumps are immediate. Collapse repeated remote
+    // skips so each key repeat doesn't start a fresh Range or transcode request.
+    if ((!failed && local) || immediate) commit()
+    else {
       pending.current = target
-      after('seek', () => restart(target), 200)
+      after('seek', commit, direct ? 120 : 160)
     }
     setTime(target)
     reveal()
   }
   function skip(n) {
-    seek((pending.current ?? position()) + n)
+    seek(currentPos() + n)
     notify(n > 0 ? '快进 10 秒' : '快退 10 秒')
   }
   function toggle() {
-    video.current.paused ? resume() : video.current.pause()
+    if (video.current.error) {
+      if (status === 'retry') {
+        wantsPlay.current = !wantsPlay.current
+        pause(!wantsPlay.current)
+      } else restart(currentPos())
+    } else if (video.current.paused) resume()
+    else {
+      wantsPlay.current = false
+      video.current.pause()
+    }
     reveal()
   }
   function audio(value, mute) {
@@ -305,7 +363,7 @@ function Session({
     if (menu || panel || !e.isPrimary || e.button !== 0) return
     const v = e.currentTarget
     v.setPointerCapture(e.pointerId)
-    const g = (gesture.current = { x: e.clientX, y: e.clientY, at: position(), rate: v.playbackRate })
+    const g = (gesture.current = { x: e.clientX, y: e.clientY, at: currentPos(), rate: v.playbackRate })
     if (!v.paused)
       after(
         'boost',
@@ -418,8 +476,9 @@ function Session({
     stats || menu
       ? [
           ['标题', item.title],
-          ['播放时间', fmtTime(position()) + ' / ' + fmtTime(duration)],
+          ['播放时间', fmtTime(currentPos()) + ' / ' + fmtTime(duration)],
           ['播放链路', diag.label],
+          ['首帧耗时', firstFrameMs == null ? '—' : firstFrameMs + ' ms'],
           ['触发原因', diag.reason],
           ['源文件', diag.srcRes + ' · ' + diag.sourceCodec],
           ['实际输出', diag.outRes + ' · ' + diag.qualityLabel],
@@ -435,11 +494,53 @@ function Session({
       notify(ok ? '已复制' : '复制失败'),
     )
   }
-  function mediaError() {
-    const code = video.current?.error?.code
-    if (!fallback && quality === 'original' && [3, 4].includes(code) && (direct || diag?.mode === 'remux'))
-      restart(position(), { fallback: true })
-    else setStatus('error')
+  async function mediaError() {
+    const v = video.current
+    const code = v.error?.code
+    if (!code || code === 1 || probe.current) return
+    const target = currentPos()
+    clearTimeout(timers.current.seek)
+    clearTimeout(timers.current.stable)
+    pending.current = target
+    const fail = (text, offerCompatibility = false) => {
+      setFailure({ text, offerCompatibility })
+      setStatus('error')
+    }
+    const canConvert = !fallback && quality === 'original' && (direct || diag.mode === 'remux')
+    if (code === 3) {
+      if (canConvert) restart(target, { fallback: true }, true)
+      else fail('视频解码失败，请尝试其他画质')
+      return
+    }
+
+    // Browsers also use SRC_NOT_SUPPORTED for HTTP failures. Check the same
+    // endpoint without starting a second playback or exposing session URLs.
+    pause(!wantsPlay.current)
+    setStatus('retry')
+    const controller = new AbortController()
+    probe.current = controller
+    const timeout = setTimeout(() => controller.abort(), 3000)
+    let http = 0
+    try {
+      http = await api.mediaStatus(v.src, controller.signal)
+    } catch {
+      // No response or timeout: use the bounded network retry path.
+    } finally {
+      clearTimeout(timeout)
+    }
+    if (probe.current !== controller || api.controller.signal.aborted) return
+    if ([401, 403].includes(http)) return fail('无权访问，请检查媒体库权限')
+    if ([404, 410].includes(http)) return fail('未找到文件，请刷新媒体库或检查存储设备')
+    if (http >= 400 && http < 500 && ![408, 429].includes(http))
+      return fail('无法读取视频，请刷新媒体库后重试')
+    if (retries.current >= retryDelays.length) {
+      // HEAD can succeed while the actual GET still fails. Do not launch
+      // ffmpeg automatically without a decoder error.
+      if (code === 4 && http >= 200 && http < 300 && canConvert)
+        return fail('无法加载视频，请检查连接或尝试兼容播放', true)
+      return fail('播放中断，请检查 Mac、媒体库和网络连接')
+    }
+    after('retry', () => restart(target, {}, true), retryDelays[retries.current++])
   }
   const hudProps = {
     onPointerEnter: (e) => {
@@ -471,9 +572,19 @@ function Session({
         id="videoEl"
         className={'sub-' + size}
         style={{ objectFit: crop ? 'cover' : 'contain' }}
+        preload="auto"
         playsInline
         crossOrigin="anonymous"
         onPlaying={() => {
+          wantsPlay.current = true
+          if (retries.current)
+            after(
+              'stable',
+              () => {
+                retries.current = 0
+              },
+              10000,
+            )
           appliedFrom.current = true
           setStatus('')
           setBackdrop('')
@@ -482,6 +593,8 @@ function Session({
         }}
         onCanPlay={() => setStatus((s) => (s === 'loading' ? '' : s))}
         onPause={() => {
+          clearTimeout(timers.current.stable)
+          if (!video.current.error && video.current.readyState > 0) wantsPlay.current = false
           pause(true)
           update()
           report()
@@ -495,10 +608,14 @@ function Session({
           subtitles.seeked()
           report()
         }}
-        onWaiting={() => setStatus((s) => (s ? s : 'loading'))}
+        onWaiting={() => {
+          if (!wantsPlay.current) return
+          clearTimeout(timers.current.stable)
+          setStatus((s) => (s ? s : 'loading'))
+        }}
         onEnded={() => {
           report()
-          if (auto && next) chooseEpisode(next)
+          if (pending.current === null && auto && next) chooseEpisode(next)
         }}
         onPointerDown={startGesture}
         onPointerMove={moveGesture}
@@ -513,10 +630,10 @@ function Session({
       />
       {status === 'loading' && backdrop && <img className="seek-blur-backdrop show" src={backdrop} alt="" />}
       <div className={'web-osd' + (osd ? ' show' : '')}>{osd}</div>
-      {status === 'loading' && (
+      {(status === 'loading' || status === 'retry') && (
         <div className="player-loading show">
           <div className="spinner" />
-          正在加载…
+          {status === 'retry' ? '连接中断，正在重试…' : '正在加载…'}
         </div>
       )}
       {status === 'autoplay' && (
@@ -527,9 +644,14 @@ function Session({
       {status === 'error' && (
         <div className="player-error-gate show">
           <div className="player-error-card">
-            视频播放失败，请检查文件、网络或 Mac 服务
+            {failure?.text}
             <div className="btn-row">
-              <button className="btn-primary" onClick={() => restart(position())}>
+              {failure?.offerCompatibility && (
+                <button className="btn-secondary" onClick={() => restart(currentPos(), { fallback: true })}>
+                  兼容播放
+                </button>
+              )}
+              <button className="btn-primary" onClick={() => restart(currentPos())}>
                 重试
               </button>
               <button className="btn-secondary" onClick={back}>
@@ -578,7 +700,7 @@ function Session({
           id="qualitySelect"
           title="画质"
           value={quality}
-          onChange={(e) => restart(position(), { quality: e.target.value })}
+          onChange={(e) => restart(currentPos(), { quality: e.target.value })}
         >
           {Object.entries(qualities).map(([v, label]) => (
             <option key={v} value={v}>
@@ -680,7 +802,7 @@ function Session({
             ['复制诊断信息', copy],
             [
               fallback ? '恢复自动画质' : '强制 H.264 转码',
-              () => restart(position(), { fallback: !fallback }),
+              () => restart(currentPos(), { fallback: !fallback }),
             ],
             ['字幕大小：' + sizes[size], () => changeSize({ sm: 'md', md: 'lg', lg: 'sm' }[size])],
             [muted ? '取消静音' : '静音', () => audio(volume || 0.5, !muted)],
@@ -709,7 +831,7 @@ function Session({
                 const audioIndex = Number(e.target.value)
                 const language = audioTracks.find((t) => t.index === audioIndex)?.language
                 if (!api.token) preference('audioLanguage', language && language !== 'und' ? language : '')
-                restart(position(), { audioIndex })
+                restart(currentPos(), { audioIndex })
               }}
             >
               <option value="-1">
@@ -799,7 +921,7 @@ function Session({
               <button
                 className="ctrl-icon-btn play-main"
                 id="playPauseBtn"
-                aria-label="播放或暂停"
+                aria-label={paused ? '播放' : '暂停'}
                 onClick={toggle}
               >
                 <Icon name={paused ? 'play' : 'playPauseBtn'} />

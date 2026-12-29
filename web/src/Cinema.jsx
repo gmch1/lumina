@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useDeferredValue } from 'react'
-import { useSession, useEvent, useKey, tokenKey, json, post } from './api'
-import { hydrateLibrary } from './catalog'
+import { useSession, useEvent, useKey, tokenKey, json, post, publicLibrary } from './api'
+import { refreshLibrary } from './catalog'
 import { Library, shelves } from './Library'
 import { Shell, Console, useConsole } from './Shell'
 import { Dialog, Pin, Lightbox } from './Dialogs'
@@ -123,25 +123,38 @@ function Space({ token, initial, unlock, lock }) {
     return 5
   })
   const [offline, setOffline] = useState(false)
+  const installed = useRef(null)
   const reload = useEvent(async () => {
     pending.current?.abort()
     const c = (pending.current = new AbortController())
     const timeout = setTimeout(() => c.abort('timeout'), 30000)
     try {
-      const [config, raw] = await Promise.all([
+      const [config, response] = await Promise.all([
         json('/api/info', { signal: c.signal }),
-        api.request('/library', undefined, c.signal),
+        token
+          ? api.request('/library', undefined, c.signal).then((data) => ({ data }))
+          : publicLibrary(installed.current?.tag, c.signal),
       ])
       if (c.signal.aborted) return
       if (token && config.webPrivateEnabled === false) {
         lock()
         return
       }
+      const saved = token ? null : config.saved
+      let library = refreshLibrary(installed.current?.library, response.data, saved)
+      let tag = response.tag
+      if (!library && !token) {
+        const full = await publicLibrary(null, c.signal)
+        if (c.signal.aborted) return
+        library = refreshLibrary(null, full.data, saved)
+        tag = full.tag
+      }
+      if (!library) throw new Error('媒体库数据不完整，请重新刷新')
+      if (!token) installed.current = { tag, library }
       setOffline(false)
       setInfo(config)
       setActive(config.castActiveTitle || '')
       setError('')
-      const library = hydrateLibrary(raw, token ? null : config.saved)
       setLib(library)
       if (first.current) {
         first.current = false

@@ -368,12 +368,14 @@ public final class MainActivity extends Activity {
     private void loadLibrary(int token, Server current) {
         io.execute(() -> {
             try {
-                Runnable install = current.load();
+                var install = current.load();
                 runOnUiThread(() -> {
                     if (token != attempt || server != current || playback != null) return;
-                    install.run();
                     retryDelay = 2;
-                    render(windowMode());
+                    if (install==null) return;
+                    install.run();
+                    if (install.rebuild() || layout!=windowMode()) render(windowMode());
+                    else filter(false);
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> {
@@ -1074,6 +1076,11 @@ public final class MainActivity extends Activity {
     // Android 13+ uses the OnBackInvokedCallback registered in onCreate.
     @android.annotation.SuppressLint("GestureBackNavigation")
     @Override public void onBackPressed() { back(); }
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (server!=null && level>=TRIM_MEMORY_RUNNING_LOW) server.covers.trim();
+    }
+
     @Override protected void onStop() {
         started = false;
         stopDiscovery();

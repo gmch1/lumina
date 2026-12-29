@@ -133,7 +133,7 @@ final class RemoteWebServerTests: XCTestCase {
         XCTAssertEqual(group.nextUpEpisode?.id, ep3Ready.id, "nextUpEpisode must skip downloading/temp episodes")
     }
 
-    func testSnapshotInPlaceProgressPatchAdvancesVersionAndUpdatesContinueWatching() {
+    func testSnapshotInPlaceProgressPatchAdvancesVersionAndUpdatesContinueWatching() throws {
         let srcId = UUID()
         let src = MediaSource(id: srcId, name: "Movies", kind: .local, contentType: .movies, localPath: "/tmp")
         let itemId = UUID()
@@ -151,7 +151,24 @@ final class RemoteWebServerTests: XCTestCase {
         let now = Date()
         let snap2 = snap1.patchingProgress(itemId: itemId, position: 1200, duration: nil, isWatched: false, playedAt: now, newVersion: 11)
         XCTAssertNotNil(snap2)
+        let updated = try XCTUnwrap(snap2)
+        let changes = try XCTUnwrap(updated.changes(since: snap1.libraryETag))
+        let delta = RemoteWebServer.buildLibraryPayload(snap: updated, changes: changes)
+        let full = RemoteWebServer.buildLibraryPayload(snap: updated)
+        XCTAssertNil(delta["allItems"])
+        XCTAssertNil(delta["sources"])
+        XCTAssertEqual(delta["heroId"] as? String, itemId.uuidString)
+        XCTAssertEqual(delta["continueWatchingIds"] as? [String], [itemId.uuidString])
+        XCTAssertEqual(delta["progressItems"] as? NSArray, full["allItems"] as? NSArray)
         XCTAssertEqual(snap2?.dataVersion, 11)
+        XCTAssertEqual(snap2?.changes(since: snap1.libraryETag)?.first?.playbackPosition, 1200)
+        let rebuilt = RemoteWebServer.NormalLibrarySnapshot(dataVersion: 10, sources: [src], items: [item])
+        XCTAssertNotEqual(rebuilt.libraryETag, snap1.libraryETag)
+        XCTAssertNil(snap2?.changes(since: rebuilt.libraryETag))
+        XCTAssertNil(snap2?.changes(since: "invalid"))
+        XCTAssertEqual(updated.changes(since: " W/\(snap1.libraryETag) ")?.first?.id, itemId)
+        XCTAssertEqual(updated.changes(since: "\(rebuilt.libraryETag), W/\(snap1.libraryETag)")?.count, 1)
+        XCTAssertNil(snap1.changes(since: snap1.libraryETag))
         XCTAssertEqual(snap2?.continueWatchingItems.count, 1)
         XCTAssertEqual(snap2?.item(id: itemId)?.playbackPosition, 1200)
     }
@@ -221,6 +238,9 @@ final class RemoteWebServerTests: XCTestCase {
         )
         let secretMarker = "PRIVATE_LEAK_GUARD_\(UUID().uuidString.prefix(8))"
         let privSrcId = UUID()
+        let coverID = UUID()
+        let coverData = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let cover = try XCTUnwrap(privMgr.writeEncryptedThumbnail(coverData, itemId: coverID))
         privDB.saveSource(MediaSource(id: privSrcId, name: secretMarker, kind: .local, localPath: "/tmp/\(secretMarker)"))
         privDB.upsertScannedItems(sourceId: privSrcId, items: [
             MediaItem(
@@ -228,7 +248,7 @@ final class RemoteWebServerTests: XCTestCase {
                 fileSize: 1000, modifiedAt: Date(), title: secretMarker, secondaryTitle: nil, year: 2026,
                 mediaKind: .movie, seriesName: nil, seriesKey: nil, seasonNumber: nil, episodeNumber: nil,
                 qualityTags: [], duration: 100, width: 1920, height: 1080, videoCodec: "H.264", audioCodec: "AAC",
-                frameRate: 24, hdrType: nil, thumbnailPath: nil, probeStatus: .done,
+                frameRate: 24, hdrType: nil, thumbnailPath: cover, probeStatus: .done,
                 playbackPosition: 0, isWatched: false, lastPlayedAt: nil, addedAt: Date()
             )
         ])
@@ -330,6 +350,24 @@ final class RemoteWebServerTests: XCTestCase {
         let records = try XCTUnwrap(libraryJSON["allItems"] as? [[String: Any]])
         let record = try XCTUnwrap(records.first { ($0["title"] as? String) == secretMarker })
         let recordID = try XCTUnwrap(record["id"] as? String)
+        let coverBase = "http://127.0.0.1:\(testPort)/api/private/thumb/\(recordID)"
+        for suffix in ["?v=invalid", "?v", "?v=\(UUID().uuidString)", "?v=\(coverID.uuidString)&v=invalid"] {
+            var request = URLRequest(url: URL(string: coverBase + suffix)!)
+            request.setValue(token, forHTTPHeaderField: "X-Lumina-Private-Token")
+            let (_, response) = try await session.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 404)
+        }
+        var coverRequest = URLRequest(url: URL(string: coverBase + "?v=\(coverID.uuidString)")!)
+        coverRequest.setValue(token, forHTTPHeaderField: "X-Lumina-Private-Token")
+        let coverURL = URL(fileURLWithPath: cover)
+        let encrypted = try Data(contentsOf: coverURL)
+        try Data([0]).write(to: coverURL, options: .atomic)
+        let (_, corruptResponse) = try await session.data(for: coverRequest)
+        XCTAssertEqual((corruptResponse as? HTTPURLResponse)?.statusCode, 404)
+        try encrypted.write(to: coverURL, options: .atomic)
+        let (repaired, repairedResponse) = try await session.data(for: coverRequest)
+        XCTAssertEqual((repairedResponse as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(repaired, coverData)
         let fingerprint = try XCTUnwrap(record["fingerprint"] as? String)
         for action in ["progress", "watched", "reset-progress"] {
             var request = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/private/items/\(recordID)/\(action)")!)
@@ -490,6 +528,18 @@ final class RemoteWebServerTests: XCTestCase {
         let brokenHEVC = makeItem(fileName: "Broken.mp4", codec: "HEVC", audio: "AAC", needsFix: true)
         XCTAssertFalse(RemoteWebServer.isBrowserDirectPlayable(item: brokenHEVC, supportsHEVC: true))
         XCTAssertFalse(RemoteWebServer.isBrowserVideoRemuxable(item: brokenHEVC, supportsHEVC: true))
+    }
+
+    func testMediaEdgeReadsStayWithinClientRange() {
+        let size: Int64 = 8_000_000_000
+        XCTAssertNil(MediaEdgeRead.length(start: 0, end: 1, size: size))
+        XCTAssertNil(MediaEdgeRead.length(start: 42, end: 900, size: size))
+        XCTAssertEqual(MediaEdgeRead.length(start: 0, end: size-1, size: size), 256*1024)
+        XCTAssertEqual(MediaEdgeRead.length(start: 0, end: 63, size: 64), 64)
+        XCTAssertEqual(MediaEdgeRead.length(start: size-4096, end: size-1, size: size), 4096)
+        XCTAssertNil(MediaEdgeRead.length(start: size-4096, end: size-2, size: size))
+        XCTAssertNil(MediaEdgeRead.length(start: size-500000, end: size-1, size: size))
+        XCTAssertNil(MediaEdgeRead.length(start: -1, end: 0, size: size))
     }
 
     func testSMBReadWindowRampsUpAndBacksOff() {

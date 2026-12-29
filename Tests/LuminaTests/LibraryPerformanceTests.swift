@@ -339,9 +339,12 @@ final class LibraryPerformanceTests: XCTestCase {
         let first = item.webThumbnailURL(privateToken: nil)
         XCTAssertTrue(first.contains("?v="))
         XCTAssertFalse(first.contains("sensitive"))
-        item.thumbnailPath = "/sensitive/\(UUID().uuidString).enc"
+        let replacement = UUID()
+        item.thumbnailPath = "/sensitive/\(replacement.uuidString).enc"
         XCTAssertNotEqual(first, item.webThumbnailURL(privateToken: nil))
-        XCTAssertTrue(item.webThumbnailURL(privateToken: "abc").contains("?pt=abc&v="))
+        XCTAssertEqual(item.webThumbnailVersion, replacement)
+        XCTAssertEqual(item.webThumbnailURL(privateToken: "abc"),
+                       "/api/private/thumb/\(item.id.uuidString)?pt=abc&v=\(replacement.uuidString)")
     }
 
     func testOldHeadlessCompletionCannotEndReplacementProbe() {

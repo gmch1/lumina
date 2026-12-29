@@ -3,26 +3,53 @@ import { buildFolderListing } from './catalog'
 import MediaGrid from './MediaGrid'
 import Windowed from './Windowed'
 
+// Use one observer across shelves. Native lazy-loading alone can fetch several
+// screens of overscan, especially for horizontal lists inside a virtual grid.
+let coverObserver
+function observeCover(img) {
+  if (!img) return
+  if (!('IntersectionObserver' in window)) {
+    img.src = img.dataset.cover
+    return
+  }
+  coverObserver ??= new IntersectionObserver(
+    (entries) => {
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting || !target.isConnected) continue
+        coverObserver.unobserve(target)
+        target.src = target.dataset.cover
+      }
+    },
+    { rootMargin: '240px 180px', scrollMargin: '120px 180px' },
+  )
+  coverObserver.observe(img)
+  return () => {
+    coverObserver.unobserve(img)
+    img.removeAttribute('src')
+  }
+}
+
+function hideFailedCover(e) {
+  e.currentTarget.style.display = 'none'
+}
+
 function Cover({ url }) {
-  const ready = (e) => e.currentTarget.parentNode.classList.add('img-ready')
   return (
     url && (
       <img
-        loading="lazy"
+        key={url}
+        ref={observeCover}
+        data-cover={url}
         decoding="async"
         alt=""
-        src={url}
-        onLoad={(e) => {
-          e.currentTarget.classList.add('loaded')
-          ready(e)
-        }}
-        onError={ready}
+        onLoad={(e) => e.currentTarget.classList.add('loaded')}
+        onError={hideFailedCover}
       />
     )
   )
 }
 
-function Card({ entry, kind, actions, toggle, selected }) {
+const Card = memo(function Card({ entry, kind, actions, toggle, selected }) {
   const folder = kind === 'folders' ? entry : null
   const series = kind === 'series'
   const item = folder?.singleItem || entry
@@ -55,7 +82,7 @@ function Card({ entry, kind, actions, toggle, selected }) {
       }}
     >
       {folder && <div className="folder-tab-edge" />}
-      <div className={'card-thumb' + (url ? '' : ' img-ready')}>
+      <div className="card-thumb">
         <svg
           className="cover-placeholder"
           aria-hidden="true"
@@ -67,7 +94,7 @@ function Card({ entry, kind, actions, toggle, selected }) {
           <rect x="2" y="4" width="20" height="16" rx="3" />
           {item.mediaKind === 'photo' ? <path d="m3 17 6-6 4 4 3-3 6 6M16 8h2" /> : <path d="M10 9v6l5-3z" />}
         </svg>
-        <Cover key={url} url={url} />
+        <Cover url={url} />
         <div className="card-vignette" />
         <div className="card-top">
           <div className="chips">
@@ -127,8 +154,8 @@ function Card({ entry, kind, actions, toggle, selected }) {
       <div className="card-sub">{subtitle}</div>
     </div>
   )
-}
-function SourceCard({ source: s, open }) {
+})
+const SourceCard = memo(function SourceCard({ source: s, open }) {
   return (
     <div
       className="lib-card"
@@ -157,7 +184,7 @@ function SourceCard({ source: s, open }) {
       </div>
     </div>
   )
-}
+})
 function ResumeBanner({ item, actions }) {
   const remaining = Math.ceil((item.duration - item.playbackPosition) / 60)
   return (
@@ -167,9 +194,9 @@ function ResumeBanner({ item, actions }) {
           key={item.thumbUrl}
           src={item.thumbUrl}
           alt=""
-          onError={(e) => {
-            e.currentTarget.hidden = true
-          }}
+          fetchPriority="high"
+          decoding="async"
+          onError={hideFailedCover}
         />
       )}
       <div className="resume-info">
@@ -419,7 +446,15 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
       return (
         <>
           <div className="hero" style={{ height: 290 }}>
-            {show.thumbUrl && <img src={show.thumbUrl} alt="" />}
+            {show.thumbUrl && (
+              <img
+                key={show.thumbUrl}
+                src={show.thumbUrl}
+                decoding="async"
+                alt=""
+                onError={hideFailedCover}
+              />
+            )}
             <div className="hero-grad" />
             <div className="hero-body">
               <div className="badges">

@@ -26,6 +26,7 @@ enum PhotoLightboxDecoder {
 /// Full-bleed Apple Photos style lightbox for Home Photos (local or user-space SMB).
 struct PhotoLightboxView: View {
     @EnvironmentObject private var library: LibraryManager
+    @ObservedObject private var vault = PrivateSpaceManager.shared
 
     let photos: [MediaItem]
     @State var currentIndex: Int
@@ -279,8 +280,20 @@ struct PhotoLightboxView: View {
             isDraggingPan = false
             await loadCurrentPhoto()
         }
+        .onChange(of: vault.isUnlocked) { _, unlocked in
+            if !unlocked && library.isPrivateMode {
+                fullImage = nil
+                isLoading = false
+            }
+        }
+        .onChange(of: library.isPrivateMode) { _, _ in
+            fullImage = nil
+            isLoading = false
+        }
         .onAppear { installKeyMonitor() }
         .onDisappear {
+            fullImage = nil
+            isLoading = false
             if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
             keyMonitor = nil
         }
@@ -312,22 +325,27 @@ struct PhotoLightboxView: View {
         )
     }
 
-    private func loadCurrentPhoto() async {
+    @MainActor private func loadCurrentPhoto() async {
+        fullImage = nil
+        isLoading = false
         guard let item = currentItem, let src = library.source(for: item) else { return }
-        isLoading = true
-        if let thumbPath = item.thumbnailPath, !thumbPath.isEmpty {
-            if thumbPath.hasSuffix(".enc") {
-                fullImage = PrivateSpaceManager.shared.loadDecryptedThumbnail(at: thumbPath)
-            } else {
-                fullImage = ThumbnailMemoryCache.shared.image(for: thumbPath) ?? NSImage(contentsOfFile: thumbPath)
-            }
-        } else {
-            fullImage = nil
-        }
         let targetId = item.id
         let access = library.remoteAccess(for: src)
         let isPriv = library.isPrivateMode
-
+        let generation = isPriv ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
+        guard !isPriv || generation != nil else { return }
+        isLoading = true
+        @MainActor func stillCurrent() -> Bool {
+            // A superseded task must not clear a newer photo.
+            guard !Task.isCancelled, currentItem?.id == targetId else { return false }
+            let valid = generation.map { PrivateSpaceManager.shared.isSessionValid(generation: $0) } ?? !isPriv
+            guard valid, library.isPrivateMode == isPriv else {
+                fullImage = nil
+                isLoading = false
+                return false
+            }
+            return true
+        }
         let worker = Task.detached(priority: .userInitiated) { () -> NSImage? in
             if Task.isCancelled { return nil }
             guard let data = PhotoProbeService.loadFullPhotoData(item: item, access: access, isPrivate: isPriv) else {
@@ -336,13 +354,19 @@ struct PhotoLightboxView: View {
             if Task.isCancelled { return nil }
             return PhotoLightboxDecoder.decodeDownsampledImage(from: data, maxPixelSize: 3840)
         }
-        let loaded = await withTaskCancellationHandler {
-            await worker.value
+        let loaded: NSImage? = await withTaskCancellationHandler {
+            // Do not queue the original photo behind the thumbnail wall.
+            if let path = item.thumbnailPath, !path.isEmpty {
+                let thumbnail = await ThumbnailMemoryCache.load(path: path, generation: generation)
+                guard stillCurrent() else { worker.cancel(); return nil }
+                fullImage = thumbnail
+            }
+            return await worker.value
         } onCancel: {
             worker.cancel()
         }
 
-        guard !Task.isCancelled, currentItem?.id == targetId else { return }
+        guard stillCurrent() else { return }
         if let loaded {
             fullImage = loaded
         }

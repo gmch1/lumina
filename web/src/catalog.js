@@ -22,11 +22,7 @@ export function hydrateLibrary(raw, saved) {
     ...raw,
     favorites: resolveList(saved?.favorites),
     later: resolveList(saved?.later),
-    upcoming: series
-      .filter((s) => s.followUpId)
-      .sort((a, b) => b.followUpDate - a.followUpDate)
-      .map((s) => byId.get(s.followUpId))
-      .filter(Boolean),
+    upcoming: upcoming(series, byId),
     sources: raw.sources || [],
     allItems,
     byId,
@@ -38,6 +34,74 @@ export function hydrateLibrary(raw, saved) {
     homeMedia: resolveList(raw.homeMediaIds, raw.homeMedia),
     series,
   }
+}
+
+function upcoming(series, byId) {
+  return series
+    .filter((s) => s.followUpId)
+    .sort((a, b) => b.followUpDate - a.followUpDate)
+    .map((s) => byId.get(s.followUpId))
+    .filter(Boolean)
+}
+
+// Keep unchanged items, series and folder indexes referentially stable.
+export function refreshLibrary(previous, data, saved) {
+  if (data && !Object.hasOwn(data, 'progressItems')) return hydrateLibrary(data, saved)
+  if (!previous) return null
+  let library = previous
+  if (data) {
+    if (
+      !Array.isArray(data.progressItems) ||
+      !data.progressItems.length ||
+      data.progressItems.some((item) => !item?.id) ||
+      !Array.isArray(data.series) ||
+      !Array.isArray(data.continueWatchingIds) ||
+      data.continueWatchingIds.some((id) => !previous.byId.has(id))
+    )
+      return null
+    const updates = new Map(data.progressItems.map((item) => [item.id, item]))
+    const byId = new Map(previous.byId)
+    const sources = new Set()
+    for (const [id, item] of updates) {
+      const old = byId.get(id)
+      if (!old || old.fingerprint !== item.fingerprint || old.sourceId !== item.sourceId) return null
+      byId.set(id, item)
+      sources.add(item.sourceId)
+    }
+    const replace = (list) => list.map((item) => updates.get(item.id) || item)
+    const bySource = new Map(previous.bySource)
+    for (const id of sources) bySource.set(id, replace(bySource.get(id)))
+    const changed = new Map()
+    for (const show of data.series) {
+      if (!show?.id || !Array.isArray(show.episodeIds) || !show.episodeIds.length) return null
+      const episodes = show.episodeIds.map((id) => byId.get(id))
+      if (episodes.some((ep) => !ep || ep.seriesKey !== show.id)) return null
+      changed.set(show.id, { ...show, episodes })
+    }
+    const series = changed.size ? previous.series.map((s) => changed.get(s.id) || s) : previous.series
+    library = {
+      ...previous,
+      byId,
+      bySource,
+      series,
+      allItems: replace(previous.allItems),
+      movies: replace(previous.movies),
+      homeMedia: replace(previous.homeMedia),
+      recentlyAdded: replace(previous.recentlyAdded),
+      heroId: data.heroId,
+      hero: byId.get(data.heroId) || null,
+      continueWatchingIds: data.continueWatchingIds,
+      continueWatching: data.continueWatchingIds.map((id) => byId.get(id)).filter(Boolean),
+      upcoming: changed.size ? upcoming(series, byId) : replace(previous.upcoming),
+    }
+  }
+  // Saved lists come from /info and can change even on a 304.
+  for (const key of ['favorites', 'later']) {
+    const list = (saved?.[key] || []).map((id) => library.byId.get(id)).filter(Boolean)
+    if (list.length !== library[key].length || list.some((item, i) => item !== library[key][i]))
+      library = { ...library, [key]: list }
+  }
+  return library
 }
 
 const comparePaths = new Intl.Collator(undefined, { numeric: true }).compare

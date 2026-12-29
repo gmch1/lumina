@@ -235,6 +235,18 @@ enum GzipCompressor {
     }
 }
 
+/// Send the same path to the same serial queue. The second reader rechecks
+/// the cache after the first finishes, without blocking unrelated UI work.
+enum ThumbnailWork {
+    private static let lanes = (0..<4).map {
+        DispatchQueue(label: "com.lumina.cover.\($0)", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    }
+
+    static func enqueue(path: String, work: @escaping @Sendable () -> Void) {
+        lanes[Int(path.hashValue.magnitude % UInt(lanes.count))].async(execute: work)
+    }
+}
+
 /// Bounded in-memory JPEG byte + ETag cache for `/api/thumb/:id` so LAN browsers & phones load
 /// poster walls at 0ms RAM speed with zero SSD reads and zero repeated Private Space AES-GCM decryptions.
 final class WebThumbnailByteCache: @unchecked Sendable {
@@ -262,6 +274,12 @@ final class WebThumbnailByteCache: @unchecked Sendable {
     }
 
     func store(_ data: Data, forPath path: String, isPrivate: Bool) -> Entry {
+        let entry = Self.makeEntry(data)
+        store(entry, forPath: path, isPrivate: isPrivate)
+        return entry
+    }
+
+    static func makeEntry(_ data: Data) -> Entry {
         var hash: UInt64 = 14695981039346656037
         data.withUnsafeBytes { raw in
             for b in raw {
@@ -270,9 +288,11 @@ final class WebThumbnailByteCache: @unchecked Sendable {
             }
         }
         let etag = "\"t-\(String(hash, radix: 16))-\(data.count)\""
-        let entry = Entry(data: data, etag: etag)
-        (isPrivate ? privateCache : normalCache).setObject(entry, forKey: path as NSString, cost: max(1, data.count))
-        return entry
+        return Entry(data: data, etag: etag)
+    }
+
+    func store(_ entry: Entry, forPath path: String, isPrivate: Bool) {
+        (isPrivate ? privateCache : normalCache).setObject(entry, forKey: path as NSString, cost: max(1, entry.data.count))
     }
 
     func remove(forPath path: String, isPrivate: Bool) {

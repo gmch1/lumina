@@ -1,6 +1,8 @@
 import { useState, useRef, useEffect } from 'react'
 import { fmtTime } from './catalog'
 
+const previewBudget = 8 * 1024 * 1024
+
 export default function Timeline({ api, item, time, duration, buffered, seek, keep }) {
   const [hover, point] = useState(null),
     [src, setSrc] = useState(''),
@@ -11,9 +13,11 @@ export default function Timeline({ api, item, time, duration, buffered, seek, ke
   // A player owns its entire preview cache. Never retain private object URLs
   // across a title change, logout, or player close.
   const cache = useRef(new Map())
+  const bytes = useRef(0)
   useEffect(
     () => () => {
-      for (const url of cache.current.values()) URL.revokeObjectURL(url)
+      for (const { url } of cache.current.values()) URL.revokeObjectURL(url)
+      bytes.current = 0
       cache.current.clear()
     },
     [],
@@ -26,10 +30,10 @@ export default function Timeline({ api, item, time, duration, buffered, seek, ke
     }
     const urls = cache.current
     if (urls.has(bucket)) {
-      const url = urls.get(bucket)
+      const entry = urls.get(bucket)
       urls.delete(bucket)
-      urls.set(bucket, url)
-      setSrc(url)
+      urls.set(bucket, entry)
+      setSrc(entry.url)
       setLoaded(true)
       return
     }
@@ -45,13 +49,25 @@ export default function Timeline({ api, item, time, duration, buffered, seek, ke
           if (!c.signal.aborted) setLoaded(true)
           return
         }
+        if (Number(res.headers.get('content-length')) > previewBudget) {
+          await res.body?.cancel()
+          if (!c.signal.aborted) setLoaded(true)
+          return
+        }
         const blob = await res.blob()
         if (c.signal.aborted) return
+        if (blob.size > previewBudget) {
+          setLoaded(true)
+          return
+        }
         const url = URL.createObjectURL(blob)
-        urls.set(bucket, url)
-        if (urls.size > 120) {
+        urls.set(bucket, { url, size: blob.size })
+        bytes.current += blob.size
+        while (urls.size > 120 || bytes.current > previewBudget) {
           const oldest = urls.keys().next().value
-          URL.revokeObjectURL(urls.get(oldest))
+          const entry = urls.get(oldest)
+          bytes.current -= entry.size
+          URL.revokeObjectURL(entry.url)
           urls.delete(oldest)
         }
         setSrc(url)
@@ -105,7 +121,7 @@ export default function Timeline({ api, item, time, duration, buffered, seek, ke
       onPointerUp={(e) => {
         if (dragging.current && duration) {
           const target = move(e)
-          seek(target, true, cache.current.get(Math.floor(target / step) * step))
+          seek(target, true, cache.current.get(Math.floor(target / step) * step)?.url)
         }
         end()
       }}
@@ -130,6 +146,15 @@ export default function Timeline({ api, item, time, duration, buffered, seek, ke
               alt=""
               className={loaded ? 'loaded' : ''}
               onLoad={() => setLoaded(true)}
+              onError={() => {
+                const entry = cache.current.get(bucket)
+                if (!entry || entry.url !== src) return
+                bytes.current -= entry.size
+                URL.revokeObjectURL(src)
+                cache.current.delete(bucket)
+                setSrc('')
+                setLoaded(true)
+              }}
             />
           )}
           <div className="seekbar-preview-time">

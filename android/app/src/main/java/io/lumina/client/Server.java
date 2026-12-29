@@ -1,8 +1,5 @@
 package io.lumina.client;
 
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
-import android.util.LruCache;
 import android.widget.ImageView;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -13,6 +10,7 @@ import java.net.Proxy;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.regex.Pattern;
+import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.*;
 
 final class Server {
@@ -36,11 +34,7 @@ final class Server {
             "(?:http://)?(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})(?::(\\d{1,5}))?/?");
     private static final Pattern ID = Pattern.compile("[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}");
     private final ExecutorService writes = Executors.newSingleThreadExecutor();
-    private final ThreadPoolExecutor images = new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(64), new ThreadPoolExecutor.DiscardOldestPolicy());
-    private final LruCache<String, Bitmap> cache = new LruCache<>(16 * 1024 * 1024) {
-        protected int sizeOf(String key, Bitmap image) { return image.getByteCount(); }
-    };
+    final CoverLoader covers = new CoverLoader(this);
 
     Server(String address) { this(address, null); }
 
@@ -96,7 +90,7 @@ final class Server {
         var client = path.startsWith("sources") ? http.newBuilder().readTimeout(5, TimeUnit.MINUTES).build() : http;
         try (Response res = client.newCall(request.build()).execute()) {
             var body = res.body();
-            long limit = path.equals("library") ? 32L << 20 : 512L << 10;
+            long limit = 512L << 10;
             if (body == null || body.contentLength() > limit || body.source().request(limit + 1))
                 throw new IOException("服务器响应过大");
             String text = body.string();
@@ -113,12 +107,13 @@ final class Server {
     }
 
     static final class Film {
-        final String id, title, kind, fingerprint, source, sourceId, details, cardInfo, thumb, keywords;
+        final String id, title, kind, fingerprint, source, sourceId, cardInfo, thumb, coverKey, keywords;
         final boolean downloading, needsFix, photo;
         final String seriesName, seriesKey;
         final int season, episodeNumber;
         List<Film> episodes = Collections.emptyList();
         final long size;
+        String details;
         long duration, position;
         java.io.File local;
         boolean watched, favorite, later;
@@ -150,7 +145,13 @@ final class Server {
             watched = obj.optBoolean("isWatched");
             downloading = obj.optBoolean("isDownloading");
             needsFix = obj.optBoolean("needsTimelineFix");
-            thumb = obj.optBoolean("hasThumbnail") ? "thumb/" + id : "";
+            // Only accept the version UUID. Never use a server-supplied URL or token as a cache key.
+            String url=obj.optString("thumbUrl");
+            int start=url.lastIndexOf("v=");
+            String version=start<0 ? "" : url.substring(start+2);
+            if (!ID.matcher(version).matches()) version="";
+            thumb = obj.optBoolean("hasThumbnail") ? "thumb/"+id+(version.isEmpty()?"":"?v="+version) : "";
+            coverKey = thumb.isEmpty() ? "" : id+"/"+fingerprint+"/"+version;
         }
     }
 
@@ -161,29 +162,111 @@ final class Server {
     final List<Film> films = new ArrayList<>();
     final List<Film> resume = new ArrayList<>();
 
-    Runnable load() throws IOException, JSONException {
+    // Publish the validator only when the UI accepts this exact result. A cancelled
+    // request must never advance the version of the displayed library.
+    private static final class Index {
+        final String tag, settings, lists;
+        final Map<String,Film> items;
+        Index(String tag, Map<String,Film> items, String settings, String lists) {
+            this.tag=tag;
+            this.items=items;
+            this.settings=settings;
+            this.lists=lists;
+        }
+    }
+    private final AtomicReference<Index> installed=new AtomicReference<>();
+
+    // The keys in saved and scanWarnings are unordered, but list order matters.
+    private static String dictionaryKey(JSONObject data) {
+        if (data==null) return "{}";
+        Map<String,Object> fields=new TreeMap<>();
+        for (var keys=data.keys(); keys.hasNext();) {
+            String key=keys.next();
+            fields.put(key,data.opt(key));
+        }
+        return new JSONObject(fields).toString();
+    }
+
+    static final class Update implements Runnable {
+        private final Runnable apply;
+        private final boolean rebuild;
+        Update(Runnable apply, boolean rebuild) {
+            this.apply=apply;
+            this.rebuild=rebuild;
+        }
+        boolean rebuild() { return rebuild; }
+        public void run() { apply.run(); }
+    }
+
+    Update load() throws IOException, JSONException {
         var info = privateSpace ? null : request("info", null);
         if (info != null && !"Lumina".equals(info.getString("name"))) throw new IOException("这不是 Lumina 服务");
-        List<Film> films = new ArrayList<>(), resume = new ArrayList<>();
-        var library = request("library", null);
-        JSONArray all = library.getJSONArray("allItems");
-        Map<String,Film> byId = new LinkedHashMap<>();
-        for (int i = 0; i < all.length(); i++) {
-            var obj = all.getJSONObject(i);
-            Film item = new Film(obj);
-            byId.put(item.id, item);
-        }
-        var saved = info == null ? null : info.optJSONObject("saved");
-        if (saved != null) for (String key : Arrays.asList("favorites","later")) {
-            var ids = saved.optJSONArray(key);
-            if (ids == null) continue;
-            for (int i=0;i<ids.length();i++) {
-                var film = byId.get(ids.optString(i));
-                if (film == null) continue;
-                if (key.equals("favorites")) { film.favorite=true; film.favoriteRank=i; }
-                else { film.later=true; film.laterRank=i; }
+        var base = installed.get();
+        LibraryResponse library=null;
+        String tag=null;
+        var req = new Request.Builder().url(api + (base==null ? "library" : "library?delta=1"));
+        if (base!=null) req.header("If-None-Match",base.tag);
+        try (var res=http.newCall(req.build()).execute()) {
+            if (res.code()!=304 || base==null) {
+                if (!res.isSuccessful() || res.body()==null) throw new IOException("读取媒体库失败（HTTP "+res.code()+"）");
+                library=LibraryResponse.read(res.body());
+                tag=res.header("ETag");
+                if (privateSpace || tag==null || !tag.startsWith("\"lib-v8-")) tag=null;
             }
         }
+        if (library!=null && library.delta) {
+            if (base==null) throw new IOException("缺少完整媒体库");
+            for (Film change:library.items.values()) {
+                var old=base.items.get(change.id);
+                if (old==null || !old.fingerprint.equals(change.fingerprint) || !old.sourceId.equals(change.sourceId)) {
+                    try (var res=readCall("library").execute()) {
+                        if (!res.isSuccessful() || res.body()==null) throw new IOException("无法刷新媒体库");
+                        library=LibraryResponse.read(res.body());
+                        if (library.delta) throw new IOException("缺少完整媒体库");
+                        tag=null;
+                    }
+                    break;
+                }
+            }
+        }
+        var saved = info==null ? null : info.optJSONObject("saved");
+        String settings = info==null ? "" : Arrays.asList(info.optString("hostName"),info.optBoolean("castEnabled"),
+                info.optBoolean("webPrivateEnabled"),dictionaryKey(info.optJSONObject("scanWarnings"))).toString();
+        String lists = dictionaryKey(saved);
+        if (library==null || library.delta) {
+            boolean rebuild=!settings.equals(base.settings);
+            boolean savedChanged=!lists.equals(base.lists);
+            if (!rebuild && !savedChanged && library==null) return null;
+            var patch=library;
+            String nextTag=patch==null ? base.tag : tag;
+            return new Update(() -> {
+                if (installed.get()!=base) return;
+                installInfo(info);
+                if (savedChanged) {
+                    for (var film:films) {
+                        film.favorite=film.later=false;
+                        film.favoriteRank=film.laterRank=Integer.MAX_VALUE;
+                    }
+                    applySaved(saved,base.items);
+                }
+                if (patch!=null) {
+                    for (Film change:patch.items.values()) {
+                        var film=base.items.get(change.id);
+                        film.position=change.position;
+                        film.watched=change.watched;
+                        film.lastPlayed=change.lastPlayed;
+                        film.duration=change.duration;
+                        film.details=change.details;
+                        resume.remove(film);
+                        if (film.position>0 && !film.photo) resume.add(film);
+                    }
+                    sortResume(resume,patch.continuing);
+                }
+                installed.compareAndSet(base,nextTag==null ? null : new Index(nextTag,base.items,settings,lists));
+            },rebuild);
+        }
+        var byId=library.items;
+        applySaved(saved,byId);
         // Keep editions on different shares separate, even when their show IDs match.
         Map<String,List<Film>> shows = new HashMap<>();
         for (Film film : byId.values()) {
@@ -195,34 +278,54 @@ final class Server {
                     .thenComparingInt(f->f.episodeNumber).thenComparing(f->f.title));
             for (Film ep : episodes) ep.episodes = episodes;
         }
-        JSONArray recent = library.optJSONArray("recentlyAddedIds");
-        if (recent != null) for (int i = 0; i < recent.length(); i++) {
-            Film item = byId.remove(recent.optString(i));
-            if (item != null) films.add(item);
+        List<Film> films = new ArrayList<>(), resume = new ArrayList<>();
+        Set<String> recent = new LinkedHashSet<>(library.recent);
+        for (String id:recent) {
+            var film=byId.get(id);
+            if (film!=null) films.add(film);
         }
-        films.addAll(byId.values());
-        JSONArray progress = library.optJSONArray("continueWatchingIds");
+        for (var film:byId.values()) if (!recent.contains(film.id)) films.add(film);
         for (Film item : films) if (!item.photo && item.position > 0) resume.add(item);
-        if (progress != null) {
-            Map<String,Integer> rank = new HashMap<>();
-            for (int i = 0; i < progress.length(); i++) rank.put(progress.optString(i), i);
-            resume.sort(Comparator.comparingInt(f -> rank.getOrDefault(f.id, Integer.MAX_VALUE)));
-        }
-        JSONArray sourceList = library.optJSONArray("sources");
-        return () -> {
-            if (info != null) {
-                name = info.optString("hostName","Mac");
-                scanWarnings = info.optJSONObject("scanWarnings");
-                canCast = info.optBoolean("castEnabled");
-                canUnlock = info.optBoolean("webPrivateEnabled");
-            }
-            sources = sourceList == null ? new JSONArray() : sourceList;
+        sortResume(resume,library.continuing);
+        var sourceList=library.sources;
+        var next=tag==null ? null : new Index(tag,byId,settings,lists);
+        return new Update(() -> {
+            installInfo(info);
+            sources=sourceList;
             this.films.clear();
             this.films.addAll(films);
             this.resume.clear();
             this.resume.addAll(resume);
-            cache.evictAll();
-        };
+            covers.retain(byId);
+            installed.compareAndSet(base,next);
+        },true);
+    }
+
+    private void installInfo(JSONObject info) {
+        if (info==null) return;
+        name=info.optString("hostName","Mac");
+        scanWarnings=info.optJSONObject("scanWarnings");
+        canCast=info.optBoolean("castEnabled");
+        canUnlock=info.optBoolean("webPrivateEnabled");
+    }
+
+    private static void sortResume(List<Film> resume,List<String> ids) {
+        Map<String,Integer> rank=new HashMap<>();
+        for (int i=0;i<ids.size();i++) rank.put(ids.get(i),i);
+        resume.sort(Comparator.comparingInt(f -> rank.getOrDefault(f.id,Integer.MAX_VALUE)));
+    }
+
+    private static void applySaved(JSONObject saved, Map<String,Film> byId) {
+        if (saved != null) for (String key : Arrays.asList("favorites","later")) {
+            var ids = saved.optJSONArray(key);
+            if (ids == null) continue;
+            for (int i=0;i<ids.length();i++) {
+                var film = byId.get(ids.optString(i));
+                if (film == null) continue;
+                if (key.equals("favorites")) { film.favorite=true; film.favoriteRank=i; }
+                else { film.later=true; film.laterRank=i; }
+            }
+        }
     }
 
     byte[] bytes(String path, int limit) throws IOException {
@@ -273,6 +376,7 @@ final class Server {
                     return;
                 } catch (Exception e) {
                     if (privateSpace || closed || attempt >= 2 || !(e instanceof IOException) || e instanceof Failure) {
+                        installed.set(null); // Local optimistic progress no longer matches the server.
                         if (!revoked) failure.run();
                         return;
                     }
@@ -283,45 +387,7 @@ final class Server {
         });
     }
 
-    private static final class CoverRequest {
-        volatile boolean cancelled;
-    }
-
-    void cover(Film item, ImageView view) {
-        if (view.getTag() instanceof CoverRequest previous) previous.cancelled = true;
-        CoverRequest request = new CoverRequest();
-        view.setTag(request);
-        Bitmap cached = cache.get(item.id);
-        if (cached != null) {
-            view.setImageBitmap(cached);
-            return;
-        }
-        view.setImageResource(R.drawable.placeholder);
-        if (item.thumb.isEmpty() || closed) return;
-        images.execute(() -> {
-            if (closed || request.cancelled) return;
-            Bitmap existing = cache.get(item.id);
-            if (existing != null) {
-                view.post(() -> { if (!closed && !request.cancelled) view.setImageBitmap(existing); });
-                return;
-            }
-            try {
-                byte[] data = bytes(item.thumb, 4 << 20);
-                if (closed || request.cancelled) return;
-                var options = new BitmapFactory.Options();
-                options.inJustDecodeBounds = true;
-                BitmapFactory.decodeByteArray(data, 0, data.length, options);
-                options.inJustDecodeBounds = false;
-                options.inSampleSize = 1;
-                while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize > 800)
-                    options.inSampleSize *= 2;
-                Bitmap image = BitmapFactory.decodeByteArray(data, 0, data.length, options);
-                if (image == null || images.isShutdown()) return;
-                cache.put(item.id, image);
-                view.post(() -> { if (!closed && !request.cancelled) view.setImageBitmap(image); });
-            } catch (IOException | OutOfMemoryError ignored) { /* Keep the placeholder. */ }
-        });
-    }
+    void cover(Film item, ImageView view) { covers.bind(item,view); }
 
     private void cancelNonWriteCalls() {
         for (Call c : http.dispatcher().queuedCalls()) {
@@ -338,8 +404,7 @@ final class Server {
         if (closed) return;
         closed = true;
         expired = null;
-        images.shutdownNow();
-        cache.evictAll();
+        covers.close();
         cancelNonWriteCalls();
         if (!privateSpace) writes.execute(() -> http.connectionPool().evictAll());
         writes.shutdown();
