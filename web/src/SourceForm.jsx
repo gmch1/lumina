@@ -47,7 +47,10 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
     allowInsecureTLS: !!src?.allowInsecureTLS,
     contentType: src?.contentType || 'mixed',
   })
-  const update = (fields) => set((old) => ({ ...old, ...fields }))
+  const update = (fields) => {
+    setError('')
+    set((old) => ({ ...old, ...fields }))
+  }
   const needsShare = ['smb', 'nfs'].includes(form.kind)
   function parseInput(e) {
     const field = e.target
@@ -97,7 +100,22 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
       port < 1 ||
       port > 65535
     ) {
-      setError('请检查主机、共享路径和端口')
+      const missing =
+        !form.host.trim() || form.host.includes('://')
+          ? 'asHost'
+          : needsShare && !form.shareOrExport.trim()
+            ? 'asShare'
+            : 'asPort'
+      setError(
+        missing === 'asHost'
+          ? '请输入 NAS 的 IP 地址或主机名'
+          : missing === 'asShare'
+            ? form.kind === 'nfs'
+              ? '请输入 NFS 导出路径'
+              : '请输入共享文件夹名称'
+            : '请输入 1 到 65535 之间的端口号',
+      )
+      document.getElementById(missing)?.focus()
       return
     }
     setBusy(true)
@@ -169,12 +187,23 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
           ))}
         </div>
         <div className="as-scroll">
+          <p className="source-hint">
+            {
+              {
+                smb: '适用于 Windows 共享、群晖等 NAS。例：smb://nas/电影',
+                webdav: '粘贴 NAS 提供的 WebDAV 服务地址。',
+                nfs: '请先在 NAS 上允许这台 Mac 访问 NFS 导出目录。',
+                ftps: '加密 FTP。通常使用端口 21 或 990。',
+                ftp: 'FTP 明文传输账号密码，请仅在可信网络中使用。',
+              }[form.kind]
+            }
+          </p>
           <div className="as-section">
             <input
               id="asQuickUrl"
               className="as-input"
               autoComplete="off"
-              placeholder="快速粘贴地址，例如 smb://nas/media"
+              placeholder="粘贴完整地址，自动填写下方信息"
               onChange={parseInput}
               onBlur={parseInput}
               onKeyDown={(e) => {

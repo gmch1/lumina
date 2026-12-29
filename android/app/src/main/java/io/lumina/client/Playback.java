@@ -384,7 +384,7 @@ final class Playback extends Dialog implements Player.Listener {
         if (!film.episodes.isEmpty()) {
             options.addView(host.ui.button("选集",false,()->{
                 dialog.dismiss();
-                Episodes.show(host,film,this::switchTo);
+                Episodes.show(host,film,film,this::switchTo);
             }),FULL,WRAP);
             var auto = new CheckBox(host);
             auto.setText("自动连播下一集");

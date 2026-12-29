@@ -146,7 +146,7 @@ export function Lightbox({ lib, api, route, photo, setPhoto, modal, actions, toa
   )
 }
 
-function Menu({ anchor, close, id, children }) {
+function Menu({ anchor, close, id, children, title }) {
   const node = useRef()
   useLayoutEffect(() => {
     const el = node.current
@@ -155,17 +155,29 @@ function Menu({ anchor, close, id, children }) {
       anchor.bottom + el.offsetHeight + 8 > innerHeight
         ? Math.max(8, anchor.top - el.offsetHeight - 6)
         : anchor.bottom + 6
-    Object.assign(el.style, { top: top + 'px', left: left + 'px' })
+    el.style.setProperty('--menu-top', top + 'px')
+    el.style.setProperty('--menu-left', left + 'px')
     function outside(e) {
-      if (!el.contains(e.target)) close()
+      if (!el.contains(e.target) && !e.target.closest('.menu-scrim')) close()
     }
     document.addEventListener('pointerdown', outside)
     return () => document.removeEventListener('pointerdown', outside)
   }, [anchor, close])
   return (
-    <div id={id} ref={node} className="card-menu open">
-      {children}
-    </div>
+    <>
+      <div
+        className="menu-scrim"
+        aria-hidden="true"
+        onClick={(e) => {
+          e.stopPropagation()
+          close()
+        }}
+      />
+      <div id={id} ref={node} className="card-menu open">
+        {title && <strong className="menu-title">{title}</strong>}
+        {children}
+      </div>
+    </>
   )
 }
 
@@ -227,7 +239,7 @@ export function Dialog(props) {
   if (type === 'source') {
     const path = '/sources/' + item.id
     return (
-      <Menu {...{ anchor, close }} id="sourceMenu">
+      <Menu {...{ anchor, close }} id="sourceMenu" title={item.name}>
         {item.kindRaw !== 'local' &&
           button('smEditBtn', '编辑媒体库…', () => open({ type: 'sourceForm', item }))}
         {button('smRenameBtn', '快速重命名', () => {
@@ -256,7 +268,7 @@ export function Dialog(props) {
   }
   if (type === 'folder')
     return (
-      <Menu {...{ anchor, close }} id="folderMenu">
+      <Menu {...{ anchor, close }} id="folderMenu" title={item.name}>
         {button('fmOpenBtn', '打开文件夹', () => actions.folder(item.path))}
         {actions.remove && button('fmDeleteBtn', '删除文件夹内媒体…', () => actions.remove(item.items), true)}
       </Menu>
@@ -266,7 +278,7 @@ export function Dialog(props) {
   const label = item?.isWatched ? '标为未看' : '标为已看'
   if (type === 'item')
     return (
-      <Menu {...{ anchor, close }} id="cardMenu">
+      <Menu {...{ anchor, close }} id="cardMenu" title={item.title}>
         {button('cmPlayStartBtn', item.mediaKind === 'photo' ? '查看照片' : '从头播放', () =>
           actions.play(item, true),
         )}
@@ -294,7 +306,9 @@ export function Dialog(props) {
           !item.isDownloading &&
           item.mediaKind !== 'photo' &&
           button('cmCastBtn', '投屏…', () => showCast(item))}
-        {button('cmDetailsBtn', '媒体详情', () => open({ type: 'info', item }))}
+        {button('cmDetailsBtn', item.mediaKind === 'photo' ? '照片详情' : '影片详情', () =>
+          open({ type: 'info', item }),
+        )}
         {actions.remove && button('cmDeleteBtn', '删除文件…', () => actions.remove([item]), true)}
       </Menu>
     )
@@ -342,6 +356,32 @@ export function Dialog(props) {
           <div className="info-sub">
             {[item.year, item.secondaryTitle, item.episodeCode].filter(Boolean).join(' · ')}
           </div>
+          {item.thumbUrl && (
+            <img
+              className="detail-cover"
+              src={item.thumbUrl}
+              onError={(e) => {
+                e.currentTarget.hidden = true
+              }}
+              alt=""
+            />
+          )}
+          <div className="btn-row detail-primary">
+            <button className="btn-primary" disabled={item.isTempDownload} onClick={() => actions.play(item)}>
+              {item.mediaKind === 'photo'
+                ? '查看照片'
+                : item.isTempDownload
+                  ? '下载中'
+                  : item.isInProgress
+                    ? '继续播放'
+                    : '立即播放'}
+            </button>
+            {canCast && !item.isDownloading && item.mediaKind !== 'photo' && (
+              <button className="btn-secondary" onClick={() => showCast(item)}>
+                投屏
+              </button>
+            )}
+          </div>
           <div className="info-grid">
             {rows.map(([k, v]) => (
               <div key={k}>
@@ -366,15 +406,6 @@ export function Dialog(props) {
                 {label}
               </button>
             )}
-            <button className="btn-primary" disabled={item.isTempDownload} onClick={() => actions.play(item)}>
-              {item.mediaKind === 'photo'
-                ? '查看照片'
-                : item.isTempDownload
-                  ? '下载中'
-                  : item.isInProgress
-                    ? '继续播放'
-                    : '立即播放'}
-            </button>
           </div>
         </div>
       </div>

@@ -110,6 +110,73 @@ final class Cast {
     private SeekBar progress;
     private String lastLayout;
 
+    private static boolean shared(JSONArray sources, Server.Film film) {
+        if (sources == null) return true; // Older servers omit the selection.
+        for (int i=0; i<sources.length(); i++)
+            if (!film.sourceId.isEmpty() && film.sourceId.equalsIgnoreCase(sources.optString(i))) return true;
+        return false;
+    }
+
+    private void pickVideo(JSONArray sources) {
+        var server = host.server;
+        if (server==null || !server.canCast || server.privateSpace) return;
+        var films = new java.util.ArrayList<Server.Film>();
+        for (var film : server.films) if (!film.photo && !film.downloading && shared(sources,film)) films.add(film);
+        if (films.isEmpty()) { host.toast("已共享的媒体库中没有可投屏的视频"); return; }
+        dialog.dismiss();
+        var column = host.ui.stack(true);
+        int pad = host.ui.dp(16);
+        column.setPadding(pad,pad,pad,0);
+        var input = host.ui.input("搜索影片或剧集");
+        column.addView(input,FULL,WRAP);
+        var rows = new ListView(host);
+        column.addView(rows,FULL,WRAP);
+        var empty = host.ui.label("没有找到可投屏的影片",14,DIM);
+        column.addView(empty,FULL,host.ui.dp(56));
+        rows.setEmptyView(empty);
+        var picker = new AlertDialog.Builder(host).setTitle("选择影片投屏").setView(column)
+                .setNegativeButton("取消",null).create();
+        var matches = new java.util.ArrayList<Server.Film>();
+        var adapter = new BaseAdapter() {
+            public int getCount() { return matches.size(); }
+            public Server.Film getItem(int position) { return matches.get(position); }
+            public long getItemId(int position) { return position; }
+            public android.view.View getView(int index, android.view.View recycled, android.view.ViewGroup parent) {
+                var film = getItem(index);
+                var row = recycled instanceof MediaRow previous ? previous : new MediaRow(host);
+                server.cover(film,row.cover);
+                row.title.setText(film.title);
+                String seasonLabel = film.season <= 0 ? "特别篇" : "第 " + film.season + " 季";
+                String info = film.seriesName.isEmpty() ? (film.duration>0 ? time(film.duration) : "影片")
+                        : film.seriesName + " · " + seasonLabel;
+                row.caption.setText(film.source.isEmpty() ? info : info+" · "+film.source);
+                row.setContentDescription("投屏："+film.title);
+                return row;
+            }
+        };
+        rows.setAdapter(adapter);
+        rows.setOnItemClickListener((parent,view,index,id) -> {
+            if (host.server != server || !picker.isShowing()) return;
+            var film = adapter.getItem(index);
+            picker.dismiss();
+            new Cast(host,film,film.position,()->{}).show();
+        });
+        java.util.function.Consumer<String> filter = query -> {
+            matches.clear();
+            for (var f:films) if (f.keywords.contains(query)) matches.add(f);
+            adapter.notifyDataSetChanged();
+        };
+        input.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) {}
+            public void afterTextChanged(android.text.Editable s) {
+                filter.accept(s.toString().trim().toLowerCase(java.util.Locale.ROOT));
+            }
+        });
+        filter.accept("");
+        host.present(picker);
+    }
+
     private void render(JSONObject data) {
         int position = data.optInt("position");
         data.remove("position");
@@ -165,22 +232,23 @@ final class Cast {
             controls.addView(host.ui.button("停止投屏",false,() -> send("stop",active)),new LinearLayout.LayoutParams(0,WRAP,1));
             list.addView(controls,rowParams());
         }
+        JSONArray sharedSources = data.optJSONArray("sources");
         if(item==null){
-            if(active.isEmpty())list.addView(host.ui.label("当前没有投屏，请从影片发起",15,DIM));
+            if(active.isEmpty()) {
+                list.addView(host.ui.label("当前没有投屏",15,DIM));
+                if (sharedSources != null && sharedSources.length()==0) {
+                    var hint = host.ui.label("请先在 Mac「设置 → 投屏」中选择要共享的媒体库",14,DIM);
+                    hint.setMaxLines(3);
+                    list.addView(hint,rowParams());
+                } else list.addView(host.ui.button("选择影片投屏",true,()->pickVideo(sharedSources)),rowParams());
+            }
             list.addView(host.ui.button("刷新状态",false,()->send("list","")),rowParams());
             return;
         }
         heading(active.isEmpty()?"选择设备":"切换设备");
         if (active.isEmpty() || !item.id.equals(data.optString("activeItem")))
             list.addView(host.ui.label(item.title,15,TEXT),FULL,WRAP);
-        JSONArray sharedSources = data.optJSONArray("sources");
-        boolean unshared = false;
-        if (sharedSources != null && !item.sourceId.isEmpty()) {
-            unshared = true;
-            for (int i = 0; i < sharedSources.length(); i++) {
-                if (item.sourceId.equals(sharedSources.optString(i))) { unshared = false; break; }
-            }
-        }
+        boolean unshared = !shared(sharedSources,item);
         JSONArray devices = data.optJSONArray("devices");
         if (unshared) {
             var hint = host.ui.label("请先在 Mac「设置 → 投屏」中勾选当前媒体库",14,DIM);

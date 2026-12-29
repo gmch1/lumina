@@ -130,7 +130,19 @@ function Card({ entry, kind, actions, toggle, selected }) {
 }
 function SourceCard({ source: s, open }) {
   return (
-    <div className="lib-card" data-open-source={s.id} onClick={() => open(s.id)}>
+    <div
+      className="lib-card"
+      role="button"
+      tabIndex={0}
+      data-open-source={s.id}
+      onClick={() => open(s.id)}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          open(s.id)
+        }
+      }}
+    >
       <Cover url={s.thumbUrl} />
       <div className="lib-card-grad" />
       <div className="lib-card-inner">
@@ -192,21 +204,74 @@ function ResumeBanner({ item, actions }) {
 export const shelves = [
   ['continueWatching', '继续观看'],
   ['upcoming', '继续追剧'],
-  ['later', '稍后观看'],
-  ['favorites', '收藏'],
   ['sources', '媒体库'],
-  ['series', '剧集'],
-  ['movies', '电影'],
   ['recentlyAdded', '最近添加'],
+  ['movies', '电影'],
+  ['series', '剧集'],
   ['homeMedia', '家庭视频与照片'],
+  ['favorites', '收藏'],
+  ['later', '稍后观看'],
 ]
 export const Library = memo(function Library({ lib, route, query, actions, privateMode, error, retry }) {
   const container = useRef()
   const { source, series, season, folder = '', mode } = route
-  const id = JSON.stringify([route.section, source, series, season, folder, mode, query])
+  // View state lives only for the current space. Don't put search terms or private paths in history.
+  const memory = useRef(new Map())
+  const id = JSON.stringify([
+    route.section || '',
+    source || '',
+    series || '',
+    series ? season : 0,
+    folder,
+    source ? mode : '',
+    query,
+  ])
+  const view = useMemo(() => memory.current.get(id) || { top: 0, shelves: {} }, [id])
   useLayoutEffect(() => {
-    container.current.scrollTop = 0
-  }, [id])
+    if (!lib) return
+    const node = container.current
+    memory.current.delete(id)
+    memory.current.set(id, view)
+    if (memory.current.size > 40) memory.current.delete(memory.current.keys().next().value)
+    const top = view.top
+    // Only retry offsets clamped by a virtual grid's initial one-card render.
+    // A user scroll between layout and paint takes precedence over the retry.
+    const retries = []
+    function restore(el, axis, value) {
+      el[axis] = value
+      const applied = el[axis]
+      if (value > applied + 1)
+        retries.push(() => {
+          if (el[axis] === applied) el[axis] = value
+        })
+    }
+    restore(node, 'scrollTop', top)
+    for (const el of node.querySelectorAll('.shelf')) {
+      const key = el.closest('[data-shelf]')?.dataset.shelf
+      if (key && view.shelves[key]) restore(el, 'scrollLeft', view.shelves[key])
+    }
+    let frame
+    const save = (e) => {
+      if (frame != null) return
+      if (e.target === node) view.top = node.scrollTop
+      else if (e.target.classList.contains('shelf')) {
+        const key = e.target.closest('[data-shelf]')?.dataset.shelf
+        if (key) view.shelves[key] = e.target.scrollLeft
+      }
+    }
+    if (retries.length)
+      frame = requestAnimationFrame(() => {
+        frame = null
+        for (const retry of retries) retry()
+        view.top = node.scrollTop
+        for (const el of node.querySelectorAll('.shelf')) save({ target: el })
+      })
+    node.addEventListener('scroll', save, true)
+    return () => {
+      if (frame != null) cancelAnimationFrame(frame)
+      node.removeEventListener('scroll', save, true)
+    }
+  }, [id, view, !!lib])
   const resume = lib?.continueWatching.find(
     (item) => !item.isDownloading && !item.isTempDownload && item.mediaKind !== 'photo',
   )
@@ -233,7 +298,7 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
   function cards(items, kind, horizontal = false) {
     if (!kind && !horizontal)
       return (
-        <MediaGrid items={items} actions={actions}>
+        <MediaGrid view={view} items={items} actions={actions}>
           {(entry, toggle, selected) => <Card key={entry.id} {...{ entry, actions, toggle, selected }} />}
         </MediaGrid>
       )
@@ -272,6 +337,62 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
         <div className="empty">未找到匹配「{query}」的内容</div>
       )
     if (route.section) {
+      if (route.section === 'sources')
+        return (
+          <div className="library-browser">
+            {lib.allItems.length > 0 && <h2>按类型浏览</h2>}
+            <div className="category-links">
+              {[
+                ['all', '全部媒体'],
+                ...shelves.filter(([k]) => !['sources', 'favorites', 'later'].includes(k)),
+              ].map(([key, label]) => {
+                const count = key === 'all' ? lib.allItems.length : lib[key]?.length
+                return count ? (
+                  <button key={key} onClick={() => actions.section(key)}>
+                    {label}
+                    <small>{count} ›</small>
+                  </button>
+                ) : null
+              })}
+            </div>
+            <div className="section-head">
+              <h2>媒体库</h2>
+              <button className="see-all" onClick={actions.add}>
+                ＋ 添加媒体库
+              </button>
+            </div>
+            {lib.sources.length ? (
+              cards(lib.sources, 'sources')
+            ) : (
+              <div className="empty">还没有添加媒体库</div>
+            )}
+          </div>
+        )
+      if (['favorites', 'later'].includes(route.section)) {
+        if (privateMode) return null
+        const list = route.section
+        return (
+          <>
+            <div className="list-switch">
+              {[
+                ['favorites', '收藏'],
+                ['later', '稍后观看'],
+              ].map(([k, label]) => (
+                <button key={k} aria-pressed={k === list} onClick={() => actions.section(k, true)}>
+                  {label} · {lib[k].length}
+                </button>
+              ))}
+            </div>
+            {lib[list].length ? (
+              cards(lib[list])
+            ) : (
+              <div className="empty">
+                点影片上的「•••」，选择「{list === 'favorites' ? '加入收藏' : '加入稍后观看'}」
+              </div>
+            )}
+          </>
+        )
+      }
       let items = route.section === 'all' ? lib.allItems : lib[route.section] || []
       if (route.section === 'recentlyAdded') {
         const home = new Set(lib.homeMedia.map((item) => item.id))
@@ -284,12 +405,17 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
     const show = lib.series.find((s) => s.id === series)
     if (show) {
       const seasons = show.seasons || [],
-        sn = seasons.includes(season) ? season : seasons[0] || 1
-      const eps = show.episodes.filter((e) => (e.seasonNumber || 1) === sn)
+        sn = seasons.includes(season) ? season : (seasons[0] ?? 1)
+      const eps = show.episodes.filter((e) => (e.seasonNumber ?? 1) === sn)
+      const playable = (e) => !e.isDownloading && !e.isTempDownload
       const next =
-        show.episodes.find((e) => e.id === show.nextUpId && !e.isDownloading) ||
-        show.episodes.find((e) => !e.isDownloading) ||
-        eps[0]
+        eps.find((e) => e.id === show.nextUpId && playable(e)) ||
+        eps.find((e) => e.isInProgress && playable(e)) ||
+        eps.find((e) => !e.isWatched && playable(e)) ||
+        eps.find(playable)
+      const previous = show.episodes.find(
+        (e) => e.id === show.nextUpId && e.isInProgress && playable(e) && !eps.includes(e),
+      )
       return (
         <>
           <div className="hero" style={{ height: 290 }}>
@@ -305,21 +431,28 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
               <div className="btn-row">
                 {next && (
                   <button className="btn-primary" data-play-id={next.id} onClick={() => actions.play(next)}>
-                    ▶ {next.isInProgress ? '继续播放' : '立即播放'} {next.episodeCode}
+                    ▶ {next.isInProgress ? '继续' : '播放'} 第 {next.episodeNumber || eps.indexOf(next) + 1}{' '}
+                    集
                   </button>
                 )}
-                {actions.remove && (
-                  <button
-                    className="btn-danger-ghost"
-                    id="deleteSeriesBtn"
-                    onClick={() => actions.remove(show.episodes)}
-                  >
-                    删除剧集
+                {previous && (
+                  <button className="btn-secondary" onClick={() => actions.play(previous)}>
+                    续播 {previous.episodeCode || '上次进度'}
                   </button>
                 )}
+                {!next && <span>本季暂无可播放的剧集</span>}
               </div>
             </div>
           </div>
+          {actions.remove && (
+            <button
+              className="series-delete"
+              id="deleteSeriesBtn"
+              onClick={() => actions.remove(show.episodes)}
+            >
+              删除整部剧集…
+            </button>
+          )}
           {seasons.length > 1 && (
             <div className="season-tabs">
               {seasons.map((n) => (
@@ -329,14 +462,14 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
                   className={'season-tab' + (sn === n ? ' active' : '')}
                   onClick={() => actions.series(show, n)}
                 >
-                  第 {n} 季
+                  {n === 0 ? '特别篇' : `第 ${n} 季`}
                 </button>
               ))}
             </div>
           )}
           <div className="section">
             <div className="section-head">
-              <h2>第 {sn} 季</h2>
+              <h2>{sn === 0 ? '特别篇' : `第 ${sn} 季`}</h2>
               <span className="section-count">共 {eps.length} 集</span>
             </div>
             {cards(eps)}
@@ -409,7 +542,7 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
       return (
         <div className="empty">
           <p>{privateMode ? '隐私空间暂无媒体库' : '还没有添加媒体库'}</p>
-          <p className="empty-hint">选择 Mac 或 NAS 上的文件夹，添加影片和照片。</p>
+          <p className="empty-hint">可在这里连接 NAS。添加本地文件夹，请打开 Mac 上的 Lumina。</p>
           <button className="btn-primary" id="emptyAddSourceBtn" onClick={actions.add}>
             + 添加媒体库
           </button>
@@ -446,11 +579,28 @@ export const Library = memo(function Library({ lib, route, query, actions, priva
         ) : (
           !lib.sources.length && allMedia
         )}
+        {!privateMode && (home.later.length > 0 || home.favorites.length > 0) && (
+          <div className="saved-links">
+            {[
+              ['favorites', '收藏'],
+              ['later', '稍后观看'],
+            ].map(
+              ([key, label]) =>
+                home[key].length > 0 && (
+                  <button key={key} data-section={key} onClick={() => actions.section(key)}>
+                    {label}
+                    <span>{home[key].length} ›</span>
+                  </button>
+                ),
+            )}
+          </div>
+        )}
         {shelves.map(([kind, label]) => {
+          if (kind === 'later' || kind === 'favorites') return null
           if (kind === 'sources' && onlySource) return null
           const rows = home[kind]
           return rows?.length ? (
-            <section className="section" key={kind}>
+            <section className="section" key={kind} data-shelf={kind}>
               <div className="section-head">
                 <h2>{label}</h2>
                 <span className="section-count">{rows.length}</span>

@@ -51,7 +51,7 @@ public class SpaceTest {
                     return res.setBody("{\"name\":\"Lumina\",\"hostName\":\"Mac\",\"webPrivateEnabled\":true,\"castEnabled\":true}");
                 if (path.equals("/api/library"))
                     return res.setBody("{\"sources\":[{\"id\":\""+id+"\",\"name\":\"家庭\",\"kind\":\"SMB\",\"kindRaw\":\"smb\"}],"+
-                        "\"allItems\":[{\"id\":\""+id+"\",\"title\":\"普通影片\",\"fingerprint\":\"a\",\"mediaKind\":\"movie\",\"fileSize\":"+video.size()+"}]}");
+                        "\"allItems\":[{\"id\":\""+id+"\",\"sourceId\":\""+id+"\",\"title\":\"普通影片\",\"fingerprint\":\"a\",\"mediaKind\":\"movie\",\"fileSize\":"+video.size()+"}]}");
                 if (path.equals("/api/sources/"+id+"/scan") && "POST".equals(r.getMethod())) {
                     scanned.countDown();
                     return res.setBody("{\"ok\":true}");
@@ -109,7 +109,7 @@ public class SpaceTest {
             boolean[] ready = {false};
             scene.onActivity(a -> {
                 ready[0] = a.server != null && a.server.privateSpace == privateSpace;
-                wide = a.root.getWidth() >= a.ui.dp(960);
+                wide = a.root.getWidth() - a.root.getPaddingLeft() - a.root.getPaddingRight() >= a.ui.dp(960);
                 if (ready[0] && privateSpace) {
                     assertFalse(a.server.canCast);
                     assertTrue((a.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0);
@@ -119,6 +119,14 @@ public class SpaceTest {
             SystemClock.sleep(100);
         }
         fail("Space switch timeout");
+    }
+
+    @Test public void browseSingleSourceAndReturn() {
+        onView(withText("媒体库")).perform(click());
+        onView(withText("家庭")).perform(click());
+        onView(withText("家庭   /   1 部视频")).check(matches(isDisplayed()));
+        androidx.test.espresso.Espresso.pressBack();
+        onView(withText("我的媒体库")).check(matches(isDisplayed()));
     }
 
     @Test public void newSourceUsesCertificateVerification() {
@@ -213,6 +221,10 @@ public class SpaceTest {
         onView(withHint("4 位数字密码")).perform(replaceText("1234"),closeSoftKeyboard());
         onView(withText("解锁")).perform(click());
         awaitSpace(true);
+        onView(withText("收藏")).check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist());
+        onView(withText("媒体库")).perform(click());
+        onView(withText("稍后观看")).check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist());
+        androidx.test.espresso.Espresso.pressBack();
         onView(isAssignableFrom(GridView.class)).perform(ClientTest.clickOnFirst());
         if (wide) onView(withText("查看照片")).perform(click());
         SystemClock.sleep(700);

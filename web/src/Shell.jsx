@@ -1,15 +1,28 @@
 import { useState, useEffect, useRef } from 'react'
 import { useEvent } from './api'
-function NavIcon({ home = false }) {
+const icons = {
+  home: 'M3 10 12 3 21 10V21H15V14H9V21H3Z',
+  library: 'M3 4H8V20H3Z M11 4H14V20H11Z M17 5L20 4 23 19 20 20Z',
+  search: 'M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10 M15 15L21 21',
+  favorites: 'M12 21L4 13C-3 5 7-1 12 6C17-1 27 5 20 13Z',
+  more: 'M4 12H5M11.5 12H12.5M19 12H20',
+  source: 'M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18Z',
+  later: 'M21 12A9 9 0 1 1 3 12A9 9 0 1 1 21 12 M12 7V12L16 14',
+}
+function NavIcon({ name = 'source' }) {
   return (
-    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path
-        d={
-          home
-            ? 'M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z'
-            : 'M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z'
-        }
-      />
+    <svg
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      style={{
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: name === 'more' ? 3 : 1.8,
+        strokeLinejoin: 'round',
+        strokeLinecap: 'round',
+      }}
+    >
+      <path d={icons[name]} />
     </svg>
   )
 }
@@ -29,6 +42,7 @@ export function Shell({
   active,
   showCast,
   navigate,
+  returnToBrowse,
   title,
   actions,
   route,
@@ -40,6 +54,23 @@ export function Shell({
   reload,
 }) {
   const searchBox = useRef(null)
+  const [focused, setFocused] = useState(false)
+  const currentTab =
+    search.trim() || focused
+      ? 'search'
+      : ['favorites', 'later'].includes(route.section)
+        ? 'favorites'
+        : route.section || route.source || route.series
+          ? 'library'
+          : 'home'
+  const activeTab = drawer ? 'more' : currentTab
+  const destinations = [
+    ['home', '首页', () => navigate()],
+    ['library', '媒体库', () => actions.section('sources')],
+    ['search', '搜索', () => searchBox.current.focus()],
+    ...(!token ? [['favorites', '收藏', () => actions.section('favorites')]] : []),
+    ['more', '更多', () => setDrawer(true)],
+  ]
   const busy = consoleState.data.tasks?.find((t) => t.isActive)
   async function clearHistory() {
     if (!confirm('确定清空当前空间的全部观看进度？')) return
@@ -74,7 +105,7 @@ export function Shell({
         </div>
 
         <div
-          className={route.source ? 'nav-item' : 'nav-item active'}
+          className={currentTab === 'home' ? 'nav-item active' : 'nav-item'}
           data-nav="home"
           onClick={() => navigate()}
         >
@@ -84,7 +115,17 @@ export function Shell({
           <span>首页</span>
         </div>
 
-        <div className="nav-section">媒体库</div>
+        {['sources', ...(!token ? ['favorites', 'later'] : [])].map((key, i) => (
+          <button
+            key={key}
+            className={'nav-item nav-add-btn' + (route.section === key ? ' active' : '')}
+            onClick={() => actions.section(key)}
+          >
+            <NavIcon name={key === 'sources' ? 'library' : key} />
+            {['媒体库', '收藏', '稍后观看'][i]}
+          </button>
+        ))}
+        <div className="nav-section">我的媒体库</div>
         <div id="sourceNavList">
           {lib?.sources?.map((s) => (
             <div
@@ -193,9 +234,9 @@ export function Shell({
             </svg>
           </button>
           <div className="page-title" id="pageTitle">
-            {route.series || route.section ? (
-              <button className="back-btn" onClick={() => navigate()}>
-                ← {route.section ? title : '返回'}
+            {search.trim() || route.series || route.section || route.source ? (
+              <button className="back-btn" aria-label={`返回 · ${title}`} onClick={returnToBrowse}>
+                <span aria-hidden="true">←</span> <span>{title}</span>
               </button>
             ) : (
               title
@@ -216,6 +257,8 @@ export function Shell({
             <input
               id="searchInput"
               ref={searchBox}
+              onFocus={() => setFocused(true)}
+              onBlur={() => setFocused(false)}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               type="search"
@@ -286,7 +329,8 @@ export function Shell({
             style={{ display: active && canCast ? 'inline-flex' : 'none' }}
             onClick={() => showCast(null)}
             type="button"
-            title="控制正在投屏的播放"
+            title="控制投屏"
+            aria-label={`控制投屏 · ${active}`}
           >
             <svg
               width="13"
@@ -397,32 +441,19 @@ export function Shell({
           </button>
         )}
         {children}
-        <nav className="mobile-nav" id="mobileNav">
-          <button
-            data-mobile-home
-            className={'mobile-nav-item' + (!route.source ? ' active' : '')}
-            onClick={() => navigate()}
-          >
-            <NavIcon home />
-            <span>首页</span>
-          </button>
-          {lib?.sources?.slice(0, 4).map((s) => (
+        <nav className="mobile-nav" id="mobileNav" aria-label="主导航">
+          {destinations.map(([name, label, action]) => (
             <button
-              key={s.id}
-              data-mobile-source={s.id}
-              className={'mobile-nav-item' + (s.id === route.source ? ' active' : '')}
-              onClick={() => actions.source(s.id)}
+              key={name}
+              data-tab={name}
+              aria-current={activeTab === name ? 'page' : undefined}
+              className={'mobile-nav-item' + (activeTab === name ? ' active' : '')}
+              onClick={action}
             >
-              <NavIcon />
-              <span>{s.name}</span>
+              <NavIcon name={name} />
+              <span>{label}</span>
             </button>
           ))}
-          {!lib?.sources?.length && (
-            <button className="mobile-nav-item" onClick={actions.add}>
-              <NavIcon />
-              <span>添加媒体库</span>
-            </button>
-          )}
         </nav>
       </main>
     </div>

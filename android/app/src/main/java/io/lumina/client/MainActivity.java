@@ -68,7 +68,10 @@ public final class MainActivity extends Activity {
             connectionMessage.setText("请扫描 Lumina 网页服务的局域网地址二维码");
         }
     }
+    private static final int LIBRARY = -1;
     private int category;
+    private ScrollView libraryPage;
+    private LinearLayout catalog;
     private String query = "";
     private final List<Film> visible = new ArrayList<>();
     private Film selected;
@@ -76,7 +79,7 @@ public final class MainActivity extends Activity {
     private LinearLayout details;
     private LinearLayout nav;
     private TextView count;
-    private LinearLayout resumeSlot;
+    private LinearLayout resumeSlot, emptySlot;
     private int sort;
     private String sourceId = "";
     private static final String[] SORTS = {"最近添加","名称","时长","未看优先"};
@@ -84,7 +87,26 @@ public final class MainActivity extends Activity {
     private int layout = -1;
     private boolean tallLayout;
     private LinearLayout warningSlot;
-    private int tabScrollX;
+    private static final String[] CATEGORIES = {"全部","继续观看","电影","剧集","家庭视频","照片","继续追剧","收藏","稍后观看"};
+    private boolean searching;
+    private int beforeSearch;
+    private String sourceBeforeSearch = "";
+    private EditText searchField;
+    private LinearLayout bottomNav;
+    private TextView pageTitle;
+    private final Map<String,Integer> positions = new HashMap<>();
+    private String positionKey() { return category+"/"+sourceId; }
+    private void resetNavigation() {
+        searching=false;
+        beforeSearch=0;
+        sourceBeforeSearch="";
+        searchField=null;
+        bottomNav=null;
+        libraryPage=null;
+        catalog=null;
+        pageTitle=null;
+        positions.clear();
+    }
 
     private int windowMode() {
         int width = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
@@ -145,6 +167,7 @@ public final class MainActivity extends Activity {
         selected = null;
         visible.clear();
         layout = -1;
+        resetNavigation();
         category = 0;
         query = "";
         sourceId = "";
@@ -167,11 +190,14 @@ public final class MainActivity extends Activity {
         brand.addView(ui.label("  Lumina",24,TEXT));
         card.addView(brand,FULL,ui.dp(70));
         card.addView(ui.label("连接 Mac", 28, TEXT), FULL, ui.dp(66));
-        TextView help = ui.label("让两台设备接入同一局域网，在 Mac 上打开 Lumina → 设置 → 网页服务，开启服务后扫码或输入地址。", 15, DIM);
+        TextView help = ui.label("连接同一网络后，在 Mac 的 Lumina 中打开「设置 → 网页服务」。", 15, DIM);
         help.setMaxLines(5);
         help.setLineSpacing(ui.dp(4),1);
         help.setPadding(0,0,0,pad);
         card.addView(help);
+        devices = ui.stack(true);
+        card.addView(devices,FULL,WRAP);
+        card.addView(ui.label("输入地址或扫码",14,DIM),FULL,ui.dp(44));
         EditText address = ui.input("例如 192.168.1.10:8096");
 
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
@@ -223,8 +249,6 @@ public final class MainActivity extends Activity {
             }), forgetParams);
         }
 
-        devices = ui.stack(true);
-        card.addView(devices,FULL,WRAP);
         discover();
         scroll.addView(card);
         var frame = new FrameLayout(this) {
@@ -323,6 +347,7 @@ public final class MainActivity extends Activity {
     void switchSpace(Server next) {
         attempt++;
         server = next;
+        resetNavigation();
         query = "";
         sourceId = "";
         selected = null;
@@ -375,6 +400,18 @@ public final class MainActivity extends Activity {
 
     private void render(int mode) {
         int first = grid == null ? 0 : grid.getFirstVisiblePosition();
+        if (mode>0) searching=false;
+        else if (layout>0) {
+            // Saved lists on phones are global. A tablet search becomes a phone search.
+            if (category==7 || category==8) sourceId="";
+            if (!query.isEmpty()) {
+                beforeSearch=category;
+                sourceBeforeSearch=sourceId;
+                searching=true;
+                category=0;
+                sourceId="";
+            }
+        }
         layout = mode;
         root.removeAllViews();
         LinearLayout row = ui.stack(false);
@@ -389,23 +426,34 @@ public final class MainActivity extends Activity {
         }
         row.addView(body, new LinearLayout.LayoutParams(0,FULL,1));
         int margin = ui.dp(mode==0 ? 16 : 20);
-        body.setPadding(margin,0,margin,0);
+        if (mode>0) body.setPadding(margin,0,margin,0);
         LinearLayout header = ui.stack(false);
         header.addView(ui.brand(),ui.dp(28),ui.dp(28));
-        header.addView(ui.label(server.privateSpace ? "  隐私空间" : "  Lumina", 23, TEXT), flex());
+        pageTitle=ui.label(server.privateSpace ? "  隐私空间" : "  Lumina",22,TEXT);
+        header.addView(pageTitle,flex());
         if (server.canCast) header.addView(ui.icon(R.drawable.ic_cast,"投屏遥控器",
                 () -> new Cast(this,null,0,()->{}).show()));
-        if (!server.privateSpace) header.addView(ui.icon(R.drawable.ic_download,"离线视频",offline::show));
+
         if (server.privateSpace) header.addView(ui.button("锁定",true,privacy::lock));
         header.addView(ui.icon(R.drawable.ic_refresh,"刷新",() -> {
             toast("正在刷新媒体库");
             refresh();
         }));
-        header.addView(ui.icon(R.drawable.ic_more,"更多",this::menu));
+        if (mode > 0) header.addView(ui.icon(R.drawable.ic_more,"更多",this::menu));
         body.addView(header,FULL,ui.dp(66));
         warningSlot = ui.stack(true);
         body.addView(warningSlot,FULL,WRAP);
-        EditText search = ui.input("搜索标题、剧集或媒体库");
+        libraryPage = new ScrollView(this);
+        body.addView(libraryPage,fill());
+        catalog = ui.stack(true);
+        if (mode==0) {
+            for (View section:new View[]{header,warningSlot,libraryPage,catalog})
+                section.setPadding(margin,0,margin,0);
+        }
+        body.addView(catalog,fill());
+        EditText search = ui.input(mode==0 ? "搜索全部影片、剧集和照片" : "搜索当前分类");
+        searchField=search;
+        search.setVisibility(mode==0 && !searching && query.isEmpty() ? View.GONE : View.VISIBLE);
         var glass = getDrawable(R.drawable.ic_search).mutate();
         glass.setTint(DIM);
         glass.setBounds(0,0,ui.dp(20),ui.dp(20));
@@ -418,23 +466,20 @@ public final class MainActivity extends Activity {
         search.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
             public void onTextChanged(CharSequence s,int start,int before,int count) {}
-            public void afterTextChanged(Editable s) { query = s.toString(); filter(true); }
+            public void afterTextChanged(Editable s) {
+                if (searchField!=search || query.contentEquals(s)) return;
+                query = s.toString();
+                filter(true);
+            }
         });
-        body.addView(search,FULL,WRAP);
-        if (mode == 0) {
-            var tabs = new HorizontalScrollView(this);
-            tabs.setHorizontalScrollBarEnabled(false);
-            tabs.addView(nav);
-            tabs.setOnScrollChangeListener((v, sx, sy, osx, osy) -> tabScrollX = sx);
-            tabs.post(() -> tabs.scrollTo(tabScrollX, 0));
-            body.addView(tabs,FULL,WRAP);
-        }
+        catalog.addView(search,FULL,WRAP);
+        if (mode == 0) catalog.addView(nav,FULL,WRAP);
         resumeSlot = ui.stack(true);
-        body.addView(resumeSlot,FULL,WRAP);
+        catalog.addView(resumeSlot,FULL,WRAP);
         var summary = ui.stack(false);
         count = ui.label("",13,DIM);
         summary.addView(count,flex());
-        if (server.sources.length() > 1) {
+        if (mode > 0 && server.sources.length() > 1) {
             var selectSource = ui.tool("媒体库 ▾",this::selectSource);
             summary.addView(selectSource);
         }
@@ -448,7 +493,9 @@ public final class MainActivity extends Activity {
         });
         order.setTextColor(ACCENT);
         summary.addView(order);
-        body.addView(summary,FULL,ui.dp(48));
+        catalog.addView(summary,FULL,ui.dp(48));
+        emptySlot=ui.stack(true);
+        catalog.addView(emptySlot,FULL,WRAP);
         details = null;
         if (mode == 2) {
             ScrollView side = new ScrollView(this);
@@ -492,7 +539,12 @@ public final class MainActivity extends Activity {
             else actions(visible.get(i));
             return true;
         });
-        body.addView(grid,fill());
+        catalog.addView(grid,fill());
+        bottomNav = mode == 0 ? ui.stack(false) : null;
+        if (bottomNav != null) {
+            bottomNav.setBackgroundColor(0xff101924);
+            body.addView(bottomNav,FULL,WRAP);
+        }
         tabs();
         filter(false);
         grid.setSelection(first);
@@ -501,7 +553,10 @@ public final class MainActivity extends Activity {
     private void actions(Film film) {
         if (film.downloading) { toast("下载尚未完成"); return; }
         if (film.photo) { play(film); return; }
-        List<String> options = new ArrayList<>(Arrays.asList("播放","从头播放"));
+        List<String> options = new ArrayList<>();
+        options.add(film.position > 0 ? "继续播放" : "播放");
+        if (film.position > 0) options.add("从头播放");
+        options.add("影片详情");
         if (server.canCast) options.add("投屏");
         if (!server.privateSpace) {
             options.add(film.favorite ? "移出收藏" : "加入收藏");
@@ -519,9 +574,34 @@ public final class MainActivity extends Activity {
                         case "下载原画" -> offline.save(film);
                         case "标为已看","标为未看" -> updateHistory(film,"watched");
                         case "重置进度" -> updateHistory(film,"reset-progress");
-                        default -> play(film, which == 1 ? 0 : film.position);
+                        case "影片详情" -> filmDetails(film);
+                        case "从头播放" -> play(film,0);
+                        default -> play(film);
                     }
                 }).create());
+    }
+
+    private void filmDetails(Film film) {
+        var column = ui.stack(true);
+        int pad = ui.dp(18);
+        column.setPadding(pad,pad,pad,pad);
+        var image = ui.image();
+        server.cover(film,image);
+        column.addView(image,FULL,ui.dp(160));
+        var title=ui.label(film.title,20,TEXT);
+        title.setMaxLines(3);
+        title.setPadding(0,pad,0,ui.dp(8));
+        column.addView(title);
+        var meta=ui.label(film.source.isEmpty()?film.details:film.source+(film.details.isEmpty()?"":"  ·  "+film.details),14,DIM);
+        meta.setMaxLines(3);
+        column.addView(meta);
+        if (film.position>0) column.addView(ui.label("上次看到 "+time(film.position),14,ACCENT),FULL,ui.dp(40));
+        var scroll = new ScrollView(this);
+        scroll.addView(column);
+        var dialog=new AlertDialog.Builder(this).setView(scroll).setNegativeButton("关闭",null)
+                .setPositiveButton(film.position>0?"继续播放":"播放",(v,i)->play(film));
+        if(server.canCast)dialog.setNeutralButton("投屏",(v,i)->new Cast(this,film,film.position,()->{}).show());
+        present(dialog.create());
     }
 
     private void saveToList(Film film, String key, boolean saved) {
@@ -546,25 +626,129 @@ public final class MainActivity extends Activity {
         }));
     }
 
+    private void go(int next, String source, boolean search) {
+        if (searching && search) {
+            searchField.requestFocus();
+            getSystemService(InputMethodManager.class).showSoftInput(searchField,InputMethodManager.SHOW_IMPLICIT);
+            return;
+        }
+        if (search) { beforeSearch=category; sourceBeforeSearch=sourceId; }
+        if (!searching) positions.put(positionKey(),grid.getFirstVisiblePosition());
+        category = next;
+        sourceId = source;
+        searching = search;
+        query="";
+        if (searchField.length()>0) searchField.setText("");
+        tabs();
+        searchField.setVisibility(layout > 0 || search ? View.VISIBLE : View.GONE);
+        if (search) {
+            searchField.requestFocus();
+            searchField.post(() -> {
+                if (searchField!=null && searching) getSystemService(InputMethodManager.class)
+                        .showSoftInput(searchField,InputMethodManager.SHOW_IMPLICIT);
+            });
+        } else getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(),0);
+        filter(false);
+        grid.setSelection(search ? 0 : positions.getOrDefault(positionKey(),0));
+    }
+
+    private void showLibrary() {
+        if (libraryPage.getChildCount()>0) return;
+        var content = ui.stack(true);
+        libraryPage.addView(content);
+        int gap = ui.dp(GAP);
+        content.setPadding(0,0,0,3*gap);
+        var heading = ui.stack(false);
+        heading.addView(ui.label("我的媒体库",18,TEXT),flex());
+        var manage = ui.tool("管理",()->new Sources(this).show());
+        manage.setTextColor(ACCENT);
+        heading.addView(manage);
+        content.addView(heading);
+        Map<String,Film> covers = new HashMap<>();
+        Map<String,Integer> counts = new HashMap<>();
+        for (Film film:server.films) {
+            counts.merge(film.sourceId,1,Integer::sum);
+            if (!film.thumb.isEmpty()) covers.putIfAbsent(film.sourceId,film);
+        }
+        if (server.sources.length()==0)
+            content.addView(ui.button("添加媒体库",true,()->new Sources(this).show()),FULL,WRAP);
+        for (int i=0;i<server.sources.length();i++) {
+            var source=server.sources.optJSONObject(i);
+            if (source==null || source.optString("id").isEmpty()) continue;
+            String id=source.optString("id"), kind=source.optString("kind");
+            var row = new Ui.MediaRow(this);
+            row.setBackground(ui.box(PANEL,CORNER));
+            row.title.setText(source.optString("name"));
+            String caption = (kind.isEmpty()?"":kind+"  ·  ")+counts.getOrDefault(id,0)+" 项媒体";
+            row.caption.setText(caption);
+            Film cover=covers.get(id);
+            if (cover!=null) server.cover(cover,row.cover);
+            else {
+                row.cover.setImageResource(R.drawable.ic_library);
+                row.cover.setScaleType(ImageView.ScaleType.CENTER);
+                row.cover.setColorFilter(ACCENT);
+            }
+            ui.ripple(row);
+            row.setOnClickListener(v->go(0,id,false));
+            row.setFocusable(true);
+            var params = new LinearLayout.LayoutParams(FULL,WRAP);
+            params.bottomMargin=gap;
+            content.addView(row,params);
+        }
+        content.addView(ui.label("按分类浏览",18,TEXT),FULL,ui.dp(CONTROL));
+        LinearLayout pair = null;
+        for (int index : new int[]{0,1,2,3,4,5,6,8}) {
+            if (pair==null || pair.getChildCount()==2) {
+                pair=ui.stack(false);
+                content.addView(pair,FULL,WRAP);
+            }
+            var params=flex();
+            params.bottomMargin=gap;
+            if (pair.getChildCount()==1) params.setMarginStart(gap);
+            if (index==8 && server.privateSpace) pair.addView(new View(this),params);
+            else pair.addView(ui.button(index==0?"全部媒体库":CATEGORIES[index],false,
+                    ()->go(index,"",false)),params);
+        }
+    }
+
     private void tabs() {
         nav.removeAllViews();
-        int pad = ui.dp(8);
-        nav.setPadding(layout>0 ? pad : 0,layout>0 ? ui.dp(32) : ui.dp(10),0,0);
-        String[] titles = {"全部","继续观看","电影","剧集","家庭视频","照片","继续追剧","收藏","稍后观看"};
-        for (int i = 0; i < titles.length; i++) {
+        int pad = ui.dp(GAP);
+        nav.setPadding(layout>0 ? pad : 0,layout>0 ? ui.dp(32) : 0,0,0);
+        boolean library = category==LIBRARY;
+        libraryPage.setVisibility(library ? View.VISIBLE : View.GONE);
+        catalog.setVisibility(library ? View.GONE : View.VISIBLE);
+        if (details!=null) ((View)details.getParent()).setVisibility(library ? View.GONE : View.VISIBLE);
+        if (library) showLibrary();
+        boolean home = !library && !searching && category < 4 && sourceId.isEmpty();
+        nav.setVisibility(layout>0 || home ? View.VISIBLE : View.GONE);
+        for (int i = layout>0 ? LIBRARY : 0; i < (layout==0?4:CATEGORIES.length); i++) {
             if (i >= 7 && server.privateSpace) break;
             int index = i;
-            var params = new LinearLayout.LayoutParams(layout > 0 ? FULL : WRAP, WRAP);
-            params.setMargins(0,0,pad,layout > 0 ? pad : 0);
-            var tab = ui.button(titles[i],false,() -> {
-                category = index;
-                tabs();
-                filter(true);
-            });
+            var tab = ui.button(index==LIBRARY?"媒体库":CATEGORIES[index],false,
+                    () -> go(index,index==LIBRARY?"":sourceId,false));
             ui.styleTab(tab, category == i);
-            if (layout > 0) tab.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            nav.addView(tab,params);
+            if (layout > 0) {
+                var params = new LinearLayout.LayoutParams(FULL,WRAP);
+                params.setMargins(0,0,pad,pad);
+                tab.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                nav.addView(tab,params);
+            } else {
+                tab.setPadding(0,0,0,0);
+                nav.addView(tab,new LinearLayout.LayoutParams(0,ui.dp(CONTROL),i==1?1.45f:1));
+            }
         }
+        if (bottomNav==null) return;
+        String title=searching?"搜索":home?"Lumina":library?"媒体库":CATEGORIES[category];
+        if (!sourceId.isEmpty()) title="媒体库";
+        String heading = "  "+(server.privateSpace ? "隐私空间" : title);
+        pageTitle.setText(heading);
+        bottomNav.removeAllViews();
+        ui.navItem(bottomNav,R.drawable.ic_home,"首页",home,()->go(0,"",false));
+        ui.navItem(bottomNav,R.drawable.ic_library,"媒体库",!home && !searching && category!=7,()->go(LIBRARY,"",false));
+        ui.navItem(bottomNav,R.drawable.ic_search,"搜索",searching,()->go(0,"",true));
+        if (!server.privateSpace) ui.navItem(bottomNav,R.drawable.ic_heart,"收藏",category==7,()->go(7,"",false));
+        ui.navItem(bottomNav,R.drawable.ic_more,"更多",false,this::menu);
     }
 
     private void selectSource() {
@@ -590,6 +774,7 @@ public final class MainActivity extends Activity {
     }
 
     private void filter(boolean reset) {
+        if (category==LIBRARY) return;
         String location = server.name;
         if (!sourceId.isEmpty()) {
             boolean found = false;
@@ -601,7 +786,7 @@ public final class MainActivity extends Activity {
                     break;
                 }
             }
-            if (!found || server.sources.length() < 2) { sourceId = ""; location = server.name; }
+            if (!found) { sourceId = ""; location = server.name; tabs(); }
         }
         String key = query.trim().toLowerCase(Locale.ROOT);
         visible.clear();
@@ -640,7 +825,7 @@ public final class MainActivity extends Activity {
             if (!server.privateSpace && server.scanWarnings != null) {
                 for (int i=0; i<server.sources.length(); i++) {
                     var source=server.sources.optJSONObject(i);
-                    if (source==null) continue;
+                    if (source==null || source.optString("id").isEmpty()) continue;
                     String id=source.optString("id");
                     if (!sourceId.isEmpty() && !sourceId.equals(id)) continue;
                     String warning=server.scanWarnings.optString(id);
@@ -667,8 +852,9 @@ public final class MainActivity extends Activity {
         }
         tallLayout = root.getHeight() >= ui.dp(660);
         resumeSlot.removeAllViews();
+        emptySlot.removeAllViews();
         int resultCount = visible.size();
-        if (layout != 2 && sourceId.isEmpty() && key.isEmpty() && category == 0 && tallLayout) {
+        if (!searching && layout != 2 && sourceId.isEmpty() && key.isEmpty() && category == 0 && tallLayout) {
             var film = server.resume.stream().filter(f -> !f.downloading).findFirst().orElse(null);
             if (film == null && !upcoming.isEmpty()) film = Collections.max(upcoming,
                     Comparator.comparingDouble(ep -> ep.episodes.stream().mapToDouble(e -> e.lastPlayed).max().orElse(0)));
@@ -681,7 +867,23 @@ public final class MainActivity extends Activity {
         boolean photos = category == 5 || visible.stream().anyMatch(f -> f.photo);
         String summary = resultCount == 0 ? (category==6 ? "暂无待追剧集" : category==7 ? "暂无收藏" : category==8 ? "暂无稍后观看的影片" : photos ? "暂无匹配的照片" : "暂无匹配的视频")
                 : resultCount + (photos ? " 项媒体" : " 部视频");
-        count.setText(location + "   /   " + summary);
+        String caption = location + "   /   " + summary;
+        count.setText(caption);
+        if (resultCount==0 && key.isEmpty()) {
+            String tip = switch(category) {
+                case 7 -> "点影片旁的「…」，选择「加入收藏」";
+                case 8 -> "点影片旁的「…」，选择「加入稍后观看」";
+                case 6 -> "看完一集后，下一集会出现在这里";
+                case 1 -> "播放过但没看完的影片会出现在这里";
+                default -> server.sources.length()==0?"在 Mac 上添加文件夹，或添加网络媒体库":"这个分类里还没有内容";
+            };
+            TextView hint=ui.label(tip,15,DIM);
+            hint.setMaxLines(3);
+            hint.setGravity(Gravity.CENTER);
+            hint.setPadding(0,ui.dp(18),0,ui.dp(16));
+            emptySlot.addView(hint,FULL,WRAP);
+            if(server.sources.length()==0)emptySlot.addView(ui.button("管理媒体库",true,()->new Sources(this).show()),FULL,WRAP);
+        }
         ((Covers)grid.getAdapter()).notifyDataSetChanged();
         if (reset) grid.setSelection(0);
         showSelection();
@@ -858,12 +1060,13 @@ public final class MainActivity extends Activity {
     }
 
     private void back() {
+        if (server != null && searching) { go(beforeSearch,sourceBeforeSearch,false); return; }
+        if (server != null && !sourceId.isEmpty() && category==0 && query.isEmpty()) {
+            go(LIBRARY,"",false);
+            return;
+        }
         if (server != null && (!query.isEmpty() || !sourceId.isEmpty() || category != 0)) {
-            query = "";
-            sourceId = "";
-            category = 0;
-            render(layout);
-            grid.setSelection(0);
+            go(0,"",false);
         } else if (server != null && server.privateSpace) privacy.lock();
         else finish();
     }

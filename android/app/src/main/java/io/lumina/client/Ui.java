@@ -53,10 +53,14 @@ class Ui {
         button.setBackground(box(primary ? ACCENT : PANEL, CORNER));
         button.setOnClickListener(v -> action.run());
         button.setFocusable(true);
+        ripple(button);
+        return button;
+    }
+
+    void ripple(View button) {
         var typed = context.obtainStyledAttributes(new int[]{android.R.attr.selectableItemBackground});
         button.setForeground(typed.getDrawable(0));
         typed.recycle();
-        return button;
     }
 
     ImageButton icon(int resource, String description, Runnable action) {
@@ -104,6 +108,49 @@ class Ui {
         var outer = new FrameLayout(context);
         outer.addView(row,new FrameLayout.LayoutParams(FULL,WRAP,Gravity.CENTER));
         return outer;
+    }
+
+    void navItem(LinearLayout bar, int icon, String title, boolean active, Runnable open) {
+        int color = active ? ACCENT : DIM;
+        var tab = stack(true);
+        tab.setGravity(Gravity.CENTER);
+        var image = new ImageView(context);
+        image.setImageResource(icon);
+        image.setColorFilter(color);
+        tab.addView(image,dp(22),dp(22));
+        var caption = label(title,12,color);
+        caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        var params = new LinearLayout.LayoutParams(WRAP,WRAP);
+        params.topMargin=dp(4);
+        tab.addView(caption,params);
+        tab.setSelected(active);
+        tab.setFocusable(true);
+        ripple(tab);
+        tab.setOnClickListener(v->open.run());
+        tab.setContentDescription(title);
+        bar.addView(tab,new LinearLayout.LayoutParams(0,dp(60),1));
+    }
+
+    static final class MediaRow extends LinearLayout {
+        final ImageView cover;
+        final TextView title, caption;
+        public MediaRow(Context context) {
+            super(context);
+            Ui ui = new Ui(context);
+            setGravity(Gravity.CENTER_VERTICAL);
+            int gap = ui.dp(GAP);
+            setPadding(gap,gap,gap,gap);
+            cover = ui.image();
+            addView(cover,ui.dp(84),ui.dp(52));
+            var info = ui.stack(true);
+            info.setPadding(ui.dp(12),0,0,0);
+            title = ui.label("",15,TEXT);
+            caption = ui.label("",12,DIM);
+            caption.setPadding(0,ui.dp(4),0,0);
+            info.addView(title);
+            info.addView(caption);
+            addView(info,flex());
+        }
     }
 
     ImageView brand() {

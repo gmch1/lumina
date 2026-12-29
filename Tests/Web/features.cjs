@@ -104,7 +104,7 @@ async function check(b, width) {
   await p.keyboard.press('Escape')
   deletion = true
   if (width === 390) {
-    await click('#mobileMenuBtn')
+    await click('[data-tab=more]')
     await button('刷新全部')
   } else await click('#refreshBtn')
   await banner.getByText('扫描完成', { exact: true }).waitFor()
@@ -122,7 +122,7 @@ async function check(b, width) {
     .waitFor()
   await p.keyboard.press('Escape')
   if (width === 390) {
-    await click('#mobileMenuBtn')
+    await click('[data-tab=more]')
     await click('#addSourceSideBtn')
   } else await click('#addSourceTopBtn')
   if (width === 390) {

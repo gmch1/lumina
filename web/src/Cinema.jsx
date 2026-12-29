@@ -24,13 +24,13 @@ function currentRoute() {
     source: kind === 'library' ? id : null,
     ...(kind === 'library' && params.has('folder') ? { folder: params.get('folder'), mode: 'folders' } : {}),
     series: kind === 'series' ? id : null,
-    season: Number(params.get('s')) || 1,
+    season: Number(params.get('s') || 1),
     watch: kind === 'watch' ? id : null,
     start: params.has('t') ? Number(params.get('t')) : null,
   }
 }
 function remember(path, replace = false) {
-  if (replace) history.replaceState({ lumina: true }, '', path)
+  if (replace) history.replaceState({ lumina: !!history.state?.lumina }, '', path)
   else if (location.pathname + location.search !== path) history.pushState({ lumina: true }, '', path)
 }
 
@@ -45,9 +45,10 @@ export default function Cinema() {
         sessionStorage.removeItem(tokenKey)
         sessionStorage.removeItem(deadlineKey)
         if (expired) {
-          fetch('/api/private/lock', post({}, { 'X-Lumina-Private-Token': expired }, { keepalive: true })).catch(
-            () => {},
-          )
+          fetch(
+            '/api/private/lock',
+            post({}, { 'X-Lumina-Private-Token': expired }, { keepalive: true }),
+          ).catch(() => {})
         }
         return ''
       }
@@ -79,6 +80,10 @@ export default function Cinema() {
   )
 }
 
+function privateRoute(route) {
+  return ['favorites', 'later'].includes(route.section) ? {} : route
+}
+
 function Space({ token, initial, unlock, lock }) {
   const api = useSession(token, lock)
   const [info, setInfo] = useState(null),
@@ -89,7 +94,7 @@ function Space({ token, initial, unlock, lock }) {
     try {
       if (localStorage.getItem('lumina.web.viewMode') === 'folders') mode = 'folders'
     } catch {}
-    return { mode, ...(!token && initial.privatePath ? {} : initial) }
+    return { mode, ...(token ? privateRoute(initial) : initial.privatePath ? {} : initial) }
   })
   const [search, setSearch] = useState(''),
     [drawer, setDrawer] = useState(false),
@@ -268,7 +273,34 @@ function Space({ token, initial, unlock, lock }) {
   }, [api, token, lock, idleMinutes])
   const consoleState = useConsole(api, !!lib, reload, toast)
   const close = useEvent(() => open(null))
+  const previous = useRef([])
+  const returnToBrowse = useEvent(() => {
+    if (search.trim()) {
+      setSearch('')
+      return
+    }
+    if (!token && history.state?.lumina) {
+      history.back()
+      return
+    }
+    if (token && route.mode === 'folders' && route.folder) {
+      setRoute({ ...route, folder: route.folder.split('/').slice(0, -1).join('/') })
+      return
+    }
+    const prior = previous.current.pop()
+    setRoute({ ...prior, mode: route.mode, folder: route.mode === 'folders' ? prior?.folder : '' })
+    if (!token) remember('/', true)
+  })
   const navigate = useEvent((next = {}, replace = false) => {
+    if (token) {
+      next = privateRoute(next)
+      if (!next.section && !next.series && !next.source) previous.current = []
+      else if (
+        !replace &&
+        (next.section !== route.section || next.series !== route.series || next.source !== route.source)
+      )
+        previous.current = [...previous.current.slice(-30), route]
+    }
     setRoute({ mode: route.mode, ...next })
     setSearch('')
     setDrawer(false)
@@ -276,7 +308,9 @@ function Space({ token, initial, unlock, lock }) {
     const path = next.section
       ? '/browse/' + next.section
       : next.series
-        ? '/series/' + encodeURIComponent(next.series) + (next.season > 1 ? '?s=' + next.season : '')
+        ? '/series/' +
+          encodeURIComponent(next.series) +
+          (next.season != null && next.season !== 1 ? '?s=' + next.season : '')
         : next.source
           ? '/library/' + encodeURIComponent(next.source)
           : '/'
@@ -327,11 +361,9 @@ function Space({ token, initial, unlock, lock }) {
         player.current.flush()
         api.afterWrites(reload)
       }
-      const sameRoute =
-        next.view === route.view &&
-        next.source === route.source &&
-        next.series === route.series &&
-        next.folder === route.folder
+      const sameRoute = ['section', 'source', 'series', 'folder', 'season'].every(
+        (key) => (next[key] ?? (key === 'season' ? 1 : '')) === (route[key] ?? (key === 'season' ? 1 : '')),
+      )
       if (next.watch) watchRoute(next)
       else if (playing?.back && sameRoute) setPlaying(null)
       else {
@@ -437,10 +469,20 @@ function Space({ token, initial, unlock, lock }) {
       job,
       folder,
       mark,
-      section: (section) => navigate({ section }),
+      section: (section, replace = false) => navigate({ section }, replace),
       source: (source) => navigate({ source }),
       series: (show, season) =>
-        navigate({ series: show.id, season: season || show.seasons?.[0] || 1 }, !!season),
+        navigate(
+          {
+            series: show.id,
+            season:
+              season ??
+              show.episodes.find((e) => e.id === show.nextUpId)?.seasonNumber ??
+              show.seasons?.[0] ??
+              1,
+          },
+          season != null,
+        ),
       mode: (mode) => {
         if (!token && route.source) remember('/library/' + encodeURIComponent(route.source), true)
         setRoute((r) => ({ ...r, mode, folder: '' }))
@@ -476,7 +518,7 @@ function Space({ token, initial, unlock, lock }) {
     : route.section
       ? shelves.find(([key]) => key === route.section)?.[1] || '全部媒体'
       : route.series
-        ? lib?.series.find((x) => x.id === route.series)?.title
+        ? lib?.series.find((x) => x.id === route.series)?.title || '剧集'
         : lib?.sources?.find((s) => s.id === route.source)?.name || '首页'
   useEffect(() => {
     document.title = token
@@ -505,6 +547,7 @@ function Space({ token, initial, unlock, lock }) {
     reload,
     actions,
     navigate,
+    returnToBrowse,
     route,
     title,
     search,

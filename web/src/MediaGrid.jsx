@@ -18,9 +18,9 @@ function matches(item, filter) {
       : !item.isWatched && !item.isInProgress
 }
 
-export default function MediaGrid({ items, actions, children }) {
-  const [sort, setSort] = useState(''),
-    [filter, setFilter] = useState('')
+export default function MediaGrid({ items, actions, children, view }) {
+  const [sort, setSort] = useState(view.sort || ''),
+    [filter, setFilter] = useState(view.filter || '')
   const [dense, setDense] = useState(() => {
     try {
       return localStorage.getItem('lumina.dense') === '1'
@@ -33,8 +33,12 @@ export default function MediaGrid({ items, actions, children }) {
   const toolbar = useRef()
   useLayoutEffect(() => {
     const container = toolbar.current.closest('.content')
-    if (container.scrollTop > 0) container.scrollTop = 0
-  }, [sort, filter])
+    if (sort !== (view.sort || '') || filter !== (view.filter || '')) {
+      view.sort = sort
+      view.filter = filter
+      view.top = container.scrollTop = 0
+    }
+  }, [sort, filter, view])
   const list = useMemo(() => {
     const filtered = filter ? items.filter((i) => matches(i, filter)) : items
     return sort ? [...filtered].sort(sorts[sort]) : filtered
@@ -62,7 +66,7 @@ export default function MediaGrid({ items, actions, children }) {
   }
   return (
     <>
-      <div className="browse-tools" ref={toolbar}>
+      <div className={selection ? 'browse-tools selecting' : 'browse-tools'} ref={toolbar}>
         {selection ? (
           <>
             <button disabled={busy} onClick={() => setSelection(null)}>
@@ -136,7 +140,14 @@ export default function MediaGrid({ items, actions, children }) {
           }
         </Windowed>
       ) : (
-        <div className="empty">没有符合条件的媒体</div>
+        <div className="empty">
+          <p>没有符合条件的内容</p>
+          {filter && (
+            <button className="btn-secondary" onClick={() => setFilter('')}>
+              清除筛选
+            </button>
+          )}
+        </div>
       )}
     </>
   )

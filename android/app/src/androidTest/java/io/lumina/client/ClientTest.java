@@ -89,7 +89,7 @@ public class ClientTest {
         String id = "AABBCCDD-0102-0304-0506-010203040506";
         var episodes = new StringBuilder();
         for (int n=1;n<=2;n++) {
-            episodes.append(",").append(new JSONObject().put("sourceId","s1")
+            episodes.append(",").append(new JSONObject().put("sourceId","s3")
                     .put("id",id.substring(0,id.length()-1)+n).put("title","第"+n+"集")
                     .put("seriesName","季节").put("seriesKey","seasons").put("seasonNumber",n)
                     .put("episodeNumber",1).put("mediaKind","episode").put("fingerprint","v2").put("duration",12));
@@ -106,7 +106,7 @@ public class ClientTest {
                     String path = r.getPath();
                     var res = new MockResponse();
                     if (path.equals("/api/info")) return res.setBody("{\"name\":\"Lumina\",\"hostName\":\"Studio\",\"castEnabled\":true}");
-                    if (path.equals("/api/library")) return res.setBody("{\"sources\":[{\"id\":\"s1\",\"name\":\"客厅\"},{\"id\":\"s2\",\"name\":\"书房\"}]," +
+                    if (path.equals("/api/library")) return res.setBody("{\"sources\":[{\"id\":\"s1\",\"name\":\"客厅\"},{\"id\":\"s2\",\"name\":\"书房\"},{\"id\":\"s3\",\"name\":\"剧集库\"}]," +
                         "\"allItems\":[{\"sourceId\":\"s1\",\"id\":\"" + id +
                         "\",\"fingerprint\":\"v1\",\"title\":\"旅程\",\"duration\":12,\"mediaKind\":\"movie\"}"+episodes+"]}");
                     if (path.startsWith("/api/direct/")) {
@@ -127,7 +127,7 @@ public class ClientTest {
                         subtitles.countDown();
                         return res.setBody("WEBVTT\n\n00:00:01.000 --> 00:00:10.000\n测试字幕\n");
                     }
-                    if (path.equals("/api/cast")) return res.setBody("{\"devices\":[{\"name\":\"客厅投影\",\"id\":\"tv\"}]}");
+                    if (path.equals("/api/cast")) return res.setBody("{\"sources\":[\"s1\"],\"devices\":[{\"name\":\"客厅投影\",\"id\":\"tv\"}]}");
                     return res.setResponseCode(404);
                 }
             });
@@ -155,11 +155,23 @@ public class ClientTest {
                     if (loaded[0]) break;
                     SystemClock.sleep(100);
                 }
-                onView(withText("媒体库 ▾")).perform(click());
-                onView(withText("书房")).perform(click());
+                boolean[] phone={false};
+                scene.onActivity(a -> phone[0]=a.root.getWidth()-a.root.getPaddingLeft()-a.root.getPaddingRight()<a.ui.dp(640));
+                if (phone[0]) {
+                    onView(withContentDescription("收藏")).perform(click());
+                    onView(withText(org.hamcrest.Matchers.containsString("加入收藏"))).check(matches(isDisplayed()));
+                }
+                onView(withText(phone[0]?"媒体库":"媒体库 ▾")).perform(click());
+                if (phone[0]) onView(withText("书房")).perform(click());
+                else onView(withText(org.hamcrest.Matchers.startsWith("书房"))).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
                 onView(withText("书房   /   暂无匹配的视频")).check(matches(isDisplayed()));
-                onView(withText("媒体库 ▾")).perform(click());
-                onView(withText("全部媒体库")).perform(click());
+                onView(withText(phone[0]?"媒体库":"媒体库 ▾")).perform(click());
+                if (phone[0]) {
+                    onView(withContentDescription("搜索")).perform(click());
+                    onView(isAssignableFrom(EditText.class)).check(matches(hasFocus())).perform(closeSoftKeyboard());
+                    androidx.test.espresso.Espresso.pressBack();
+                    onView(withText("全部媒体库")).perform(scrollTo(),click());
+                } else onView(withText("全部媒体库")).perform(click());
                 onView(withText("最近添加  ▾")).perform(click());
                 onView(withText("未看优先")).perform(click());
                 onView(withText("剧集")).perform(click());
@@ -170,22 +182,31 @@ public class ClientTest {
                 onView(withText("第2集")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
                 onView(withContentDescription("播放设置")).perform(click());
                 onView(withText("选集")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
+                onView(withText("第 2 季")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).check(matches(isSelected()));
                 onView(withText("第 1 季")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
                 onView(withText("第1集")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
                 scene.onActivity(ClientTest::verifyPlayerRestore);
                 onView(withContentDescription("返回")).perform(click());
                 onView(withContentDescription("投屏遥控器")).perform(click());
                 SystemClock.sleep(400);
-                onView(withText("当前没有投屏，请从影片发起")).check(matches(isDisplayed()));
+                onView(withText("选择影片投屏")).perform(click());
+                onView(withHint("搜索影片或剧集")).perform(replaceText("季节"),closeSoftKeyboard());
+                onView(withText("没有找到可投屏的影片")).check(matches(isDisplayed()));
+                onView(withHint("搜索影片或剧集")).perform(replaceText("旅程"),closeSoftKeyboard());
+                SystemClock.sleep(350);
+                onView(withContentDescription("投屏：旅程")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
+                SystemClock.sleep(400);
+                onView(withText("客厅投影")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).check(matches(isDisplayed()));
                 onView(withText("关闭")).perform(click());
                 onView(withText("电影")).perform(click());
+                if (phone[0]) onView(withContentDescription("搜索")).perform(click());
                 onView(isAssignableFrom(EditText.class)).perform(replaceText("missing"),closeSoftKeyboard());
                 onView(withText("Studio   /   暂无匹配的视频")).check(matches(isDisplayed()));
                 onView(isAssignableFrom(EditText.class)).perform(replaceText("旅"),closeSoftKeyboard());
                 androidx.test.espresso.Espresso.onData(org.hamcrest.Matchers.anything())
                         .inAdapterView(isAssignableFrom(GridView.class)).atPosition(0).perform(click());
                 boolean[] wide = {false};
-                scene.onActivity(a -> wide[0] = a.root.getWidth() >= a.ui.dp(960));
+                scene.onActivity(a -> wide[0] = a.root.getWidth() - a.root.getPaddingLeft() - a.root.getPaddingRight() >= a.ui.dp(960));
                 if (wide[0]) {
                     onView(withText("播放")).check(matches(isDisplayed()));
                     onView(withText("播放")).perform(click());
@@ -239,6 +260,7 @@ public class ClientTest {
                 onView(withText("客厅投影")).check(matches(isDisplayed()));
                 onView(withText("关闭")).perform(click());
                 onView(withContentDescription("返回")).perform(click());
+                if (phone[0]) onView(withContentDescription("首页")).perform(click());
                 onView(withText("继续观看")).perform(click());
                 onView(withText("Studio   /   1 部视频")).check(matches(isDisplayed()));
             }

@@ -569,8 +569,7 @@
   /* Shelves & Grids */
   .section {
     margin-bottom: 34px;
-    content-visibility: auto;
-    contain-intrinsic-size: auto 300px;
+    /* Windowed handles offscreen cards. Stable shelf heights preserve back navigation. */
   }
   .section-head {
     display: flex;
@@ -1371,7 +1370,7 @@
     justify-content: center;
     gap: 3px;
     height: 100%;
-    font-size: 10.5px;
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
@@ -1382,7 +1381,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .mobile-nav-item svg { width: 20px; height: 20px; }
+  .mobile-nav-item svg { width: 22px; height: 22px; }
   .mobile-nav-item.active { color: var(--accent); font-weight: 600; }
   .app.private-mode .mobile-nav-item.active { color: #a5b4fc; }
 
@@ -1506,8 +1505,11 @@
   }
 
   /* Card Quick Action Menu & Media Details Modal */
+  .menu-scrim,.menu-title { display:none; }
   .card-menu {
     position: fixed;
+    top:var(--menu-top);
+    left:var(--menu-left);
     min-width: 184px; max-height: calc(100dvh - 24px); overflow-y:auto;
     background: rgba(20, 24, 34, 0.96);
     border: 1px solid rgba(255,255,255,0.16);
@@ -1523,7 +1525,15 @@
   }
   .card-menu.open { display: flex; }
   @media (max-width:640px) {
-    .card-menu.open {width: min(320px, calc(100vw - 24px));padding:8px;}
+    .menu-scrim {display:block;position:fixed;inset:0;background:#0009;z-index:1199}
+    .card-menu.open {
+      inset:auto 0 0;max-height:88dvh;width:100%;padding:12px 16px calc(16px + env(safe-area-inset-bottom));
+      border-radius:20px 20px 0 0;background:var(--bg-elev);
+    }
+    .menu-title {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:8px 12px 16px;border-bottom:1px solid var(--border)}
+    .card-menu .card-menu-item {font-size:15px;min-height:48px}
+    .card-menu .danger {border-top:1px solid var(--border)}
+
   }
   .card-menu-item {
     min-height:var(--control);flex-shrink:0;
@@ -2279,7 +2289,9 @@ background:rgba(16,22,34,.97);border-radius:16px;border:1px solid var(--border);
  @media (orientation:landscape) { .player-hud-top .hud-select {max-width:105px} }
 }
 @media(max-width:460px){
- .topbar:has(.cast-status-pill[style*="inline-flex"]) .page-title {display:none}
+ .topbar .cast-status-pill {width:var(--control);height:var(--control);justify-content:center;padding:0}
+ .topbar .cast-status-pill svg {width:18px;height:18px}
+ .topbar .cast-status-pill span {display:none}
  .ctrl-group .vol-wrap {display:none}
  .time-label {font-size:11px;white-space:nowrap;margin-left:0}
 
@@ -2356,3 +2368,53 @@ background:rgba(16,22,34,.97);border-radius:16px;border:1px solid var(--border);
 #castDevices button.active b { color: var(--accent); }
 #castDevices + .cast-options .hud-select { max-width:100%; }
 #audioSelect { width:100%; max-width:100%; display:block; margin-top:8px; min-height:40px; padding:8px 10px; font-size:14px; }
+
+  .page-title .back-btn {border:0;display:flex;align-items:center;gap:6px;min-width:0;max-width:100%;background:none;padding:0;font-size:inherit;font-weight:600}
+  .page-title .back-btn span:first-child {flex:none;color:var(--accent)}
+  .source-hint {color:var(--muted);font-size:13px;line-height:1.6;margin-bottom:12px}
+  .saved-links,.list-switch,.category-links {display:flex;gap:10px;flex-wrap:wrap;margin:0 0 22px}
+  .category-links {display:grid;grid-template-columns:repeat(auto-fit,minmax(144px,1fr));margin-top:16px}
+  .saved-links button,.category-links button,.list-switch button {
+    display:flex;align-items:center;justify-content:space-between;gap:16px;
+    color:var(--text);background:var(--bg-elev);border:1px solid var(--border);
+    border-radius:var(--r-md);min-height:44px;padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer
+  }
+  .saved-links span,.category-links small {color:var(--muted);font-size:13px}
+  .saved-links button:hover,.category-links button:hover,.list-switch button[aria-pressed=true] {color:var(--accent);background:var(--accent-soft)}
+  .category-links button {min-height:62px}
+  .library-browser h2 {font-size:var(--fs-section)}
+  .library-browser .grid .lib-card {min-width:0}
+  @media (max-width:640px){
+    .saved-links button,.list-switch button {flex:1}
+    .mobile-nav-item {font-size:12px}
+    .page-title {flex:1;min-width:0;white-space:nowrap;text-overflow:ellipsis}
+    .topbar .mobile-menu-btn {display:none}
+    .topbar .page-title:has(.back-btn) {min-width:var(--control)}
+    .topbar:has(.search-box:focus-within) :is(#privateKeyBtn,#webCastPill,#consoleBtn) {display:none!important}
+    .topbar .search-box {width:100px}
+    .topbar .search-box:focus-within {width:clamp(124px,40vw,180px)}
+    .category-links {grid-template-columns:repeat(2,minmax(0,1fr))}
+    .category-links button {gap:4px;padding:8px;font-size:13px}
+  }
+  @media(max-width:380px){
+    .browse-tools:not(.selecting){display:grid;grid-template-columns:1fr 1fr}
+    .browse-tools:not(.selecting)>*{min-width:0;width:100%}
+  }
+
+  .series-delete {display:block;margin:0 0 12px auto;color:#ffacac;border:0;background:none;font-size:13px;min-height:var(--control);cursor:pointer}
+  .hero .btn-row {flex-wrap:wrap}
+  .hero-title {display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
+  .hero-sub {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+  .hero .btn-row button {white-space:nowrap;padding-inline:12px}
+  .season-tabs .season-tab {min-height:var(--control)}
+  @media (max-width:640px) {
+    .topbar .search-box:not(:focus-within):has(input:placeholder-shown) {width:var(--control);justify-content:center;position:relative}
+    .topbar .search-box:not(:focus-within) input:placeholder-shown {position:absolute;inset:0;opacity:0;cursor:pointer}
+    .topbar .search-box:not(:focus-within) svg {width:18px;height:18px}
+    .hero .btn-row button {font-size:13px}
+  }
+
+  .detail-cover {width:100%;max-height:25dvh;object-fit:cover;border-radius:12px;margin-top:16px}
+  .detail-primary,.info-grid + .btn-row {margin-top:16px}
+  .detail-primary .btn-primary {flex:1}
+  .info-title {overflow-wrap:anywhere}
