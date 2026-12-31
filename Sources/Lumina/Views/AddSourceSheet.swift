@@ -257,47 +257,15 @@ struct AddSourceSheet: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(.white.opacity(0.08), lineWidth: 0.7))
     }
 
-    /// Normalizes SMB share/subpath when a user enters `/download/Movies` into the Share field,
-    /// and ensures NFS export paths always start with `/`.
-    private var normalizedShareAndSubpath: (share: String, subpath: String) {
-        let rawSub = subpath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
-        switch selectedKind {
-        case .smb:
-            let cleanedShare = shareOrExport
-                .replacingOccurrences(of: "\\", with: "/")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-            let parts = cleanedShare.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-            guard let first = parts.first else { return ("", rawSub) }
-            let extraSub = parts.dropFirst().joined(separator: "/")
-            if !extraSub.isEmpty {
-                let mergedSub = rawSub.isEmpty ? extraSub : "\(extraSub)/\(rawSub)"
-                return (first, mergedSub)
-            }
-            return (first, rawSub)
-        case .nfs:
-            let cleaned = shareOrExport.trimmingCharacters(in: .whitespacesAndNewlines)
-            if cleaned.isEmpty { return ("", rawSub) }
-            let withLeading = cleaned.hasPrefix("/") ? cleaned : "/\(cleaned)"
-            let trimmed = withLeading.count > 1 && withLeading.hasSuffix("/") ? String(withLeading.dropLast()) : withLeading
-            return (trimmed, rawSub)
-        default:
-            return ("", rawSub)
-        }
-    }
-
     private var effectivePortPlaceholder: String {
-        if selectedKind == .webdav {
-            return useTLS ? "5006" : "5005"
-        }
-        return String(selectedKind.defaultPort)
+        String(selectedKind.defaultPort(useTLS: useTLS))
     }
 
     private var targetPreviewURL: String? {
         let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !h.isEmpty else { return nil }
-        let defaultP = selectedKind == .webdav ? (useTLS ? 5006 : 5005) : selectedKind.defaultPort
-        let p = Int(portText.trimmingCharacters(in: .whitespaces)) ?? defaultP
-        let norm = normalizedShareAndSubpath
+        let p = Int(portText.trimmingCharacters(in: .whitespaces)) ?? selectedKind.defaultPort(useTLS: useTLS)
+        let norm = selectedKind.paths(shareOrExport: shareOrExport, subpath: subpath)
         switch selectedKind {
         case .smb:
             let portPart = p == 445 ? "" : ":\(p)"
@@ -532,7 +500,7 @@ struct AddSourceSheet: View {
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
                                 SecureField(
-                                    editingSource == nil ? "输入密码" : "留空保持不变",
+                                    editingSource == nil ? "输入密码" : "连接不变时可留空",
                                     text: $password
                                 )
                                 .textFieldStyle(.roundedBorder)
@@ -690,43 +658,17 @@ struct AddSourceSheet: View {
     private func connectAndSaveRemote() {
         isTesting = true
         errorMessage = nil
-        let defaultP = selectedKind == .webdav ? (useTLS ? 5006 : 5005) : selectedKind.defaultPort
-        let port = Int(portText.trimmingCharacters(in: .whitespaces)) ?? defaultP
-        let norm = normalizedShareAndSubpath
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-
         connectionTask = Task {
             do {
                 try Task.checkCancellation()
-                if let existing = editingSource {
-                    try await library.updateRemoteSource(
-                        existing: existing,
-                        name: displayName,
-                        contentType: contentType,
-                        host: cleanHost,
-                        port: port,
-                        shareOrExport: norm.share,
-                        subpath: norm.subpath,
-                        username: username,
-                        password: password,
-                        useTLS: useTLS,
-                        allowInsecureTLS: allowInsecureTLS
-                    )
-                } else {
-                    try await library.addRemoteSource(
-                        kind: selectedKind,
-                        name: displayName,
-                        contentType: contentType,
-                        host: cleanHost,
-                        port: port,
-                        shareOrExport: norm.share,
-                        subpath: norm.subpath,
-                        username: username,
-                        password: password,
-                        useTLS: useTLS,
-                        allowInsecureTLS: allowInsecureTLS
-                    )
-                }
+                let rawPort = portText.trimmingCharacters(in: .whitespaces)
+                let source = try MediaSource.remote(
+                    replacing: editingSource, kind: selectedKind, name: displayName, contentType: contentType,
+                    host: host, port: rawPort.isEmpty ? nil : (Int(rawPort) ?? 0),
+                    shareOrExport: shareOrExport, subpath: subpath, username: username,
+                    useTLS: useTLS, allowInsecureTLS: allowInsecureTLS
+                )
+                try await library.saveRemoteSource(source, replacing: editingSource, password: password)
                 dismiss()
             } catch is CancellationError {
                 dismiss()

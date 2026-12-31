@@ -12,6 +12,7 @@ struct PlayerOverlayView: View {
 
     @StateObject private var player = MPVPlayerController()
     @State private var playbackTicket = UUID()
+    @State private var handedOffAt: Double?
     @State private var selectedQuality: PlaybackQuality = .original
     @State private var detectedNeedsTimelineFix: Bool = false
     @State private var detectedTimelineIssue: String?
@@ -100,8 +101,7 @@ struct PlayerOverlayView: View {
                     let work = DispatchWorkItem { [self] in
                         pendingSingleTapWork = nil
                         let willPause = player.isPlaying
-                        player.togglePlayPause()
-                        showOSD(willPause ? "已暂停" : "继续播放")
+                        if toggleLocalPlayback() { showOSD(willPause ? "已暂停" : "继续播放") }
                         revealHUD()
                     }
                     pendingSingleTapWork = work
@@ -134,7 +134,7 @@ struct PlayerOverlayView: View {
                     Divider()
 
                     Button {
-                        player.togglePlayPause()
+                        toggleLocalPlayback()
                     } label: {
                         Label(player.isPlaying ? "暂停" : "播放", systemImage: player.isPlaying ? "pause" : "play")
                     }
@@ -369,8 +369,13 @@ struct PlayerOverlayView: View {
             }
         }
         .sheet(isPresented: $showCast) {
+            let castTicket = playbackTicket
             DLNACastView(item: item, position: player.currentTime) {
-                if player.isPlaying { player.pause() }
+                guard playbackTicket == castTicket, !library.isPrivateMode else { return }
+                cancelUpNext()
+                pendingSingleTapWork?.cancel()
+                handedOffAt = player.activeItemId == item.id ? player.currentTime : 0
+                player.holdForCast(true)
             }
         }
         .sheet(isPresented: $showSubtitleSearchSheet) {
@@ -446,7 +451,7 @@ struct PlayerOverlayView: View {
             }
         }
         .onChange(of: player.reachedEOF) { _, reached in
-            if reached, !upNextDismissed, library.nextEpisode(after: item) != nil {
+            if reached, handedOffAt == nil, !upNextDismissed, library.nextEpisode(after: item) != nil {
                 startUpNextCountdown()
             } else if !reached {
                 cancelUpNext()
@@ -846,7 +851,7 @@ struct PlayerOverlayView: View {
                     .pointingHandCursor()
 
                     Button {
-                        player.togglePlayPause()
+                        toggleLocalPlayback()
                         revealHUD()
                     } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
@@ -949,7 +954,38 @@ struct PlayerOverlayView: View {
 
     // MARK: - Playback Lifecycle & Quality Switching
 
+    @discardableResult
+    private func toggleLocalPlayback() -> Bool {
+        // A stop, close or late heartbeat is not a request to take over the TV.
+        if !player.isPlaying, let position = handedOffAt {
+            guard !library.isPrivateMode, library.item(id: item.id)?.fileFingerprint == item.fileFingerprint else {
+                showOSD("影片已变更，请重新打开")
+                return false
+            }
+            if player.activeItemId != item.id {
+                startPlayback()
+                return true
+            }
+            let session = library.beginPlayback(item, returningFromCast: true)
+            handedOffAt = nil
+            playbackTicket = session.ticket
+            player.reclaimAfterCast(progressWriter(for: item, ticket: session.ticket))
+            // Keep a local seek. Never fall back to a database position from before the cast.
+            if session.resume > 0, abs(player.currentTime - position) < 2, abs(session.resume - position) >= 2 {
+                if selectedQuality.isTranscoded && !player.canSeekInRAMCache(to: session.resume) {
+                    reloadStream(at: session.resume, quality: selectedQuality)
+                    return true
+                }
+                player.seek(to: session.resume)
+            }
+        }
+        player.togglePlayPause()
+        return true
+    }
+
     private func startPlayback() {
+        handedOffAt = nil
+        player.holdForCast(false)
         let session = library.beginPlayback(item)
         playbackTicket = session.ticket
         let startPos = startFromZero ? 0 : session.resume
@@ -1041,8 +1077,13 @@ struct PlayerOverlayView: View {
                 didFallbackToTranscode = true
                 selectedQuality = .q1080
                 reloadStream(at: resumePos, quality: .q1080)
-            }
-        ) { pos, dur, isTerminating in
+            },
+            onSaveProgress: progressWriter(for: currentItem, ticket: ticket)
+        )
+    }
+
+    private func progressWriter(for currentItem: MediaItem, ticket: UUID) -> (Double, Double, Bool) -> Void {
+        { [library] pos, dur, isTerminating in
             if isTerminating && Thread.isMainThread {
                 MainActor.assumeIsolated {
                     library.savePlaybackProgress(
@@ -1405,8 +1446,7 @@ struct PlayerOverlayView: View {
             switch event.keyCode {
             case 49: // Space
                 let willPause = player.isPlaying
-                player.togglePlayPause()
-                showOSD(willPause ? "已暂停" : "继续播放")
+                if toggleLocalPlayback() { showOSD(willPause ? "已暂停" : "继续播放") }
                 // Always re-arm auto-hide timer if HUD is visible so Space-resume never leaves HUD stuck!
                 if willPause || showHUD { revealHUD() }
                 return nil
@@ -1480,10 +1520,6 @@ struct PlayerOverlayView: View {
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         keyMonitor = nil
         mouseMonitor = nil
-    }
-
-    private func formatTime(_ seconds: Double) -> String {
-        TimeFormatHelper.format(seconds)
     }
 }
 

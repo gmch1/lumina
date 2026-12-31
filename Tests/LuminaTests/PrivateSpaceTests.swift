@@ -120,6 +120,7 @@ final class PrivateSpaceTests: XCTestCase {
         var edited = source
         edited.name = "Should not persist"
         XCTAssertFalse(reopened.saveSource(edited))
+        XCTAssertFalse(reopened.clearAllPlaybackHistory())
         XCTAssertFalse(reopened.upsertScannedItems(sourceId: source.id, items: []))
         try mgr.unlock(pin: "4826")
         XCTAssertThrowsError(try mgr.savePrivatePassword("stale", account: "test", generation: oldGeneration))
@@ -413,7 +414,7 @@ final class PrivateSpaceTests: XCTestCase {
         mgr.lock()
         XCTAssertFalse(mgr.isUnlocked)
 
-        StorageManager.clearPrivatePlaybackHistoryEvenWhileLocked()
+        XCTAssertTrue(StorageManager.clearPrivatePlaybackHistoryEvenWhileLocked())
 
         try mgr.unlock(pin: "4826")
         let privDB2 = DatabaseManager(baseDirectory: mgr.privateRootDirectory, dbFileName: "private.sqlite", isPrivate: true)

@@ -142,17 +142,24 @@ final class LibraryManager: ObservableObject {
         reloadAndProbe()
     }
 
-    func clearActivePlaybackHistory(includeLockedPrivate: Bool = false) {
+    @discardableResult
+    func clearActivePlaybackHistory(includeLockedPrivate: Bool = false) -> Bool {
         let db = activeDatabase
-        DatabaseManager.progressWrites.sync {
-            PlaybackClaims.shared.resetHistory(isPrivate: db.isPrivate)
-            StorageManager.clearPlaybackHistory(database: db)
-            if includeLockedPrivate && !db.isPrivate {
-                PlaybackClaims.shared.resetHistory(isPrivate: true)
+        let (cleared, complete) = DatabaseManager.progressWrites.sync {
+            let active = PlaybackClaims.shared.resetHistory(isPrivate: db.isPrivate) {
+                StorageManager.clearPlaybackHistory(database: db)
+            }
+            guard active, includeLockedPrivate, !db.isPrivate else { return (active, active) }
+            let other = PlaybackClaims.shared.resetHistory(isPrivate: true) {
                 StorageManager.clearPrivatePlaybackHistoryEvenWhileLocked()
             }
+            return (active, other)
         }
-        playbackHistoryCleared()
+        if cleared { playbackHistoryCleared() }
+        if !complete {
+            errorBanner = cleared ? "已清理普通空间，隐私空间的观看进度未能清理" : "观看进度清理失败，请重试"
+        }
+        return complete
     }
 
     func playbackHistoryCleared() {
@@ -357,87 +364,13 @@ final class LibraryManager: ObservableObject {
         }
     }
 
-    func addSMBSource(
-        name: String,
-        contentType: LibraryContentType = .mixed,
-        host: String,
-        port: Int = 445,
-        share: String,
-        subpath: String = "",
-        username: String,
-        password: String
-    ) async throws {
-        try await addRemoteSource(
-            kind: .smb,
-            name: name,
-            contentType: contentType,
-            host: host,
-            port: port,
-            shareOrExport: share,
-            subpath: subpath,
-            username: username,
-            password: password,
-            useTLS: false,
-            allowInsecureTLS: false
-        )
-    }
-
-    func addRemoteSource(
-        kind: SourceKind,
-        name: String,
-        contentType: LibraryContentType = .mixed,
-        host: String,
-        port: Int,
-        shareOrExport: String = "",
-        subpath: String = "",
-        username: String = "",
-        password: String = "",
-        useTLS: Bool = true,
-        allowInsecureTLS: Bool = false
-    ) async throws {
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanShareOrExport: String
-        if kind == .nfs {
-            let trimmed = shareOrExport.trimmingCharacters(in: .whitespacesAndNewlines)
-            cleanShareOrExport = trimmed.isEmpty ? "/" : (trimmed.hasPrefix("/") ? trimmed : "/\(trimmed)")
-        } else {
-            cleanShareOrExport = shareOrExport.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
-        }
-        let cleanSubpath = subpath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
-        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveTLS = (kind == .ftps) ? true : ((kind == .webdav) ? useTLS : false)
-
-        let sourceId = UUID()
-        let displayName: String = {
-            let custom = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !custom.isEmpty { return custom }
-            if !cleanSubpath.isEmpty { return cleanSubpath.split(separator: "/").last.map(String.init) ?? cleanHost }
-            if !cleanShareOrExport.isEmpty { return cleanShareOrExport.split(separator: "/").last.map(String.init) ?? cleanHost }
-            return "\(kind.shortBadge) (\(cleanHost))"
-        }()
-
-        let candidate = MediaSource(
-            id: sourceId,
-            name: displayName,
-            kind: kind,
-            contentType: contentType,
-            smbHost: cleanHost,
-            smbPort: port > 0 ? port : kind.defaultPort,
-            smbShare: cleanShareOrExport.isEmpty ? nil : cleanShareOrExport,
-            smbSubpath: cleanSubpath,
-            smbUsername: cleanUser.isEmpty ? nil : cleanUser,
-            useTLS: effectiveTLS,
-            allowInsecureTLS: allowInsecureTLS
-        )
-
-        guard let access = RemoteSourceAccess.make(for: candidate, passwordOverride: password.isEmpty ? nil : password) else {
+    func saveRemoteSource(_ source: MediaSource, replacing previous: MediaSource?, password: String) async throws {
+        if let previous, shelves.sourcesById[previous.id] == nil { throw CancellationError() }
+        try source.validatePassword(password, replacing: previous)
+        let access = password.isEmpty ? remoteAccess(for: source) : RemoteSourceAccess.make(for: source, passwordOverride: password)
+        guard let access else {
             throw NSError(domain: "Lumina", code: -1, userInfo: [NSLocalizedDescriptionKey: "连接配置不完整"])
         }
-
-        try await verifyAndSave(candidate, replacing: nil, access: access, password: password)
-    }
-
-    private func verifyAndSave(_ source: MediaSource, replacing previous: MediaSource?, access: RemoteSourceAccess, password: String) async throws {
         let revision = spaceRevision
         let database = activeDatabase
         let generation = PrivateSpaceManager.shared.currentSessionGeneration()
@@ -493,83 +426,6 @@ final class LibraryManager: ObservableObject {
                                         password: String, access: RemoteSourceAccess) async throws -> ScanSnapshot? {
         guard source.needsScan(replacing: previous, password: password) else { return nil }
         return try await scanItems(for: source, access: access)
-    }
-
-    func updateRemoteSource(
-        existing: MediaSource,
-        name: String,
-        contentType: LibraryContentType? = nil,
-        host: String,
-        port: Int,
-        shareOrExport: String = "",
-        subpath: String = "",
-        username: String = "",
-        password: String = "",
-        useTLS: Bool = true,
-        allowInsecureTLS: Bool? = nil
-    ) async throws {
-        let kind = existing.kind
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanShareOrExport: String
-        if kind == .nfs {
-            let trimmed = shareOrExport.trimmingCharacters(in: .whitespacesAndNewlines)
-            cleanShareOrExport = trimmed.isEmpty ? "/" : (trimmed.hasPrefix("/") ? trimmed : "/\(trimmed)")
-        } else {
-            cleanShareOrExport = shareOrExport.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
-        }
-        let cleanSubpath = subpath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
-        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveTLS = (kind == .ftps) ? true : ((kind == .webdav) ? useTLS : false)
-
-        guard shelves.sourcesById[existing.id] != nil else { throw CancellationError() }
-        let existingPassword = existing.keychainAccount.flatMap { loadSourcePassword(account: $0) } ?? ""
-        let effectivePassword = password.isEmpty ? existingPassword : password
-
-        var updated = existing
-        if let contentType { updated.contentType = contentType }
-        let customName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !customName.isEmpty {
-            updated.name = customName
-        }
-        updated.smbHost = cleanHost
-        updated.smbPort = port > 0 ? port : kind.defaultPort
-        updated.smbShare = cleanShareOrExport.isEmpty ? nil : cleanShareOrExport
-        updated.smbSubpath = cleanSubpath
-        updated.smbUsername = cleanUser.isEmpty ? nil : cleanUser
-        updated.useTLS = effectiveTLS
-        updated.allowInsecureTLS = allowInsecureTLS ?? existing.allowInsecureTLS
-
-        guard let access = RemoteSourceAccess.make(for: updated, passwordOverride: effectivePassword.isEmpty ? nil : effectivePassword) else {
-            throw NSError(domain: "Lumina", code: -1, userInfo: [NSLocalizedDescriptionKey: "连接配置不完整"])
-        }
-
-        try await verifyAndSave(updated, replacing: existing, access: access, password: password)
-    }
-
-    func updateSMBSource(
-        existing: MediaSource,
-        name: String,
-        contentType: LibraryContentType? = nil,
-        host: String,
-        port: Int = 445,
-        share: String,
-        subpath: String = "",
-        username: String,
-        password: String
-    ) async throws {
-        try await updateRemoteSource(
-            existing: existing,
-            name: name,
-            contentType: contentType,
-            host: host,
-            port: port,
-            shareOrExport: share,
-            subpath: subpath,
-            username: username,
-            password: password,
-            useTLS: false,
-            allowInsecureTLS: false
-        )
     }
 
     func removeSource(_ source: MediaSource) {
@@ -1245,21 +1101,6 @@ final class LibraryManager: ObservableObject {
         return KeychainService.loadPassword(account: account)
     }
 
-    func smbConfig(for source: MediaSource) -> SMBConfig? {
-        guard source.kind == .smb,
-              let host = source.smbHost,
-              let share = source.smbShare else { return nil }
-        let password = source.keychainAccount.flatMap { loadSourcePassword(account: $0) }
-        return SMBConfig(
-            host: host,
-            port: source.smbPort,
-            share: share,
-            subpath: source.smbSubpath,
-            username: source.smbUsername,
-            password: password
-        )
-    }
-
     func remoteAccess(for source: MediaSource) -> RemoteSourceAccess? {
         let password = source.keychainAccount.flatMap { loadSourcePassword(account: $0) }
         return RemoteSourceAccess.make(for: source, passwordOverride: password)
@@ -1316,13 +1157,16 @@ final class LibraryManager: ObservableObject {
 
     private var historyClearedAt = Date.distantPast
 
-    func beginPlayback(_ item: MediaItem) -> (ticket: UUID, resume: Double) {
+    func beginPlayback(_ item: MediaItem, returningFromCast: Bool = false) -> (ticket: UUID, resume: Double) {
         let priv = isPrivateMode
         let db = activeDatabase
         let itemId = item.id
         let fingerprint = item.fileFingerprint
         let fallback = item.isInProgress ? item.playbackPosition : 0
         return DatabaseManager.progressWrites.sync {
+            if returningFromCast && !priv {
+                return PlaybackClaims.shared.reclaimAfterCast(itemId)
+            }
             let ticket = PlaybackClaims.shared.begin(itemId, isPrivate: priv)
             let resume = db.fetchResumePosition(itemId: itemId, fingerprint: fingerprint) ?? fallback
             return (ticket, resume)
@@ -1412,9 +1256,11 @@ final class LibraryManager: ObservableObject {
         let writtenAt: Date? = DatabaseManager.progressWrites.sync {
             let before = bridge == nil ? 0 : db.currentDataVersion()
             let now = PlaybackClaims.shared.nextTimestamp()
-            PlaybackClaims.shared.invalidate(item.id, isPrivate: db.isPrivate)
-            guard db.updatePlaybackProgress(itemId: item.id, fingerprint: item.fileFingerprint,
-                                            position: position, duration: nil, isWatched: watched, playedAt: now) else { return nil }
+            let saved = PlaybackClaims.shared.commitEdit(item.id, isPrivate: db.isPrivate) {
+                db.updatePlaybackProgress(itemId: item.id, fingerprint: item.fileFingerprint,
+                                          position: position, duration: nil, isWatched: watched, playedAt: now)
+            }
+            guard saved else { return nil }
             bridge?.patchLocalProgress(itemId: item.id, position: position, duration: nil,
                 watched: watched, playedAt: now, before: before, after: db.currentDataVersion())
             return now

@@ -64,7 +64,7 @@ struct SettingsSheet: View {
     @State private var stats = StorageStats()
     @State private var openSubtitlesKey = ""
     @State private var assrtToken = ""
-    @State private var feedbackMessage: String?
+    @State private var feedback: (text: String, failed: Bool)?
     @State private var confirmClearThumbnails = false
     @State private var confirmClearHistory = false
     @State private var confirmResetPrivate = false
@@ -123,7 +123,7 @@ struct SettingsSheet: View {
             .padding(.horizontal, 24)
             .padding(.bottom, 16)
             .onChange(of: selectedTab) { _, _ in
-                feedbackMessage = nil
+                feedback = nil
             }
 
             Divider().opacity(0.25)
@@ -143,17 +143,18 @@ struct SettingsSheet: View {
                         securityTabView
                     }
 
-                    if let feedbackMessage {
+                    if let feedback {
+                        let tint: Color = feedback.failed ? .orange : .green
                         HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                            Text(feedbackMessage)
+                            Image(systemName: feedback.failed ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(tint)
+                            Text(feedback.text)
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.9))
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
                     }
                 }
                 .padding(24)
@@ -176,28 +177,22 @@ struct SettingsSheet: View {
             Button("清空并重新生成", role: .destructive) {
                 library.clearAndRegenerateThumbnails()
                 refreshStats()
-                feedbackMessage = "已清空封面缓存，后台重新生成中"
+                feedback = ("已清空封面缓存，后台重新生成中", false)
             }
             Button("取消", role: .cancel) {}
         }
         .confirmationDialog(library.isPrivateMode ? "确定清除隐私空间的观看进度？" : "选择要清理的观看进度范围", isPresented: $confirmClearHistory) {
             if library.isPrivateMode {
                 Button("清理隐私观看进度", role: .destructive) {
-                    library.clearActivePlaybackHistory(includeLockedPrivate: false)
-                    refreshStats()
-                    feedbackMessage = "已清理隐私空间观看进度"
+                    clearHistory("隐私空间")
                 }
             } else {
                 Button("仅清理普通空间", role: .destructive) {
-                    library.clearActivePlaybackHistory(includeLockedPrivate: false)
-                    refreshStats()
-                    feedbackMessage = "已清理普通空间观看进度"
+                    clearHistory("普通空间")
                 }
                 if PrivateSpaceManager.shared.isConfigured {
                     Button("清理全部空间（含隐私空间）", role: .destructive) {
-                        library.clearActivePlaybackHistory(includeLockedPrivate: true)
-                        refreshStats()
-                        feedbackMessage = "已清理全部空间观看进度"
+                        clearHistory("全部空间", includePrivate: true)
                     }
                 }
             }
@@ -214,7 +209,7 @@ struct SettingsSheet: View {
         }
         .sheet(isPresented: $showChangePinSheet) {
             PrivatePinSheet(mode: .changePin) {
-                feedbackMessage = "4 位数字密码已修改"
+                feedback = ("4 位数字密码已修改", false)
             }
         }
     }
@@ -269,7 +264,7 @@ struct SettingsSheet: View {
                         get: { remoteServer.isEnabledPreference },
                         set: { enabled in
                             remoteServer.setEnabled(enabled)
-                            feedbackMessage = enabled ? "网页服务已开启" : "网页服务已关闭"
+                            feedback = (enabled ? "网页服务已开启" : "网页服务已关闭", false)
                         }
                     ))
                     .labelsHidden()
@@ -290,7 +285,7 @@ struct SettingsSheet: View {
                         remotePortText = "\(clamped)"
                         remoteServer.configuredPort = clamped
                         remoteServer.restartWithConfiguredPort()
-                        feedbackMessage = "端口已更新为 \(clamped)"
+                        feedback = ("端口已更新为 \(clamped)", false)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -354,7 +349,7 @@ struct SettingsSheet: View {
                                         Button("复制地址") {
                                             NSPasteboard.general.clearContents()
                                             NSPasteboard.general.setString(primaryURL, forType: .string)
-                                            feedbackMessage = "已复制 \(primaryURL)"
+                                            feedback = ("已复制 \(primaryURL)", false)
                                         }
                                         .buttonStyle(.bordered)
                                         .controlSize(.small)
@@ -392,7 +387,7 @@ struct SettingsSheet: View {
                                     Button("复制") {
                                         NSPasteboard.general.clearContents()
                                         NSPasteboard.general.setString(urlStr, forType: .string)
-                                        feedbackMessage = "已复制 \(urlStr)"
+                                        feedback = ("已复制 \(urlStr)", false)
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
@@ -564,7 +559,7 @@ struct SettingsSheet: View {
                 ) {
                     let res = StorageManager.pruneOrphansAndOptimize(clearSubtitles: true, forceVacuum: true, database: library.activeDatabase)
                     refreshStats()
-                    feedbackMessage = "已清理 \(res.removedFiles) 个文件（释放 \(StorageStats.format(res.freedBytes))）"
+                    feedback = ("已清理 \(res.removedFiles) 个文件（释放 \(StorageStats.format(res.freedBytes))）", false)
                 }
 
                 actionRow(
@@ -622,7 +617,7 @@ struct SettingsSheet: View {
                     Button("保存") {
                         SubtitleService.openSubtitlesAPIKey = openSubtitlesKey
                         SubtitleService.assrtToken = assrtToken
-                        feedbackMessage = "字幕配置已保存"
+                        feedback = ("字幕配置已保存", false)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -759,6 +754,12 @@ struct SettingsSheet: View {
             Text(label).font(.caption2).foregroundStyle(.secondary)
             Text(value).font(.caption.monospaced().weight(.medium)).foregroundStyle(.white.opacity(0.88))
         }
+    }
+
+    private func clearHistory(_ scope: String, includePrivate: Bool = false) {
+        let cleared = library.clearActivePlaybackHistory(includeLockedPrivate: includePrivate)
+        refreshStats()
+        feedback = cleared ? ("已清理\(scope)观看进度", false) : (library.errorBanner ?? "清理失败，请重试", true)
     }
 
     private func refreshStats() {

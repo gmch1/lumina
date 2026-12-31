@@ -145,6 +145,7 @@ final class BackgroundTaskCenter: ObservableObject {
 
     func recordScan(_ source: MediaSource, error: Error?) {
         schedule.record(source.id, failed: error != nil)
+        if error == nil { DLNAHost.shared.refreshNextEpisode(sourceID: source.id) }
         guard source.kind != .local else { return }
         let key = source.id.uuidString
         guard let error else {

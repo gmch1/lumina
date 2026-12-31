@@ -75,6 +75,10 @@ flowchart TD
 
 ## 4. 实施进度与目标行为
 
+Mac 添加和编辑网络库、网页及 Android 提交的连接配置，统一由 [MediaSource.remote](../Sources/Lumina/Models/MediaSource.swift) 处理。SMB 共享名里多出的目录会并入子路径，NFS 保留根导出路径 `/`，WebDAV 根据 HTTPS 开关选择默认端口。
+
+已保存的密码只供原连接使用。更换协议、主机、端口、账号，切换 WebDAV 的 HTTPS 设置或放宽证书校验时，需要重新输入密码。客户端负责提示，Mac 在读取凭据和连接 NAS 之前检查，写库时再次检查。仅改名称或共享目录可以沿用原密码。
+
 ### 本轮实现
 
 | 优先级 | 已改动 | 限制与后续验证 |

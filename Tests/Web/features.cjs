@@ -50,7 +50,7 @@ async function check(b, width) {
     if (u === '/api/library')
       return r.fulfill({
         json: {
-          sources: [{ id: 's', kind: 'SMB', kindRaw: 'smb', name: '家庭' }],
+          sources: [{ id: 's', kind: 'SMB', kindRaw: 'smb', name: '家庭', host: 'old.invalid', port: 445, username: 'viewer', share: 'Films', hasPassword: true }],
           allItems: items,
           continueWatchingIds: ['2', '1'],
           recentlyAddedIds: ['1'],
@@ -140,6 +140,18 @@ async function check(b, width) {
   assert.equal(await p.inputValue('#asPort'), '9443')
   await click('#asSubmitBtn')
   await p.getByText(/共索引 30 .*跳过 3/).waitFor()
+  if (width === 390) await click('[data-tab=more]')
+  await click('[data-src-more=s]')
+  await click('#smEditBtn')
+  await p.fill('#asHost', 'changed.invalid')
+  await click('#asSubmitBtn')
+  await p.locator('.as-error').getByText(/重新输入密码/).waitFor()
+  assert.equal(writes.filter(([url]) => url.endsWith('/sources/s/update')).length, 0)
+  await p.fill('#asPassword', 'fixture')
+  await click('#asSubmitBtn')
+  await p.locator('#addSourceModal').waitFor({state:'detached'})
+  assert.equal(writes.filter(([url]) => url.endsWith('/sources/s/update')).length, 1)
+  if (width === 390) await p.keyboard.press('Escape')
   await click('[data-open-source]')
   await click('[data-src-mode=folders]')
   await click('[data-folder-path="Album"]')

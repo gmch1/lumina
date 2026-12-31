@@ -13,6 +13,7 @@ final class PlaybackClaims: @unchecked Sendable {
         var touched = Date()
         let request: String?
         var sequence = 0
+        var castPosition: Double?
     }
     private let activityLock = NSLock()
     private var lastActivity = Date.distantPast
@@ -56,6 +57,19 @@ final class PlaybackClaims: @unchecked Sendable {
         return ticket
     }
 
+    // Preserve even short, unflushed casts until ownership changes. A delayed
+    // report from a previous renderer cannot overwrite a newer session.
+    func confirmCast(_ item: UUID, ticket: UUID, position: Double) {
+        let key = Key(item: item, isPrivate: false)
+        guard owners[key]?.ticket == ticket, position.isFinite, position >= 0 else { return }
+        owners[key]?.castPosition = position
+    }
+
+    func reclaimAfterCast(_ item: UUID) -> (ticket: UUID, resume: Double) {
+        let position = owners[Key(item: item, isPrivate: false)]?.castPosition ?? 0
+        return (begin(item, isPrivate: false), position)
+    }
+
     enum Decision { case write, duplicate, superseded, expired }
 
     func decision(_ item: UUID, isPrivate: Bool, ticket: UUID?, sequence: Int?) -> Decision {
@@ -75,15 +89,25 @@ final class PlaybackClaims: @unchecked Sendable {
         return true
     }
 
+    /// Execute on the progress queue. A stale fingerprint or failed write must
+    /// leave the current player's ownership intact.
+    func commitEdit(_ item: UUID, isPrivate: Bool, write: () -> Bool) -> Bool {
+        guard write() else { return false }
+        invalidate(item, isPrivate: isPrivate)
+        return true
+    }
+
     func invalidate(_ item: UUID, isPrivate: Bool) {
         let key = Key(item: item, isPrivate: isPrivate)
         if owners[key] != nil { owners[key] = Owner(ticket: UUID(), request: nil) }
     }
 
-    func resetHistory(isPrivate: Bool) {
+    func resetHistory(isPrivate: Bool, write: () -> Bool) -> Bool {
+        guard write() else { return false }
         for key in Array(owners.keys) where key.isPrivate == isPrivate {
             invalidate(key.item, isPrivate: isPrivate)
         }
+        return true
     }
 
     func clear(isPrivate: Bool) {

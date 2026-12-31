@@ -1383,11 +1383,16 @@ final class RemoteWebServer: ObservableObject {
 
         if method == "POST" && segments == ["clear-progress"] {
             do {
-                try apiState.withSourceSession(sourceSession) {
+                let cleared = try apiState.withSourceSession(sourceSession) {
                     DatabaseManager.progressWrites.sync {
-                        PlaybackClaims.shared.resetHistory(isPrivate: isPriv)
-                        StorageManager.clearPlaybackHistory(database: db)
+                        PlaybackClaims.shared.resetHistory(isPrivate: isPriv) {
+                            StorageManager.clearPlaybackHistory(database: db)
+                        }
                     }
+                }
+                guard cleared else {
+                    sendJSON(connection, status: "500 Internal Server Error", payload: ["error": "观看进度清理失败，请重试"])
+                    return
                 }
             } catch {
                 sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私会话已失效"])
@@ -2433,107 +2438,34 @@ final class RemoteWebServer: ObservableObject {
             return
         }
 
-        let contentTypeRaw = (json["contentType"] as? String) ?? LibraryContentType.mixed.rawValue
-        let contentType = LibraryContentType(rawValue: contentTypeRaw) ?? .mixed
-        let customName = ((json["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let sourceId = existingSource?.id ?? UUID()
-        let candidate: MediaSource
         let suppliedPassword = (json["password"] as? String) ?? ""
-        let existingSavedPassword: String? = existingSource?.keychainAccount.flatMap { account in
-            isPriv
-                ? PrivateSpaceManager.shared.loadPrivatePassword(account: account)
-                : KeychainService.loadPassword(account: account)
-        }
-        let effectivePassword: String = {
-            if !suppliedPassword.isEmpty { return suppliedPassword }
-            if existingSource != nil, kind != .local && kind != .nfs {
-                return existingSavedPassword ?? ""
-            }
-            return ""
-        }()
-
         if kind == .local || existingSource?.kind == .local {
             sendJSON(connection, status: "403 Forbidden", payload: ["error": "出于安全考虑，Mac 本地目录仅支持在 Mac 端应用中管理"])
             return
         }
 
-        let cleanHost = ((json["host"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanHost.isEmpty else {
-            sendJSON(connection, status: "400 Bad Request", payload: ["error": "请填写主机 / IP 地址"])
+        let candidate: MediaSource
+        do {
+            let rawPort = (json["port"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            let port = (json["port"] as? Int) ?? (rawPort.isEmpty ? nil : (Int(rawPort) ?? 0))
+            candidate = try MediaSource.remote(
+                replacing: existingSource, kind: kind, name: json["name"] as? String ?? "",
+                contentType: LibraryContentType(rawValue: json["contentType"] as? String ?? "") ?? .mixed,
+                host: json["host"] as? String ?? "", port: port,
+                shareOrExport: json["shareOrExport"] as? String ?? "", subpath: json["subpath"] as? String ?? "",
+                username: json["username"] as? String ?? "", useTLS: json["useTLS"] as? Bool ?? true,
+                allowInsecureTLS: (json["allowInsecureTLS"] as? Bool) ?? existingSource?.allowInsecureTLS ?? false
+            )
+            try candidate.validatePassword(suppliedPassword, replacing: existingSource)
+        } catch {
+            sendJSON(connection, status: "400 Bad Request", payload: ["error": error.localizedDescription])
             return
         }
-
-        let useTLS: Bool
-        if kind == .ftps {
-            useTLS = true
-        } else if kind == .webdav {
-            useTLS = (json["useTLS"] as? Bool) ?? true
-        } else {
-            useTLS = false
-        }
-        let allowInsecureTLS = (json["allowInsecureTLS"] as? Bool) ?? existingSource?.allowInsecureTLS ?? false
-
-        let defaultPort = (kind == .webdav) ? (useTLS ? 5006 : 5005) : kind.defaultPort
-        let parsedPort = (json["port"] as? Int) ?? Int((json["port"] as? String) ?? "") ?? defaultPort
-        let effectivePort = parsedPort > 0 ? parsedPort : defaultPort
-
-        var cleanShareOrExport = ((json["shareOrExport"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        var cleanSubpath = ((json["subpath"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
-
-        if kind == .smb {
-            let parts = cleanShareOrExport
-                .replacingOccurrences(of: "\\", with: "/")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-                .split(separator: "/", omittingEmptySubsequences: true)
-                .map(String.init)
-            guard let first = parts.first else {
-                sendJSON(connection, status: "400 Bad Request", payload: ["error": "请填写 NAS 的 SMB 共享文件夹名（如 download）"])
-                return
-            }
-            cleanShareOrExport = first
-            let extraSub = parts.dropFirst().joined(separator: "/")
-            if !extraSub.isEmpty {
-                cleanSubpath = cleanSubpath.isEmpty ? extraSub : "\(extraSub)/\(cleanSubpath)"
-            }
-        } else if kind == .nfs {
-            guard !cleanShareOrExport.isEmpty else {
-                sendJSON(connection, status: "400 Bad Request", payload: ["error": "请填写 NFS 导出路径（如 /volume1/video）"])
-                return
-            }
-            if !cleanShareOrExport.hasPrefix("/") {
-                cleanShareOrExport = "/\(cleanShareOrExport)"
-            }
-            if cleanShareOrExport.count > 1 && cleanShareOrExport.hasSuffix("/") {
-                cleanShareOrExport.removeLast()
-            }
-        }
-
-        let cleanUser = ((json["username"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayName: String = {
-            if !customName.isEmpty { return customName }
-            if !cleanSubpath.isEmpty { return cleanSubpath.split(separator: "/").last.map(String.init) ?? cleanHost }
-            if !cleanShareOrExport.isEmpty { return cleanShareOrExport.split(separator: "/").last.map(String.init) ?? cleanHost }
-            return "\(kind.shortBadge) (\(cleanHost))"
-        }()
-
-        candidate = MediaSource(
-            id: sourceId,
-            name: displayName,
-            kind: kind,
-            contentType: contentType,
-            smbHost: cleanHost,
-            smbPort: effectivePort,
-            smbShare: cleanShareOrExport.isEmpty ? nil : cleanShareOrExport,
-            smbSubpath: cleanSubpath,
-            smbUsername: cleanUser.isEmpty ? nil : cleanUser,
-            keychainAccount: kind == .nfs ? nil : existingSource?.keychainAccount,
-            useTLS: useTLS,
-            allowInsecureTLS: allowInsecureTLS,
-            lastScannedAt: existingSource?.lastScannedAt
-        )
-
-        guard let access = RemoteSourceAccess.make(for: candidate, passwordOverride: effectivePassword.isEmpty ? nil : effectivePassword) else {
+        let effectivePassword = suppliedPassword.isEmpty ? candidate.keychainAccount.flatMap { account in
+            isPriv ? PrivateSpaceManager.shared.loadPrivatePassword(account: account)
+                   : KeychainService.loadPassword(account: account)
+        } : suppliedPassword
+        guard let access = RemoteSourceAccess.make(for: candidate, passwordOverride: effectivePassword) else {
             sendJSON(connection, status: "400 Bad Request", payload: ["error": "连接配置不完整"])
             return
         }

@@ -139,6 +139,7 @@ final class DLNAHost: ObservableObject {
     private var webOrigin = false
     @Published private(set) var activeSubtitles: [DLNASubtitleOption] = []
     @Published private(set) var activeSubtitleIndex: Int?
+    private var refreshNext: Task<Void, Never>?
     private var pendingItem: UUID?
     var activeItemID: UUID? { activeItem }
     private var progressTicket = UUID()
@@ -400,8 +401,26 @@ final class DLNAHost: ObservableObject {
         }
     }
 
+    func refreshNextEpisode(sourceID: UUID) {
+        guard let playing = activeItemSnapshot, playing.mediaKind == .episode,
+              playing.sourceId == sourceID, let endpoint else { return }
+        refreshNext?.cancel()
+        refreshNext = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let next = await Task.detached(priority: .utility) {
+                endpoint.library().flatMap { CastContinuation.next(playing: playing, catalog: $0.catalog.items) }
+            }.value
+            guard let self, !Task.isCancelled, self.activeItem == playing.id, self.endpoint === endpoint else { return }
+            self.nextEpisode = next
+            if next == nil { self.autoNext = false }
+        }
+    }
+
     func retireItems(_ ids: Set<UUID>) {
-        if let nextEpisode, ids.contains(nextEpisode.id) { self.nextEpisode = nil; autoNext = false }
+        if let nextEpisode, ids.contains(nextEpisode.id) {
+            self.nextEpisode = nil
+            refreshNextEpisode(sourceID: nextEpisode.sourceId)
+        }
         if let pendingItem, ids.contains(pendingItem) { transportTask?.cancel() }
         guard let activeItem, ids.contains(activeItem) else { return }
         transportTask?.cancel()
@@ -411,6 +430,12 @@ final class DLNAHost: ObservableObject {
     private func confirmPosition(_ seconds: Double, force: Bool = false) {
         lastReport = Date()
         confirmedPosition = seconds
+        if let id = activeItem {
+            let ticket = progressTicket
+            DatabaseManager.progressWrites.async {
+                PlaybackClaims.shared.confirmCast(id, ticket: ticket, position: seconds)
+            }
+        }
         position = seconds
         flushCastProgress(force: force)
     }
@@ -454,6 +479,8 @@ final class DLNAHost: ObservableObject {
         RemoteWebServer.shared.stopDLNATranscodes()
         activeItem = nil
         activeItemSnapshot = nil
+        refreshNext?.cancel()
+        refreshNext = nil
         nextEpisode = nil
         autoNext = false
         webOrigin = false
@@ -523,10 +550,11 @@ final class DLNAHost: ObservableObject {
                         if advance {
                             Task { @MainActor [weak self] in
                                 guard let self, self.controlRevision == revision, self.activeItem == itemId,
-                                      self.activeID == deviceID, !self.busy else { return }
+                                      self.activeID == deviceID, self.autoNext, !self.busy else { return }
                                 do { try await self.control(deviceID: deviceID, action: "next", fromWeb: self.webOrigin) }
                                 catch {
-                                    if self.activeItem == itemId && self.activeID == deviceID {
+                                    if self.activeItem == itemId && self.activeID == deviceID &&
+                                        !self.busy && self.controlRevision == (revision &+ 1) {
                                         self.resetPlayback(persistProgress: true)
                                     }
                                 }
@@ -580,31 +608,12 @@ final class DLNAHost: ObservableObject {
         guard !busy else { throw DLNAError.busy }
         guard let renderer = devices.first(where: { $0.id == deviceID }) else { throw DLNAError.unavailable }
         guard seconds.isFinite, seconds >= 0, seconds <= 604800 else { throw DLNAError.invalid }
-        if action == "next" {
-            guard activeID == deviceID, let cached = nextEpisode else { throw DLNAError.unavailable }
-            let startGen = generation
-            let startRev = controlRevision
-            let previousItem = activeItem
-            let freshLibrary = await Task.detached { endpoint.library() }.value
-            guard startGen == generation, startRev == controlRevision, activeID == deviceID,
-                  activeItem == previousItem, !busy else { throw DLNAError.unavailable }
-            let enabled = autoNext
-            let target: MediaItem = {
-                if let catalog = freshLibrary?.catalog {
-                    if let updated = catalog.items[cached.id] { return updated }
-                    if let current = activeItem.flatMap({ catalog.items[$0] }),
-                       let recomputed = CastContinuation.next(after: current, shared: Array(catalog.items.values)) {
-                        return recomputed
-                    }
-                }
-                return cached
-            }()
-            try await control(deviceID: deviceID, action: "cast", itemID: target.id,
-                              fingerprint: target.fileFingerprint, mode: compatible ? "compat" : "auto",
-                              seconds: target.isInProgress ? target.playbackPosition : 0, fromWeb: fromWeb)
-            if activeItem == target.id { autoNext = enabled && self.nextEpisode != nil }
-            return
-        }
+        let advancing = action == "next"
+        let starting = action == "cast" || advancing
+        let playing = activeItemSnapshot
+        if advancing && (activeID != deviceID || playing == nil) { throw DLNAError.unavailable }
+        let continueSeries = advancing && autoNext
+        let castMode = advancing ? (compatible ? "compat" : "auto") : mode
         if action == "autoOn" || action == "autoOff" {
             guard activeID == deviceID, nextEpisode != nil else { throw DLNAError.unavailable }
             autoNext = action == "autoOn"
@@ -614,9 +623,9 @@ final class DLNAHost: ObservableObject {
         let run = generation
         controlRevision &+= 1
         // Reserve the target while subtitle lookup and SOAP setup are in flight.
-        if action == "cast" { lastSeen[renderer.id] = Date() }
+        if starting { lastSeen[renderer.id] = Date() }
         busy = true
-        pendingItem = action == "cast" ? itemID : nil
+        pendingItem = advancing ? playing?.id : (starting ? itemID : nil)
         webCommand = fromWeb
         defer {
             if run == generation {
@@ -628,28 +637,40 @@ final class DLNAHost: ObservableObject {
         }
         let task = Task<Void, Error> {
             try Task.checkCancellation()
-            if action == "cast" {
-                guard let itemID, ["auto", "direct", "compat"].contains(mode) else { throw DLNAError.invalid }
-                let library = await Task.detached { endpoint.library() }.value
-                guard let catalog = library?.catalog, let item = catalog.items[itemID],
-                      let src = library?.sources[item.sourceId],
-                      item.fileFingerprint == fingerprint, item.mediaKind != .photo else { throw DLNAError.forbidden }
-                let server = RemoteWebServer.shared
-                let (subs, following) = await Task.detached(priority: .utility) {
-                    (server.discoverDLNASubtitles(item: item, source: src),
-                     CastContinuation.next(after: item, shared: Array(catalog.items.values)))
+            if starting {
+                guard ["auto", "direct", "compat"].contains(castMode) else { throw DLNAError.invalid }
+                // Reserve the transport before awaiting the catalog so two Next commands
+                // cannot race. Never use the cached UI suggestion as the playback target.
+                let (library, target) = await Task.detached { () -> (DLNAEndpoint.Library?, MediaItem?) in
+                    guard let library = endpoint.library() else { return (nil, nil) }
+                    if advancing, let playing {
+                        return (library, CastContinuation.next(playing: playing, catalog: library.catalog.items))
+                    }
+                    return (library, itemID.flatMap { library.catalog.items[$0] })
                 }.value
                 try Task.checkCancellation()
-                var convert = mode == "compat"
-                if mode == "auto" { convert = await renderer.prefersCompatibility(for: item) }
+                guard let library, let item = target, let src = library.sources[item.sourceId],
+                      (advancing || item.fileFingerprint == fingerprint), item.mediaKind != .photo
+                else { throw DLNAError.forbidden }
+                self.pendingItem = item.id
+                let catalog = library.catalog
+                let startSeconds = advancing ? (item.isInProgress ? item.playbackPosition : 0) : seconds
+                guard startSeconds.isFinite, (0...604800).contains(startSeconds) else { throw DLNAError.invalid }
+                let server = RemoteWebServer.shared
+                let subs = await Task.detached(priority: .utility) {
+                    server.discoverDLNASubtitles(item: item, source: src)
+                }.value
+                try Task.checkCancellation()
+                var convert = castMode == "compat"
+                if castMode == "auto" { convert = await renderer.prefersCompatibility(for: item) }
                 try Task.checkCancellation()
                 guard !fromWeb || self.webControl else { throw DLNAError.forbidden }
                 let chosenSub: Int? = {
-                    guard let requested = subtitleIndex, requested >= 0 else { return nil }
+                    guard !advancing, let requested = subtitleIndex, requested >= 0 else { return nil }
                     return subs.contains(where: { $0.id == requested }) ? requested : nil
                 }()
                 let base = "http://\(renderer.localIP):\(endpoint.port)"
-                let startPos = (convert && seconds > 1) ? seconds : 0
+                let startPos = (convert && startSeconds > 1) ? startSeconds : 0
                 let uri = DLNACatalog.resource(item, base: base, compatible: convert, startSeconds: startPos)
                 let subURL = chosenSub.map { "\(base)/dlna/sub/\(item.id.uuidString)/\($0).srt" }
                 let metadata = catalog.didl([item.id.uuidString], base: base, compatible: convert, startSeconds: startPos, subtitleURL: subURL)
@@ -681,7 +702,10 @@ final class DLNAHost: ObservableObject {
                     PlaybackClaims.shared.begin(item.id, isPrivate: false)
                 }
                 self.activeID = renderer.id
-                self.nextEpisode = following
+                // Scans can finish while the renderer is loading. Use the same
+                // fresh catalog lookup for startup and subsequent changes.
+                self.autoNext = continueSeries
+                self.refreshNextEpisode(sourceID: item.sourceId)
                 self.webOrigin = fromWeb
                 self.playingTitle = item.title
                 self.duration = item.duration
@@ -695,15 +719,17 @@ final class DLNAHost: ObservableObject {
                     self.seekSettleUntil = Date().addingTimeInterval(4.5)
                 }
                 self.follow(renderer.id, itemId: item.id)
-                if seconds > 1 && !convert {
-                    let resumed = (try? await renderer.resumePlayback(at: seconds)) ?? false
+                if startSeconds > 1 && !convert {
+                    let resumed = (try? await renderer.resumePlayback(at: startSeconds)) ?? false
                     try Task.checkCancellation()
                     if resumed {
-                        self.position = seconds
-                        self.lastPersistedPosition = seconds
+                        self.position = startSeconds
+                        self.lastPersistedPosition = startSeconds
                         self.seekSettleUntil = Date().addingTimeInterval(4.5)
                     }
                 }
+                await self.refreshNext?.value
+                try Task.checkCancellation()
             } else if action == "subtitle" {
                 guard renderer.id == self.activeID, let activeID = self.activeItem,
                       let library = await Task.detached(operation: { endpoint.library() }).value,

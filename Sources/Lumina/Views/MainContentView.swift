@@ -910,10 +910,6 @@ struct MainContentView: View {
         library.item(id: item.id) ?? item
     }
 
-    private func refreshedSeries(_ series: SeriesGroup) -> SeriesGroup {
-        library.seriesGroups.first(where: { $0.id == series.id }) ?? series
-    }
-
     private func startPlayback(_ item: MediaItem, fromStart: Bool) {
         activePlaybackStartFromZero = fromStart
         activePlaybackItem = refreshedItem(item)

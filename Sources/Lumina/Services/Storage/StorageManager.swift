@@ -15,7 +15,6 @@ struct StorageStats {
     var databaseBytes: Int64 = 0
 
     var subtitleBytes: Int64 { tempSubtitleBytes + savedSubtitleBytes }
-    var subtitleCount: Int { tempSubtitleCount + savedSubtitleCount }
 
     var totalBytes: Int64 {
         thumbnailBytes + subtitleBytes + databaseBytes
@@ -184,25 +183,25 @@ enum StorageManager {
     }
 
     /// Clears all encrypted playback positions and watched states while keeping libraries and thumbnails.
-    static func clearPlaybackHistory(database db: DatabaseManager = .shared) {
-        db.clearAllPlaybackHistory()
+    static func clearPlaybackHistory(database db: DatabaseManager = .shared) -> Bool {
+        guard db.clearAllPlaybackHistory() else { return false }
         db.vacuumDatabase()
+        return true
     }
 
     /// Safely clears playback progress in Private Space (`private.sqlite`) EVEN WHILE LOCKED,
     /// without needing the 4-digit PIN or reading/decrypting any private titles or paths.
-    static func clearPrivatePlaybackHistoryEvenWhileLocked() {
+    static func clearPrivatePlaybackHistoryEvenWhileLocked() -> Bool {
         let dbURL = PrivateSpaceManager.shared.privateRootDirectory.appendingPathComponent("private.sqlite")
-        guard FileManager.default.fileExists(atPath: dbURL.path) else { return }
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return true }
         var db: OpaquePointer?
-        guard sqlite3_open(dbURL.path, &db) == SQLITE_OK, let db else { return }
+        let result = sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE, nil)
         defer { sqlite3_close(db) }
-        let sql = """
-        PRAGMA busy_timeout = 5000;
-        PRAGMA synchronous = NORMAL;
-        UPDATE media_items SET playback_position = 0, is_watched = 0, last_played_at = NULL, encrypted_playback = NULL;
-        PRAGMA wal_checkpoint(PASSIVE);
-        """
-        sqlite3_exec(db, sql, nil, nil, nil)
+        guard result == SQLITE_OK, let db else { return false }
+        sqlite3_busy_timeout(db, 5000)
+        guard sqlite3_exec(db, DatabaseManager.clearHistorySQL, nil, nil, nil) == SQLITE_OK else { return false }
+        // Maintenance failing after a committed edit must not revive the old progress writer.
+        sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_PASSIVE, nil, nil)
+        return true
     }
 }

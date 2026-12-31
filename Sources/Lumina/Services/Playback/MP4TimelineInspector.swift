@@ -129,14 +129,6 @@ enum MP4TimelineInspector {
         return inspect(reader: reader)
     }
 
-    static func inspectSMB(config: SMBConfig, relativePath: String) -> MP4TimelineInspectResult {
-        guard isCandidateExtension(relativePath),
-              let reader = SMBFileByteReader(config: config, relativePath: relativePath) else {
-            return .notMP4
-        }
-        return inspect(reader: reader)
-    }
-
     private final class MemorySliceByteReader: RandomAccessByteReader {
         let baseOffset: Int64
         let data: Data

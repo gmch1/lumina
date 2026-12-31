@@ -7,10 +7,6 @@ enum RemoteWebUI {
     static let appCSSData: Data = loadAsset(name: "app", ext: "css")
     static let appJSData: Data = loadAsset(name: "app", ext: "js")
 
-    static var indexHTML: String {
-        String(data: indexHTMLData, encoding: .utf8) ?? ""
-    }
-
     private static func loadAsset(name: String, ext: String) -> Data {
         // 1. Standalone macOS .app bundle (`Contents/Resources/Web/...`)
         if let url = Bundle.main.url(forResource: name, withExtension: ext, subdirectory: "Web"),

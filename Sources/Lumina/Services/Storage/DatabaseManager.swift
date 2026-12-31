@@ -593,6 +593,7 @@ final class DatabaseManager: @unchecked Sendable {
     func persistRemoteSource(_ candidate: MediaSource, replacing previous: MediaSource?,
                              password: String, scan: ScanSnapshot? = nil) throws -> (source: MediaSource, retiredIDs: [UUID]) {
         try Task.checkCancellation()
+        try candidate.validatePassword(password, replacing: previous)
         if let previous, !candidate.hasSameLocation(as: previous), scan?.skipped.isEmpty != true {
             throw NSError(domain: "LuminaSource", code: 409, userInfo: [
                 NSLocalizedDescriptionKey: "新位置未能完整扫描，已保留原媒体库和连接设置"
@@ -983,11 +984,13 @@ final class DatabaseManager: @unchecked Sendable {
         }
     }
 
-    func clearAllPlaybackHistory() {
-        try? queue.sync {
-            try authorizedWrite {
-                execute("UPDATE media_items SET playback_position = 0, is_watched = 0, last_played_at = NULL, encrypted_playback = NULL;")
-            }
+    static let clearHistorySQL = "UPDATE media_items SET playback_position = 0, is_watched = 0, last_played_at = NULL, encrypted_playback = NULL;"
+
+    func clearAllPlaybackHistory() -> Bool {
+        queue.sync {
+            (try? authorizedWrite {
+                sqlite3_exec(db, Self.clearHistorySQL, nil, nil, nil) == SQLITE_OK
+            }) ?? false
         }
     }
 

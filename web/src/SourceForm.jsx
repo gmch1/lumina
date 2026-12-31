@@ -118,6 +118,22 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
       document.getElementById(missing)?.focus()
       return
     }
+    const useTLS = form.kind === 'ftps' || (form.kind === 'webdav' && form.useTLS)
+    if (
+      src?.hasPassword &&
+      !form.password &&
+      form.kind !== 'nfs' &&
+      (form.kind !== src.kindRaw ||
+        form.host.trim() !== src.host ||
+        port !== src.port ||
+        form.username.trim() !== src.username ||
+        (form.kind === 'webdav' && useTLS !== src.useTLS) ||
+        (form.allowInsecureTLS && !src.allowInsecureTLS))
+    ) {
+      setError('连接信息已更改，请重新输入密码')
+      document.getElementById('asPassword')?.focus()
+      return
+    }
     setBusy(true)
     setError('')
     try {
@@ -126,7 +142,7 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
         port,
         host: form.host.trim(),
         shareOrExport: needsShare ? form.shareOrExport : '',
-        useTLS: form.kind === 'ftps' || (form.kind === 'webdav' && form.useTLS),
+        useTLS,
       })
       close()
       reload()
@@ -260,7 +276,12 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
             {form.kind !== 'nfs' && (
               <div className="as-row-2">
                 {field('username', 'asUsername', '用户名')}
-                {field('password', 'asPassword', src?.hasPassword ? '密码（留空保留）' : '密码', 'password')}
+                {field(
+                  'password',
+                  'asPassword',
+                  src?.hasPassword ? '密码（连接不变时可留空）' : '密码',
+                  'password',
+                )}
               </div>
             )}
           </div>

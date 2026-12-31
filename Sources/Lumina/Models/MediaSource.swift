@@ -10,8 +10,6 @@ enum SourceKind: String, Codable, Hashable, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var isRemote: Bool { self != .local }
-
     var shortBadge: String {
         switch self {
         case .local: return "本地"
@@ -42,6 +40,26 @@ enum SourceKind: String, Codable, Hashable, CaseIterable, Identifiable {
         case .ftps: return "lock.shield"
         case .ftp: return "network"
         case .nfs: return "externaldrive.connected.to.line.below"
+        }
+    }
+
+    func defaultPort(useTLS: Bool) -> Int {
+        self == .webdav && !useTLS ? 5005 : defaultPort
+    }
+
+    func paths(shareOrExport: String, subpath: String) -> (share: String, subpath: String) {
+        let root = shareOrExport.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sub = subpath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
+        switch self {
+        case .smb:
+            let parts = root.replacingOccurrences(of: "\\", with: "/").split(separator: "/")
+            let extra = parts.dropFirst().joined(separator: "/")
+            return (parts.first.map(String.init) ?? "", [extra, sub].filter { !$0.isEmpty }.joined(separator: "/"))
+        case .nfs:
+            guard !root.isEmpty else { return ("", sub) }
+            return ("/" + root.trimmingCharacters(in: CharacterSet(charactersIn: "/")), sub)
+        default:
+            return ("", sub)
         }
     }
 
@@ -136,15 +154,49 @@ struct MediaSource: Identifiable, Hashable, Codable {
             && allowInsecureTLS == other.allowInsecureTLS && keychainAccount == other.keychainAccount
     }
 
+    /// Build the same connection for Mac, Web and Android, preserving identity on edits.
+    static func remote(replacing old: MediaSource?, kind: SourceKind, name: String,
+                       contentType: LibraryContentType, host: String, port: Int?,
+                       shareOrExport: String, subpath: String, username: String,
+                       useTLS: Bool, allowInsecureTLS: Bool) throws -> MediaSource {
+        func invalid(_ message: String) -> NSError {
+            NSError(domain: "LuminaSource", code: 400, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        let host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard kind != .local, old?.kind != .local, !host.isEmpty else { throw invalid("请填写主机或 IP 地址") }
+        let tls = kind == .ftps || (kind == .webdav && useTLS)
+        let port = port ?? kind.defaultPort(useTLS: tls)
+        guard (1...65535).contains(port) else { throw invalid("端口范围为 1–65535") }
+        let (share, sub) = kind.paths(shareOrExport: shareOrExport, subpath: subpath)
+        if kind == .smb && share.isEmpty { throw invalid("请填写 SMB 共享文件夹名") }
+        if kind == .nfs && share.isEmpty { throw invalid("请填写 NFS 导出路径") }
+        let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let custom = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inferred = (sub.isEmpty ? share : sub).split(separator: "/").last.map(String.init)
+        let label = custom.isEmpty ? old?.name ?? inferred ?? "\(kind.shortBadge) (\(host))" : custom
+        return MediaSource(id: old?.id ?? UUID(), name: label, kind: kind, contentType: contentType,
+                           smbHost: host, smbPort: port, smbShare: share.isEmpty ? nil : share, smbSubpath: sub,
+                           smbUsername: kind == .nfs || user.isEmpty ? nil : user,
+                           keychainAccount: kind == .nfs ? nil : old?.keychainAccount,
+                           useTLS: tls, allowInsecureTLS: tls && allowInsecureTLS,
+                           createdAt: old?.createdAt ?? Date(), lastScannedAt: old?.lastScannedAt)
+    }
+
+    /// A path or display name can change without changing the credential destination.
+    func validatePassword(_ password: String, replacing previous: MediaSource?) throws {
+        guard password.isEmpty, let old = previous, old.keychainAccount != nil, kind != .nfs else { return }
+        guard kind == old.kind, smbHost == old.smbHost, smbPort == old.smbPort,
+              smbUsername == old.smbUsername, (kind != .webdav || useTLS == old.useTLS),
+              !allowInsecureTLS || old.allowInsecureTLS else {
+            throw NSError(domain: "LuminaSource", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "连接地址、账号或安全设置已更改，请重新输入密码"
+            ])
+        }
+    }
+
     func needsScan(replacing previous: MediaSource?, password: String) -> Bool {
         previous?.hasSameScanConfiguration(as: self) != true || !password.isEmpty
     }
-
-    var remoteHost: String? { smbHost }
-    var remotePort: Int { smbPort }
-    var remoteShareOrExport: String? { smbShare }
-    var remoteSubpath: String { smbSubpath }
-    var remoteUsername: String? { smbUsername }
 
     init(
         id: UUID = UUID(),

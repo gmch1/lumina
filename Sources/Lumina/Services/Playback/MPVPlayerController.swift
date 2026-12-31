@@ -484,6 +484,9 @@ final class MPVPlayerController: ObservableObject {
     private var pendingSubtitles: [URL] = []
     private var pendingResumeAfterLoad: Double = 0
     private var appliedPreloadStart = false
+    // Owned by mpvQueue. Quality switches and decoder retries must not unpause
+    // the Mac while another device is playing the same item.
+    private var pausedForCast = false
     private var activeURL: String?
     private var activeSubtitles: [URL] = []
     private var hasAutoRetriedSoftware = false
@@ -900,7 +903,7 @@ final class MPVPlayerController: ObservableObject {
         appliedPreloadStart = usePreloadStart
         setProperty("start", usePreloadStart ? String(format: "%.2f", startPosition) : "0")
         runCommand(["loadfile", url, "replace"])
-        setFlagProperty("pause", false)
+        setFlagProperty("pause", pausedForCast)
 
         for subURL in externalSubtitles {
             runCommand(["sub-add", subURL.path, "auto"])
@@ -941,9 +944,20 @@ final class MPVPlayerController: ObservableObject {
         }
     }
 
-    func captureVideoFrame(to path: String) {
+    /// Update the writer without tearing down mpv or losing its buffered media.
+    @MainActor
+    func reclaimAfterCast(_ writer: @escaping (Double, Double, Bool) -> Void) {
+        seekSaveWorkItem?.cancel()
+        seekSaveWorkItem = nil
+        progressSaveCallback = writer
+        holdForCast(false)
+    }
+
+    func holdForCast(_ held: Bool) {
         mpvQueue.async { [weak self] in
-            self?.runCommand(["screenshot-to-file", path, "video"])
+            guard let self else { return }
+            self.pausedForCast = held
+            if held, self.activeMPVHandle() != nil { self.setFlagProperty("pause", true) }
         }
     }
 
@@ -1077,11 +1091,6 @@ final class MPVPlayerController: ObservableObject {
         mpvQueue.async { [weak self] in
             self?.setProperty("sid", id == 0 ? "no" : "\(id)")
         }
-    }
-
-    func adjustSubDelay(_ delta: Double) {
-        let next = ((subDelay + delta) * 10).rounded() / 10
-        setSubDelay(next)
     }
 
     func setSubDelay(_ seconds: Double) {

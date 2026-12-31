@@ -177,6 +177,25 @@ final class LibraryPerformanceTests: XCTestCase {
         XCTAssertFalse(CastContinuation.ended(position: 945, duration: 1000, age: 4, paused: false))
     }
 
+    func testCastUsesLatestPlayableEpisodeAfterRescan() {
+        let source = MediaSource(name: "Series", kind: .local)
+        let first = make(1, source: source, kind: .episode)
+        var second = make(2, source: source, kind: .episode)
+        let third = make(3, source: source, kind: .episode)
+        second.probeStatus = .downloading
+        var catalog = [first.id: first, third.id: third]
+        XCTAssertEqual(CastContinuation.next(playing: first, catalog: catalog)?.id, third.id)
+        catalog[second.id] = second
+        XCTAssertEqual(CastContinuation.next(playing: first, catalog: catalog)?.id, third.id)
+        second.probeStatus = .done
+        catalog[second.id] = second
+        XCTAssertEqual(CastContinuation.next(playing: first, catalog: catalog)?.id, second.id)
+        catalog[first.id]?.fileFingerprint = "replaced"
+        XCTAssertNil(CastContinuation.next(playing: first, catalog: catalog))
+        catalog[first.id] = nil
+        XCTAssertNil(CastContinuation.next(playing: first, catalog: catalog))
+    }
+
     func testWebProgressChangesEpisodeAndHeroWithoutMutatingPreviousSnapshot() throws {
         let src = MediaSource(name: "Episodes", kind: .local)
         let a = make(1, source: src, kind: .episode)
