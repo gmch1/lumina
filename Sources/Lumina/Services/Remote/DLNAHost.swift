@@ -554,7 +554,7 @@ final class DLNAHost: ObservableObject {
                                 do { try await self.control(deviceID: deviceID, action: "next", fromWeb: self.webOrigin) }
                                 catch {
                                     if self.activeItem == itemId && self.activeID == deviceID &&
-                                        !self.busy && self.controlRevision == (revision &+ 1) {
+                                        !self.busy && CastContinuation.ownsFailedAdvance(start: revision, current: self.controlRevision) {
                                         self.resetPlayback(persistProgress: true)
                                     }
                                 }
@@ -649,7 +649,14 @@ final class DLNAHost: ObservableObject {
                     return (library, itemID.flatMap { library.catalog.items[$0] })
                 }.value
                 try Task.checkCancellation()
-                guard let library, let item = target, let src = library.sources[item.sourceId],
+                guard let library else { throw DLNAError.forbidden }
+                if advancing, target == nil, let playing,
+                   library.catalog.items[playing.id]?.fileFingerprint == playing.fileFingerprint {
+                    self.nextEpisode = nil
+                    self.autoNext = false
+                    throw DLNAError.rejected("没有可播放的下一集")
+                }
+                guard let item = target, let src = library.sources[item.sourceId],
                       (advancing || item.fileFingerprint == fingerprint), item.mediaKind != .photo
                 else { throw DLNAError.forbidden }
                 self.pendingItem = item.id

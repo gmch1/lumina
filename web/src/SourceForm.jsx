@@ -4,6 +4,10 @@ function defaultPort(kind, tls) {
   return { smb: 445, nfs: 2049, webdav: tls ? 5006 : 5005, ftps: 21, ftp: 21 }[kind]
 }
 
+function usesTLS(form) {
+  return form.kind === 'ftps' || (form.kind === 'webdav' && form.useTLS)
+}
+
 function parseAddress(raw) {
   if (!/^(smb|https?|davs?|webdav|ftps?|nfs):\/\//i.test(raw.trim())) throw Error('地址协议不支持')
   const url = new URL(raw.trim())
@@ -24,9 +28,8 @@ function parseAddress(raw) {
     subpath: kind === 'nfs' ? '' : parts.join('/'),
   }
   const user = decodeURIComponent(url.username)
-  const pass = decodeURIComponent(url.password)
   if (user) parsed.username = user
-  if (pass) parsed.password = pass
+  parsed.password = decodeURIComponent(url.password)
   return parsed
 }
 
@@ -44,12 +47,22 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
     username: src?.username || '',
     password: '',
     useTLS: src?.useTLS ?? true,
-    allowInsecureTLS: !!src?.allowInsecureTLS,
+    allowInsecureTLS: !!src && usesTLS({ kind, useTLS: src.useTLS }) && !!src.allowInsecureTLS,
     contentType: src?.contentType || 'mixed',
   })
   const update = (fields) => {
     setError('')
-    set((old) => ({ ...old, ...fields }))
+    set((old) => {
+      const next = { ...old, ...fields }
+      const changed =
+        old.kind !== next.kind ||
+        old.host !== next.host ||
+        Number(old.port) !== Number(next.port) ||
+        usesTLS(old) !== usesTLS(next)
+      if (changed || !usesTLS(next)) next.allowInsecureTLS = false
+      if (changed && fields.password === undefined) next.password = ''
+      return next
+    })
   }
   const needsShare = ['smb', 'nfs'].includes(form.kind)
   function parseInput(e) {
@@ -118,7 +131,8 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
       document.getElementById(missing)?.focus()
       return
     }
-    const useTLS = form.kind === 'ftps' || (form.kind === 'webdav' && form.useTLS)
+    const useTLS = usesTLS(form)
+    const allowInsecureTLS = useTLS && form.allowInsecureTLS
     if (
       src?.hasPassword &&
       !form.password &&
@@ -128,7 +142,7 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
         port !== src.port ||
         form.username.trim() !== src.username ||
         (form.kind === 'webdav' && useTLS !== src.useTLS) ||
-        (form.allowInsecureTLS && !src.allowInsecureTLS))
+        (allowInsecureTLS && !src.allowInsecureTLS))
     ) {
       setError('连接信息已更改，请重新输入密码')
       document.getElementById('asPassword')?.focus()
@@ -143,6 +157,7 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
         host: form.host.trim(),
         shareOrExport: needsShare ? form.shareOrExport : '',
         useTLS,
+        allowInsecureTLS,
       })
       close()
       reload()
@@ -254,16 +269,20 @@ export default function SourceForm({ api, modal, close, busy, setBusy, reload, c
                   onChange={(e) =>
                     update({
                       useTLS: e.target.checked,
-                      port: [0, 5005, 5006, 80, 443].includes(Number(form.port))
-                        ? defaultPort('webdav', e.target.checked)
-                        : form.port,
+                      port: [80, 443].includes(Number(form.port))
+                        ? e.target.checked
+                          ? 443
+                          : 80
+                        : [0, 5005, 5006].includes(Number(form.port))
+                          ? defaultPort('webdav', e.target.checked)
+                          : form.port,
                     })
                   }
                 />
                 使用 HTTPS
               </label>
             )}
-            {(form.kind === 'ftps' || (form.kind === 'webdav' && form.useTLS)) && (
+            {usesTLS(form) && (
               <label className="as-check">
                 <input
                   type="checkbox"

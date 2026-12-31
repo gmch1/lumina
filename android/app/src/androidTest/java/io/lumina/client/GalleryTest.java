@@ -97,6 +97,38 @@ public class GalleryTest {
         return new JSONObject().put("sources",sources).put("allItems",movies).toString();
     }
 
+    private static void awaitDialogText(String label) {
+        long deadline=SystemClock.uptimeMillis()+5000;
+        do {
+            boolean[] visible={false};
+            onView(isRoot()).inRoot(isDialog()).check((root,error)->{
+                if (error!=null) throw error;
+                var hits=new ArrayList<View>();
+                root.findViewsWithText(hits,label,View.FIND_VIEWS_WITH_TEXT);
+                visible[0]=hits.stream().anyMatch(v->withText(label).matches(v) && isDisplayed().matches(v));
+            });
+            if(visible[0]) return;
+            SystemClock.sleep(60);
+        } while (SystemClock.uptimeMillis()<deadline);
+        onView(withText(label)).inRoot(isDialog()).check(matches(isDisplayed()));
+    }
+
+    static void checkLastRow() {
+        onView(isAssignableFrom(ListView.class)).inRoot(isDialog()).check((v,error)->{
+            if (error!=null) throw error;
+            var list=(ListView)v;
+            assertTrue(list.getCount()>0);
+            list.setSelection(list.getCount()-1);
+        });
+        onView(isAssignableFrom(ListView.class)).inRoot(isDialog()).check((v,error)->{
+            if (error!=null) throw error;
+            var list=(ListView)v;
+            assertEquals(list.getCount()-1,list.getLastVisiblePosition());
+            View last=list.getChildAt(list.getChildCount()-1);
+            assertTrue("Last row must fit within the visible sheet",isDisplayingAtLeast(98).matches(last));
+        });
+    }
+
     @Test public void browseScreens() throws Exception {
         var prefs=inst.getTargetContext().getSharedPreferences("connection",0);
         String previous=prefs.getString("server",null);
@@ -154,16 +186,21 @@ public class GalleryTest {
                     onView(withText("影片详情")).inRoot(isDialog()).perform(click());
                     capture("details");
                     onView(withText("投屏")).inRoot(isDialog()).perform(click());
-                    onView(withText("客厅投影仪")).inRoot(isDialog()).check(matches(isDisplayed()));
+                    awaitDialogText("客厅投影仪");
                     capture("cast");
                     androidx.test.espresso.Espresso.pressBack();
                     onView(withContentDescription("收藏")).perform(click());
                     capture("empty");
                     onView(withContentDescription("投屏遥控器")).perform(click());
-                    onView(withText("选择影片投屏")).check(matches(isDisplayed()));
+                    awaitDialogText("选择影片投屏");
                     capture("remote");
-                    onView(withText("选择影片投屏")).perform(click());
+                    onView(withText("选择影片投屏")).inRoot(isDialog()).perform(click());
                     capture("picker");
+                    checkLastRow();
+                    onView(withHint("搜索影片或剧集")).inRoot(isDialog()).perform(click());
+                    inst.getUiAutomation().waitForIdle(500,4000);
+                    checkLastRow();
+                    androidx.test.espresso.Espresso.closeSoftKeyboard();
                     androidx.test.espresso.Espresso.pressBack();
                     onView(withContentDescription("首页")).perform(click());
                     boolean[] hero={false};

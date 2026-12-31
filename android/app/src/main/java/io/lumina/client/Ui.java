@@ -375,6 +375,14 @@ class Ui {
         return input;
     }
 
+    static void clearOnDetach(EditText secret) {
+        secret.setSaveEnabled(false);
+        secret.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            public void onViewAttachedToWindow(View v) {}
+            public void onViewDetachedFromWindow(View v) { secret.getText().clear(); }
+        });
+    }
+
     TextInputLayout field(String hint,String value) {
         var field=new TextInputLayout(context);
         field.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
@@ -387,6 +395,7 @@ class Ui {
         edit.setTextColor(TEXT);
         edit.setTextSize(tv?18:16);
         edit.setSingleLine(true);
+        edit.setImeOptions(edit.getImeOptions() | android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         edit.setText(value);
         edit.setPadding(dp(16),dp(16),dp(16),dp(16));
         edit.setMinHeight(dp(56));

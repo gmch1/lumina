@@ -329,6 +329,12 @@ public class SpaceTest {
             inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
             SystemClock.sleep(350);
             onView(withText("字幕字号")).inRoot(isDialog()).check(matches(isDisplayed()));
+            onView(withText("选择音轨")).inRoot(isDialog()).check((v,error)->{
+                if (error!=null) throw error;
+                var focused=v.getRootView().findFocus();
+                assertNotNull(focused);
+                assertTrue(focused==v || isDescendantOfA(org.hamcrest.Matchers.sameInstance(focused)).matches(v));
+            });
             androidx.test.espresso.Espresso.pressBack();
             inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);
             inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
@@ -361,6 +367,79 @@ public class SpaceTest {
         // window gains focus. Wait for the launch transition before tapping.
         inst.getUiAutomation().waitForIdle(900,4000);
         onView(withContentDescription("更多")).perform(click());
+    }
+
+    @Test public void episodeListCanRevealLastEntry() throws Exception {
+        var films=new ArrayList<Server.Film>();
+        for(int i=1;i<=40;i++) {
+            var film=new Server.Film(new org.json.JSONObject().put("id",UUID.randomUUID().toString())
+                    .put("title","第"+i+"集").put("fingerprint","v1").put("mediaKind","episode").put("seasonNumber",1));
+            film.episodes=films;
+            films.add(film);
+        }
+        scene.onActivity(a->Episodes.show(a,films.get(0),f->{}));
+        GalleryTest.checkLastRow();
+        onView(withText("第40集")).inRoot(isDialog()).check(matches(isDisplayed()));
+    }
+
+    @Test public void editorDismissalClearsSecret() throws Exception {
+        openMore();
+        onView(withText("媒体库管理")).inRoot(isDialog()).perform(click());
+        onView(withText("添加网络库")).inRoot(isDialog()).perform(click());
+        EditText[] edit={null};
+        onView(withHint("主机或 IP")).inRoot(isDialog()).check((v,error)->{
+            if(error!=null) throw error;
+            assertTrue((((EditText)v).getImeOptions() & android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)!=0);
+        });
+        onView(withHint("密码")).inRoot(isDialog()).check((v,error)->{
+            if(error!=null) throw error;
+            edit[0]=(EditText)v;
+            edit[0].setText("fixture");
+        });
+        scene.onActivity(MainActivity::dismissOverlays);
+        inst.waitForIdleSync();
+        scene.onActivity(a->assertEquals(0,edit[0].length()));
+    }
+
+    @Test public void sheetBackgroundIncludesNavigationPadding() throws Exception {
+        boolean[] phone={false};
+        scene.onActivity(a->phone[0]=!a.ui.tv && a.root.getWidth()<a.ui.dp(640));
+        org.junit.Assume.assumeTrue(phone[0]);
+        openMore();
+        onView(withId(com.google.android.material.R.id.design_bottom_sheet)).inRoot(isDialog()).check((v,error)->{
+            if(error!=null) throw error;
+            // Draw just the container background, including the navigation inset.
+            Bitmap sample=Bitmap.createBitmap(1,1,Bitmap.Config.ARGB_8888);
+            var canvas=new android.graphics.Canvas(sample);
+            canvas.translate(-v.getWidth()/2f,1-v.getHeight());
+            assertNotNull(v.getBackground());
+            v.getBackground().draw(canvas);
+            assertEquals(255,android.graphics.Color.alpha(sample.getPixel(0,0)));
+            sample.recycle();
+        });
+    }
+
+    @Test public void floatingSheetShrinksAfterRotation() throws Exception {
+        try {
+            scene.onActivity(a->a.setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE));
+            inst.getUiAutomation().waitForIdle(900,5000);
+            int[] margin={0};
+            scene.onActivity(a->{
+                margin[0]=a.ui.dp(40);
+                org.junit.Assume.assumeTrue(a.root.getWidth()-a.root.getPaddingLeft()-a.root.getPaddingRight()>=a.ui.dp(640));
+                Sheet.choose(a,"选择",Arrays.asList("第一项","第二项"),0,i->{});
+            });
+            onView(withText("第一项")).inRoot(isDialog()).check(matches(isDisplayed()));
+            scene.onActivity(a->a.setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT));
+            inst.getUiAutomation().waitForIdle(900,5000);
+            onView(withText("第一项")).inRoot(isDialog()).check((v,error)->{
+                if(error!=null) throw error;
+                int width=v.getRootView().getWidth();
+                assertTrue(width>0 && width<=v.getResources().getDisplayMetrics().widthPixels-margin[0]);
+            });
+        } finally {
+            scene.onActivity(a->a.setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED));
+        }
     }
 
     @Test public void landscapeFormRevealsValidationError() throws Exception {

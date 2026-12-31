@@ -13,6 +13,7 @@ struct PlayerOverlayView: View {
     @StateObject private var player = MPVPlayerController()
     @State private var playbackTicket = UUID()
     @State private var handedOffAt: Double?
+    private var playingLocally: Bool { handedOffAt == nil && player.isPlaying }
     @State private var selectedQuality: PlaybackQuality = .original
     @State private var detectedNeedsTimelineFix: Bool = false
     @State private var detectedTimelineIssue: String?
@@ -100,7 +101,7 @@ struct PlayerOverlayView: View {
                     let delay = min(0.28, max(0.20, NSEvent.doubleClickInterval * 0.55))
                     let work = DispatchWorkItem { [self] in
                         pendingSingleTapWork = nil
-                        let willPause = player.isPlaying
+                        let willPause = playingLocally
                         if toggleLocalPlayback() { showOSD(willPause ? "已暂停" : "继续播放") }
                         revealHUD()
                     }
@@ -136,7 +137,7 @@ struct PlayerOverlayView: View {
                     Button {
                         toggleLocalPlayback()
                     } label: {
-                        Label(player.isPlaying ? "暂停" : "播放", systemImage: player.isPlaying ? "pause" : "play")
+                        Label(playingLocally ? "暂停" : "播放", systemImage: playingLocally ? "pause" : "play")
                     }
 
                     Menu("画质与码率（\(selectedQuality.shortBadge)）") {
@@ -415,7 +416,7 @@ struct PlayerOverlayView: View {
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
             if player.isPlaying {
-                player.pause()
+                player.setPaused(true)
             }
         }
         .onChange(of: item) { previous, current in
@@ -854,7 +855,7 @@ struct PlayerOverlayView: View {
                         toggleLocalPlayback()
                         revealHUD()
                     } label: {
-                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        Image(systemName: playingLocally ? "pause.fill" : "play.fill")
                             .font(.system(size: 24, weight: .semibold))
                             .frame(width: LuminaUI.Control.transport, height: LuminaUI.Control.transport)
                             .foregroundStyle(LuminaUI.canvas)
@@ -957,13 +958,13 @@ struct PlayerOverlayView: View {
     @discardableResult
     private func toggleLocalPlayback() -> Bool {
         // A stop, close or late heartbeat is not a request to take over the TV.
-        if !player.isPlaying, let position = handedOffAt {
+        if let position = handedOffAt {
             guard !library.isPrivateMode, library.item(id: item.id)?.fileFingerprint == item.fileFingerprint else {
                 showOSD("影片已变更，请重新打开")
                 return false
             }
             if player.activeItemId != item.id {
-                startPlayback()
+                startPlayback(returningFromCast: true)
                 return true
             }
             let session = library.beginPlayback(item, returningFromCast: true)
@@ -978,17 +979,20 @@ struct PlayerOverlayView: View {
                 }
                 player.seek(to: session.resume)
             }
+            // A delayed pause notification cannot tell us which way to toggle.
+            player.setPaused(false)
+        } else {
+            player.togglePlayPause()
         }
-        player.togglePlayPause()
         return true
     }
 
-    private func startPlayback() {
+    private func startPlayback(returningFromCast: Bool = false) {
         handedOffAt = nil
         player.holdForCast(false)
-        let session = library.beginPlayback(item)
+        let session = library.beginPlayback(item, returningFromCast: returningFromCast)
         playbackTicket = session.ticket
-        let startPos = startFromZero ? 0 : session.resume
+        let startPos = startFromZero && !returningFromCast ? 0 : session.resume
         let currentItem = item
         let startTicket = playbackTicket
         didFallbackToTranscode = false
@@ -1445,7 +1449,7 @@ struct PlayerOverlayView: View {
             }
             switch event.keyCode {
             case 49: // Space
-                let willPause = player.isPlaying
+                let willPause = playingLocally
                 if toggleLocalPlayback() { showOSD(willPause ? "已暂停" : "继续播放") }
                 // Always re-arm auto-hide timer if HUD is visible so Space-resume never leaves HUD stuck!
                 if willPause || showHUD { revealHUD() }

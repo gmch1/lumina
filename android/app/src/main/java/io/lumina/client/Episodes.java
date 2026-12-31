@@ -37,7 +37,7 @@ final class Episodes {
         scroll.addView(tabs);
         column.addView(scroll,FULL,WRAP);
         var episodes = Sheet.list(host);
-        column.addView(episodes,FULL,WRAP);
+        column.addView(episodes,new LinearLayout.LayoutParams(FULL,WRAP,1));
         var sheet=new Sheet(host,name(item));
         sheet.content(column);
         Server.Film resume = host.server.resume.stream().filter(item.episodes::contains).findFirst().orElse(item);

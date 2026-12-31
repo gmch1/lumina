@@ -26,6 +26,7 @@ final class Sheet {
     private final boolean floating;
     private LinearLayout body;
     private Choices choices;
+    private View content;
     private LinearLayout pair;
     private boolean paired;
 
@@ -34,35 +35,56 @@ final class Sheet {
     Sheet(MainActivity host,String title) {
         this.host=host;
         ui=host.ui;
-        int width=host.root.getWidth()-host.root.getPaddingLeft()-host.root.getPaddingRight();
+        int width=availableWidth();
         floating=ui.tv || width>=ui.dp(640);
         dialog=floating ? new AppCompatDialog(host,R.style.LuminaWideSheet) : new BottomSheetDialog(host);
         dialog.setCanceledOnTouchOutside(true);
         column=new LinearLayout(host) {
+            private int lastHostWidth = -1;
+            private final OnLayoutChangeListener hostLayout = (v, l, t, r, b, ol, ot, or, ob) -> {
+                int avail = availableWidth();
+                if (avail != lastHostWidth || r - l != or - ol || b - t != ob - ot) {
+                    lastHostWidth = avail;
+                    requestLayout();
+                }
+            };
+            @Override protected void onAttachedToWindow() {
+                super.onAttachedToWindow();
+                lastHostWidth = availableWidth();
+                host.root.addOnLayoutChangeListener(hostLayout);
+                requestLayout();
+            }
+            @Override protected void onDetachedFromWindow() {
+                host.root.removeOnLayoutChangeListener(hostLayout);
+                super.onDetachedFromWindow();
+            }
             @Override protected void onMeasure(int w,int h) {
                 int height=host.root.getHeight();
                 int limit=height>0 ? height-ui.dp(floating?36:28) : MeasureSpec.getSize(h);
                 if (MeasureSpec.getMode(h)!=MeasureSpec.UNSPECIFIED) limit=Math.min(limit,MeasureSpec.getSize(h));
-                int maxWidth=Math.min(ui.dp(ui.tv?600:520),Math.max(0,host.root.getWidth()-ui.dp(40)));
-                if (floating) w=MeasureSpec.makeMeasureSpec(Math.min(maxWidth,MeasureSpec.getSize(w)),MeasureSpec.EXACTLY);
+                if (floating) {
+                    int max=Math.min(ui.dp(ui.tv?600:520),Math.max(1,availableWidth()-ui.dp(40)));
+                    if (MeasureSpec.getMode(w)!=MeasureSpec.UNSPECIFIED) max=Math.min(max,MeasureSpec.getSize(w));
+                    w=MeasureSpec.makeMeasureSpec(max,MeasureSpec.EXACTLY);
+                }
                 super.onMeasure(w,MeasureSpec.makeMeasureSpec(Math.max(0,limit),MeasureSpec.AT_MOST));
             }
         };
         column.setOrientation(LinearLayout.VERTICAL);
         int edge=ui.dp(ui.tv?24:18);
         column.setPadding(edge,floating?edge:ui.dp(9),edge,ui.dp(18));
-        var surface=ui.box(SURFACE,24);
         if (!floating) {
-            float r=ui.dp(26);
-            surface.setCornerRadii(new float[]{r,r,r,r,0,0,0,0});
             var handle=new View(host);
             handle.setBackground(ui.box(0x4dffffff,4));
             var hp=new LinearLayout.LayoutParams(ui.dp(38),ui.dp(4));
             hp.gravity=Gravity.CENTER_HORIZONTAL;
             hp.bottomMargin=ui.dp(5);
             column.addView(handle,hp);
-        } else surface.setStroke(ui.dp(1),BORDER);
-        column.setBackground(surface);
+        } else {
+            var surface=ui.box(SURFACE,24);
+            surface.setStroke(ui.dp(1),BORDER);
+            column.setBackground(surface);
+        }
         var header=ui.stack(false);
         heading=ui.label(title,20,TEXT);
         heading.setMaxLines(2);
@@ -71,6 +93,7 @@ final class Sheet {
         header.addView(heading,flex());
         close=ui.icon(R.drawable.ic_x,"关闭",dialog::cancel);
         close.setColorFilter(DIM);
+        if (ui.tv) close.setVisibility(View.GONE);
         header.addView(close,ui.dp(CONTROL),ui.dp(CONTROL));
         header.setMinimumHeight(ui.dp(CONTROL));
         header.setPadding(0,0,0,ui.dp(8));
@@ -81,10 +104,16 @@ final class Sheet {
         column.addView(footer,FULL,WRAP);
     }
 
+    private int availableWidth() {
+        int width=host.root.getWidth()-host.root.getPaddingLeft()-host.root.getPaddingRight();
+        return width>0 ? width : ui.dp(host.getResources().getConfiguration().screenWidthDp);
+    }
+
     void title(String text) { heading.setText(text); }
 
     // Pass a ListView (or a column with its own scrollable list) directly.
     void content(View view) {
+        content=view;
         column.addView(view,column.getChildCount()-1,new LinearLayout.LayoutParams(FULL,WRAP,1));
     }
 
@@ -92,6 +121,7 @@ final class Sheet {
         if (body==null) {
             var scroll=new NestedScrollView(host);
             scroll.setVerticalScrollBarEnabled(false);
+            if (ui.tv) scroll.setFocusable(false);
             body=ui.stack(true);
             scroll.addView(body,new FrameLayout.LayoutParams(FULL,WRAP));
             content(scroll);
@@ -175,7 +205,12 @@ final class Sheet {
             behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
         }
         if (!host.present(dialog)) return false;
-        if (floating) window.setLayout(Math.min(ui.dp(ui.tv?600:520),host.root.getWidth()-ui.dp(40)),WRAP);
+        if (floating) window.setLayout(WRAP,WRAP);
+        if (ui.tv) column.post(()->{
+            if (!dialog.isShowing()) return;
+            View target=body!=null?body:content;
+            if (target==null || !target.requestFocus(View.FOCUS_DOWN)) footer.requestFocus(View.FOCUS_DOWN);
+        });
         return true;
     }
 

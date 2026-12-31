@@ -824,7 +824,7 @@ final class MPVPlayerController: ObservableObject {
         uiStateLock.unlock()
 
         // For direct streams, seek cleanly AFTER MPV_EVENT_FILE_LOADED (much more reliable than pre-load `start`)
-        let seekAfterLoad = isTranscoded ? 0 : (startPosition > 3 ? startPosition : 0)
+        let seekAfterLoad = isTranscoded ? 0 : max(0, startPosition)
 
         DispatchQueue.main.async {
             self.errorMessage = nil
@@ -961,10 +961,10 @@ final class MPVPlayerController: ObservableObject {
         }
     }
 
-    func pause() {
+    func setPaused(_ paused: Bool) {
         mpvQueue.async { [weak self] in
             guard let self, self.activeMPVHandle() != nil else { return }
-            self.setFlagProperty("pause", true)
+            self.setFlagProperty("pause", paused)
         }
     }
 
@@ -1231,11 +1231,11 @@ final class MPVPlayerController: ObservableObject {
             case MPV_EVENT_FILE_LOADED:
                 refreshTrackList()
                 // Only issue post-load seek if pre-load `start` was not applied (avoids double-seek & preserves fallback resume)
-                if pendingResumeAfterLoad > 3 {
+                if pendingResumeAfterLoad > 0 {
                     let resumeTarget = pendingResumeAfterLoad
                     pendingResumeAfterLoad = 0
                     if !appliedPreloadStart {
-                        runCommand(["seek", String(format: "%.2f", resumeTarget), "absolute+keyframes"])
+                        runCommand(["seek", String(format: "%.2f", resumeTarget), resumeTarget <= 3 ? "absolute+exact" : "absolute+keyframes"])
                     }
                 }
                 appliedPreloadStart = false
@@ -1331,7 +1331,7 @@ final class MPVPlayerController: ObservableObject {
                     acquireSleepAssertion()
                 } else {
                     releaseSleepAssertion()
-                    flushPlaybackProgressIfNeeded(minDelta: 1.5)
+                    if !pausedForCast { flushPlaybackProgressIfNeeded(minDelta: 1.5) }
                 }
                 glLayer?.setPlaybackActive(playing)
                 DispatchQueue.main.async { self.isPlaying = playing }

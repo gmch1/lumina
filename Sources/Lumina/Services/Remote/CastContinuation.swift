@@ -22,6 +22,12 @@ enum CastContinuation {
         return next(after: current, shared: catalog.values)
     }
 
+    // Validation can fail before control() reserves the transport. A later
+    // command must keep its own state even when an earlier advance fails.
+    static func ownsFailedAdvance(start: UInt64, current: UInt64) -> Bool {
+        current == start || current == (start &+ 1)
+    }
+
     static func ended(position: Double?, duration: Double, age: TimeInterval, paused: Bool) -> Bool {
         guard let position, duration > 10, !paused, age >= 0, age < 12 else { return false }
         return position >= duration - min(6, duration * 0.05)

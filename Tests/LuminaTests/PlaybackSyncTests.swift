@@ -52,10 +52,17 @@ final class PlaybackSyncTests: XCTestCase {
         let renderer = claims.begin(item, isPrivate: false)
         XCTAssertFalse(claims.accepts(item, isPrivate: false, ticket: original))
         XCTAssertTrue(claims.accepts(item, isPrivate: false, ticket: renderer))
-        let resumed = claims.begin(item, isPrivate: false)
+        let resumed = claims.reclaimAfterCast(item).ticket
         XCTAssertTrue(claims.accepts(item, isPrivate: false, ticket: resumed))
         XCTAssertFalse(claims.accepts(item, isPrivate: false, ticket: renderer))
         XCTAssertFalse(claims.accepts(item, isPrivate: false, ticket: original))
+    }
+
+    func testAutoAdvanceFailureDoesNotResetLaterCommands() {
+        XCTAssertTrue(CastContinuation.ownsFailedAdvance(start: 8, current: 8))
+        XCTAssertTrue(CastContinuation.ownsFailedAdvance(start: 8, current: 9))
+        XCTAssertFalse(CastContinuation.ownsFailedAdvance(start: 8, current: 10))
+        XCTAssertTrue(CastContinuation.ownsFailedAdvance(start: .max, current: 0))
     }
 
     func testCastHandoffUsesOnlyConfirmedPositionForCurrentOwner() {

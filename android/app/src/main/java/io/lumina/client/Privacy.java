@@ -21,7 +21,7 @@ final class Privacy {
         EditText edit = host.ui.input(hint);
         edit.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         edit.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4)});
-        edit.setSaveEnabled(false);
+        Ui.clearOnDetach(edit);
         return edit;
     }
 
@@ -64,7 +64,6 @@ final class Privacy {
         sheet.cancel("取消");
         var dialog=sheet.dialog;
         var submit=sheet.button("解锁",true,null);
-        dialog.setOnCancelListener(d->pin.setText(""));
         if (!sheet.show()) return;
         pin.setOnEditorActionListener((v,id,e)->submit.isEnabled() && submit.performClick());
         submit.setOnClickListener(v -> {

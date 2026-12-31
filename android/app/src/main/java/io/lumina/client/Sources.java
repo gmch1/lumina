@@ -158,7 +158,7 @@ final class Sources {
         var password=field(sheet,saved?"密码（连接不变时可留空）":"密码","");
         boolean[] retryPassword={false};
         password.getEditText().setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        password.getEditText().setSaveEnabled(false);
+        Ui.clearOnDetach(password.getEditText());
         password.setEndIconMode(TextInputLayout.END_ICON_PASSWORD_TOGGLE);
         var tls=ui.toggle(host.getString(R.string.webdav_https),src.optBoolean("useTLS",true));
         var insecureTls=ui.toggle(host.getString(R.string.skip_tls_verification),src.optBoolean("allowInsecureTLS",false));
@@ -191,7 +191,6 @@ final class Sources {
         });
         tls.setOnCheckedChangeListener((v,checked)->fields.run());
         fields.run();
-        sheet.dialog.setOnCancelListener(d->password.getEditText().setText(""));
         form(sheet,edit ? "sources/"+src.optString("id")+"/update" : "sources",()->{
             String proto = KINDS[selected(kind)];
             boolean needsShare=proto.equals("smb") || proto.equals("nfs");

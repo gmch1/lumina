@@ -53,9 +53,14 @@
         <item name="android:backgroundDimAmount">0.64</item>
         <item name="android:navigationBarColor">#141D27</item>
     </style>
+    <style name="LuminaPanelShape" parent="ShapeAppearance.Material3.Corner.None">
+        <item name="cornerSizeTopLeft">26dp</item>
+        <item name="cornerSizeTopRight">26dp</item>
+    </style>
     <style name="LuminaBottomSurface" parent="Widget.Material3.BottomSheet.Modal">
-        <item name="backgroundTint">@android:color/transparent</item>
-        <item name="android:background">@android:color/transparent</item>
+        <item name="backgroundTint">?attr/colorSurface</item>
+        <item name="shapeAppearance">@style/LuminaPanelShape</item>
+        <item name="shapeAppearanceOverlay">@null</item>
         <item name="paddingBottomSystemWindowInsets">true</item>
         <item name="paddingLeftSystemWindowInsets">true</item>
         <item name="paddingRightSystemWindowInsets">true</item>

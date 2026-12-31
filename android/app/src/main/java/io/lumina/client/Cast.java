@@ -153,7 +153,7 @@ final class Cast {
         column.addView(input,FULL,WRAP);
         var rows = Sheet.list(host);
         rows.setPadding(0,pad,0,0);
-        column.addView(rows,FULL,WRAP);
+        column.addView(rows,new LinearLayout.LayoutParams(FULL,WRAP,1));
         var empty = host.ui.label("没有找到可投屏的影片",14,DIM);
         column.addView(empty,FULL,host.ui.dp(56));
         rows.setEmptyView(empty);
