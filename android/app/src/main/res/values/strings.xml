@@ -1,4 +1,11 @@
 <resources>
+    <string name="verify_scanned_mac">请核对 Mac 地址，再点「连接媒体库」</string>
+    <string name="invalid_scan">请扫描 Mac 上 Lumina 网页服务的二维码</string>
+    <string name="invalid_mac_address">请输入局域网 IPv4 地址，端口范围为 1024–65535</string>
+    <string name="connection_retry">%1$s，%2$d 秒后重试</string>
+    <string name="connecting_mac">正在连接 Mac…</string>
+    <string name="brightness_percent">亮度 %1$d%%</string>
+    <string name="volume_percent">播放器音量 %1$d%%</string>
     <string name="webdav_https">WebDAV 使用 HTTPS</string>
     <string name="skip_tls_verification">跳过 TLS 证书验证（有冒充服务器的风险）</string>
 </resources>

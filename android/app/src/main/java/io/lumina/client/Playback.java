@@ -1,10 +1,9 @@
 package io.lumina.client;
 
 import android.app.Dialog;
-import android.app.AlertDialog;
+import com.google.android.material.slider.Slider;
 import android.content.pm.ActivityInfo;
 import android.graphics.drawable.GradientDrawable;
-import android.content.res.ColorStateList;
 import android.os.*;
 import android.view.*;
 import android.widget.*;
@@ -48,7 +47,7 @@ final class Playback extends Dialog implements Player.Listener {
     private float rate = 1f;
     private float volume = 1f;
     private TrackSelectionParameters savedTracks;
-    private final SeekBar seek;
+    private final Slider seek;
     private ExoPlayer player;
     private boolean compat, dragging, ready, warned, handedOff;
     private long offset, checkpoint, lastSaved = -1;
@@ -76,7 +75,7 @@ final class Playback extends Dialog implements Player.Listener {
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     Playback(MainActivity activity, Server.Film item, long start) {
-        super(activity, android.R.style.Theme_Material_NoActionBar_Fullscreen);
+        super(activity, R.style.LuminaPlayer);
         host = activity;
         preferences = host.getSharedPreferences("player",0);
         rate = preferences.getFloat("speed",1f);
@@ -133,7 +132,8 @@ final class Playback extends Dialog implements Player.Listener {
         top.setBackground(ui.fade(GradientDrawable.Orientation.TOP_BOTTOM,0xcf000000,0));
         top.setPadding(ui.dp(4),ui.dp(6),ui.dp(6),ui.dp(14));
         top.addView(ui.icon(R.drawable.ic_back,"返回",this::exit));
-        title = ui.label("  " + film.title,16,TEXT);
+        title = ui.label(film.title,16,TEXT);
+        title.setPadding(ui.dp(8),0,ui.dp(4),0);
         top.addView(title,flex());
         settingsButton=ui.icon(R.drawable.ic_more,"播放设置",this::options);
         top.addView(settingsButton);
@@ -209,26 +209,28 @@ final class Playback extends Dialog implements Player.Listener {
         fullscreen = ui.icon(R.drawable.ic_expand,"全屏",() -> setExpanded(!expanded));
         row.addView(fullscreen);
         if (ui.tv) fullscreen.setVisibility(View.GONE);
-        seek = new SeekBar(host);
-        seek.setMax(10000);
-        seek.setProgressTintList(ColorStateList.valueOf(ACCENT));
-        seek.setThumbTintList(ColorStateList.valueOf(ACCENT));
-        seek.setContentDescription("播放进度");
-        ui.focusStyle(seek);
-        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onStartTrackingTouch(SeekBar bar) { allowResume = false; cancelSkip(); dragging = true; handler.removeCallbacks(hide); }
-            public void onProgressChanged(SeekBar bar,int value,boolean fromUser) {
-                if (fromUser) clock.setText(time(film.duration * value / 10000));
+        seek = ui.slider("播放进度",10000,0);
+        seek.addOnSliderTouchListener(new Slider.OnSliderTouchListener() {
+            @Override public void onStartTrackingTouch(Slider bar) {
+                allowResume=false;
+                cancelSkip();
+                dragging=true;
+                handler.removeCallbacks(hide);
             }
-            public void onStopTrackingTouch(SeekBar bar) {
-                dragging = false;
-                if (player == null) return;
-                long ms = film.duration * bar.getProgress() / 10000;
-                seekTo(ms);
+            @Override public void onStopTrackingTouch(Slider bar) {
+                dragging=false;
+                if (player==null) return;
+                seekTo(film.duration * Math.round(bar.getValue()) / 10000);
                 showControls();
             }
         });
-        bottom.addView(seek,FULL,ui.dp(38));
+        seek.addOnChangeListener((bar,value,fromUser)->{
+            if (!fromUser) return;
+            long target=film.duration * Math.round(value) / 10000;
+            updateClock(target);
+            if (!dragging && player!=null) seekTo(target);
+        });
+        bottom.addView(seek,FULL,ui.dp(CONTROL));
         bottom.addView(row,FULL,WRAP);
         controls.addView(bottom,FULL,WRAP);
         // SubtitleView is a sibling of controls. Apply its safe area after the
@@ -250,19 +252,12 @@ final class Playback extends Dialog implements Player.Listener {
         };
         transport.addOnLayoutChangeListener(changed);
         bottom.addOnLayoutChangeListener(changed);
-        controls.setOnApplyWindowInsetsListener((v, insets) -> {
-            int left = insets.getSystemWindowInsetLeft(), right = insets.getSystemWindowInsetRight();
-            int topInset = insets.getSystemWindowInsetTop(), bottomInset = insets.getSystemWindowInsetBottom();
-            if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
-                var cutout = insets.getDisplayCutout();
-                left = Math.max(left,cutout.getSafeInsetLeft());
-                right = Math.max(right,cutout.getSafeInsetRight());
-                topInset = Math.max(topInset,cutout.getSafeInsetTop());
-                bottomInset = Math.max(bottomInset,cutout.getSafeInsetBottom());
-            }
-            top.setPadding(left+ui.dp(4),topInset+ui.dp(6),right+ui.dp(6),ui.dp(14));
-            bottom.setPadding(left+ui.dp(6),ui.dp(8),right+ui.dp(6),bottomInset+ui.dp(4));
-            transport.setPadding(left,0,right,0);
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(controls,(v,insets)->{
+            var safe=insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars()
+                    | androidx.core.view.WindowInsetsCompat.Type.displayCutout());
+            top.setPadding(safe.left+ui.dp(4),safe.top+ui.dp(6),safe.right+ui.dp(6),ui.dp(14));
+            bottom.setPadding(safe.left+ui.dp(6),ui.dp(8),safe.right+ui.dp(6),safe.bottom+ui.dp(4));
+            transport.setPadding(safe.left,0,safe.right,0);
             return insets;
         });
         stage.addView(controls);
@@ -314,10 +309,10 @@ final class Playback extends Dialog implements Player.Listener {
                         var attrs=getWindow().getAttributes();
                         attrs.screenBrightness=Math.min(1f,Math.max(.02f,initialLight+change));
                         getWindow().setAttributes(attrs);
-                        status.setText("亮度 "+Math.round(attrs.screenBrightness*100)+"%");
+                        status.setText(host.getString(R.string.brightness_percent,Math.round(attrs.screenBrightness*100)));
                     }else{
                         player.setVolume(Math.min(1f,Math.max(0f,initialVolume+change)));
-                        status.setText("播放器音量 "+Math.round(player.getVolume()*100)+"%");
+                        status.setText(host.getString(R.string.volume_percent,Math.round(player.getVolume()*100)));
                     }
                 }
                 return true;
@@ -445,43 +440,34 @@ final class Playback extends Dialog implements Player.Listener {
     }
 
     private void options() {
-        var options = host.ui.stack(true);
-        int pad = host.ui.dp(16);
-        options.setPadding(pad,pad,pad,pad);
-        var scroll = new ScrollView(host);
-        scroll.addView(options);
-        var dialog = new AlertDialog.Builder(host).setTitle("播放设置").setView(scroll)
-                .setNegativeButton("关闭",null).create();
+        var sheet=new Sheet(host,"播放设置");
         if (!film.episodes.isEmpty()) {
-            options.addView(host.ui.button("选集",false,()->{
-                dialog.dismiss();
-                Episodes.show(host,film,film,this::switchTo);
-            }),FULL,WRAP);
-            var auto = new CheckBox(host);
-            auto.setText("自动连播下一集");
-            auto.setChecked(autoNext);
-            host.ui.focusStyle(auto);
+            sheet.action(R.drawable.ic_list_video,"选集",Episodes.name(film),()->Episodes.show(host,film,film,this::switchTo));
+            var auto=host.ui.toggle("自动连播下一集",autoNext);
             auto.setOnCheckedChangeListener((v,value)->{
                 autoNext=value;
-                if (server == null || !server.privateSpace) preferences.edit().putBoolean("autoNext",value).apply();
+                if (server==null || !server.privateSpace) preferences.edit().putBoolean("autoNext",value).apply();
             });
-            options.addView(auto);
+            sheet.add(auto,0);
+            sheet.divider();
         }
-        options.addView(host.ui.button("选择音轨",false,()->{dialog.dismiss();chooseAudio();}),FULL,WRAP);
-        options.addView(host.ui.button("字幕字号",false,()->{dialog.dismiss();captions.chooseSize();}),FULL,WRAP);
-        options.addView(host.ui.button("字幕时间调整",false,()->{dialog.dismiss();captions.timing();}),FULL,WRAP);
-        if (!host.ui.tv) options.addView(host.ui.button("锁定触摸",false,()->{
-            dialog.dismiss();
-            locked=true;
-            hideControls();
-            unlock.setVisibility(View.VISIBLE);
-        }),FULL,WRAP);
+        sheet.action(R.drawable.ic_audio_lines,"选择音轨",null,this::chooseAudio);
+        sheet.action(R.drawable.ic_type,"字幕字号",null,captions::chooseSize);
+        sheet.action(R.drawable.ic_timer,"字幕时间调整",null,captions::timing);
+        if (!host.ui.tv) {
+            sheet.divider();
+            sheet.action(R.drawable.ic_touchpad_off,"锁定触摸",null,()->{
+                locked=true;
+                hideControls();
+                unlock.setVisibility(View.VISIBLE);
+            });
+        }
         if (firstFrameMs>=0) {
-            var metric = host.ui.label("首帧耗时  "+firstFrameMs+" ms",12,DIM);
+            var metric = host.ui.label("首帧耗时 "+firstFrameMs+" ms  ·  "+(compat?"兼容播放":"原画播放"),12,DIM);
             metric.setGravity(Gravity.CENTER);
-            options.addView(metric,FULL,host.ui.dp(32));
+            sheet.add(metric,14);
         }
-        host.present(dialog);
+        sheet.show();
     }
 
     @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
@@ -506,8 +492,7 @@ final class Playback extends Dialog implements Player.Listener {
                         if (player == null || film != original || server != currentServer || !isShowing()) return;
                         if (names.isEmpty()) { host.toast("未找到可用音轨"); return; }
                         int sel = compatAudioIndex >= 0 ? indices.indexOf(compatAudioIndex) : 0;
-                        host.present(new AlertDialog.Builder(host).setTitle("兼容模式音轨")
-                                .setSingleChoiceItems(names.toArray(new String[0]), Math.max(0, sel), (d, i) -> {
+                        Sheet.choose(host,"兼容模式音轨",names,Math.max(0,sel),i->{
                                     if (player != null && film == original) {
                                         compatAudioIndex = indices.get(i);
                                         String lang = langs.get(i);
@@ -517,8 +502,7 @@ final class Playback extends Dialog implements Player.Listener {
                                         }
                                         load(position(), player.getPlayWhenReady());
                                     }
-                                    d.dismiss();
-                                }).create());
+                                });
                     });
                 } catch (Exception e) {
                     host.runOnUiThread(() -> {
@@ -543,8 +527,7 @@ final class Playback extends Dialog implements Player.Listener {
             }
         }
         if(tracks.isEmpty()){host.toast("未找到可用音轨");return;}
-        host.present(new AlertDialog.Builder(host).setTitle("音轨")
-                .setSingleChoiceItems(names.toArray(new String[0]),selected,(d,i)->{
+        Sheet.choose(host,"音轨",names,selected,i->{
                     if(player!=null && film==original) {
                         var selectedTrack=tracks.get(i);
                         var params=player.getTrackSelectionParameters().buildUpon().setOverrideForType(selectedTrack);
@@ -557,8 +540,7 @@ final class Playback extends Dialog implements Player.Listener {
                         }
                         player.setTrackSelectionParameters(params.build());
                     }
-                    d.dismiss();
-                }).create());
+                });
     }
 
     private void switchTo(Server.Film next) {
@@ -577,7 +559,7 @@ final class Playback extends Dialog implements Player.Listener {
                 .build());
         checkpoint=next.position;
         startSession(true);
-        title.setText("  "+film.title);
+        title.setText(film.title);
         captions=new Captions(host,film);
         captions.view.setPadding(oldCaptionView.getPaddingLeft(),0,oldCaptionView.getPaddingRight(),oldCaptionView.getPaddingBottom());
         stage.addView(captions.view,1);
@@ -594,15 +576,13 @@ final class Playback extends Dialog implements Player.Listener {
         String[] labels = {"0.5×","0.75×","1×","1.25×","1.5×","1.75×","2×"};
         int selected = 2;
         for (int i=0; i<rates.length; i++) if (rates[i]==rate) selected=i;
-        host.present(new AlertDialog.Builder(host).setTitle("播放速度")
-                .setSingleChoiceItems(labels,selected,(dialog,i) -> {
-                    rate = rates[i];
-                    if (server == null || !server.privateSpace) preferences.edit().putFloat("speed",rate).apply();
-                    speed.setText(labels[i]);
-                    if (player != null) player.setPlaybackSpeed(rate);
-                    dialog.dismiss();
-                    showControls();
-                }).create());
+        Sheet.presets(host,"播放速度",labels,selected,i->{
+            rate = rates[i];
+            if (server == null || !server.privateSpace) preferences.edit().putFloat("speed",rate).apply();
+            speed.setText(labels[i]);
+            if (player != null) player.setPlaybackSpeed(rate);
+            showControls();
+        });
     }
 
     private void toggleCrop() {
@@ -922,7 +902,7 @@ final class Playback extends Dialog implements Player.Listener {
             if (!dragging) {
                 if (pendingSkip >= 0) ms = pendingSkip;
                 seek.setEnabled(film.duration > 0 && ready);
-                seek.setProgress(film.duration > 0 ? (int)(ms * 10000 / film.duration) : 0);
+                seek.setValue(film.duration>0 ? Math.max(0,Math.min(10000,ms*10000f/film.duration)) : 0);
                 updateClock(ms);
             }
             if (pendingSkip < 0 && player.isPlaying() && Math.abs(ms - lastSaved) >= 10000) save();

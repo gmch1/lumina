@@ -20,7 +20,9 @@
 
 ## 维护入口
 
-- [Android 控件](../android/app/src/main/java/io/lumina/client/Ui.java) 负责按钮、工具、分类和播放组三列布局。[播放器](../android/app/src/main/java/io/lumina/client/Playback.java) 决定整组在窗口中的位置。
+- [Android 主题](../android/app/src/main/res/values/themes.xml) 统一 Material 3 的颜色和按钮样式。[Ui](../android/app/src/main/java/io/lumina/client/Ui.java) 负责按钮、输入框、开关、滑杆和媒体条目。[播放器](../android/app/src/main/java/io/lumina/client/Playback.java) 决定播放组在窗口中的位置。
+- [Android 操作面板](../android/app/src/main/java/io/lumina/client/Sheet.java) 在手机上从底部展开，在可用宽度达到 640 dp 或使用电视布局时居中显示。标题与提交按钮固定，中间内容可滚动。倍速、字号等短选项直接并排展示，音轨和字幕等长列表区分当前选择与遥控焦点。
+- [Android 真机示例](../android/README.md) 使用 [模拟片库](../android/app/src/androidTest/java/io/lumina/client/GalleryTest.java)。测试默认不保存截图。仅在调试包的缓存目录中创建 `lumina-gallery` 后才会保存样例画面，密码和隐私页面禁止采集。
 - [Web 样式](../web/styles.css) 的 `--control`、`--action`、`--transport` 与 `--control-gap` 定义尺寸。[播放测试](../Tests/Web/playback.cjs) 检查按钮等大、对齐与竖屏间距。
 - [Mac 设计常量](../Sources/Lumina/Views/LuminaDesignTokens.swift) 的 `LuminaUI.Control`、`luminaToolIcon()` 和 `luminaActionLabel()` 定义工具栏及主次按钮尺寸。
 

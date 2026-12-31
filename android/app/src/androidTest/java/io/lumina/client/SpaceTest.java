@@ -18,6 +18,7 @@ import static androidx.test.espresso.Espresso.onView;
 import static androidx.test.espresso.action.ViewActions.*;
 import static androidx.test.espresso.matcher.ViewMatchers.*;
 import static androidx.test.espresso.assertion.ViewAssertions.matches;
+import static androidx.test.espresso.assertion.ViewAssertions.doesNotExist;
 import static org.junit.Assert.*;
 
 public class SpaceTest {
@@ -51,6 +52,8 @@ public class SpaceTest {
                 String path = r.getPath();
                 String token = r.getHeader("X-Lumina-Private-Token");
                 if (path.contains("secret-test") || (token != null && !path.startsWith("/api/private/"))) leaked.set(true);
+                if (path.equals("/api/sources/"+id+"/update"))
+                    return res.setResponseCode(409).setBody("{\"error\":\"测试库名无效\"}");
                 if (path.equals("/api/info"))
                     return res.setBody("{\"name\":\"Lumina\",\"hostName\":\"Mac\",\"webPrivateEnabled\":true,\"castEnabled\":true}");
                 if (path.equals("/api/library"))
@@ -60,6 +63,8 @@ public class SpaceTest {
                     scanned.countDown();
                     return res.setBody("{\"ok\":true}");
                 }
+                if (path.equals("/api/sources") && "POST".equals(r.getMethod()))
+                    return res.setResponseCode(400).setBody("{\"error\":\"测试共享不可用\"}");
                 if (path.startsWith("/api/thumb/")) {
                     covers.add(path);
                     if (path.endsWith(id)) {
@@ -343,16 +348,56 @@ public class SpaceTest {
     @Test public void browseSingleSourceAndReturn() {
         onView(withText("媒体库")).perform(click());
         onView(withText("家庭")).perform(click());
-        onView(withText("家庭   /   1 部视频")).check(matches(isDisplayed()));
+        boolean[] phone={false};
+        scene.onActivity(a -> phone[0]=a.root.getWidth()-a.root.getPaddingLeft()-a.root.getPaddingRight()<a.ui.dp(640));
+        onView(withText((phone[0]?"Mac":"家庭")+"  ·  1 部视频")).check(matches(isDisplayed()));
+        if (phone[0]) onView(withContentDescription("返回媒体库")).check(matches(isDisplayed()));
         androidx.test.espresso.Espresso.pressBack();
         onView(withText("我的媒体库")).check(matches(isDisplayed()));
     }
 
-    @Test public void newSourceUsesCertificateVerification() {
+    private void openMore() throws Exception {
+        // MIUI can still be animating the previous Activity after the new
+        // window gains focus. Wait for the launch transition before tapping.
+        inst.getUiAutomation().waitForIdle(900,4000);
         onView(withContentDescription("更多")).perform(click());
-        onView(withText("媒体库管理")).perform(click());
-        onView(withText("添加网络库")).perform(click());
+    }
+
+    @Test public void landscapeFormRevealsValidationError() throws Exception {
+        openMore();
+        onView(withText("媒体库管理")).inRoot(isDialog()).perform(click());
+        onView(withText("添加网络库")).inRoot(isDialog()).perform(click());
+        try {
+            scene.onActivity(a->a.setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE));
+            inst.getUiAutomation().waitForIdle(800,5000);
+            onView(withText("保存")).inRoot(isDialog()).perform(click());
+            onView(withText("请输入主机名或 IP")).inRoot(isDialog()).check(matches(isDisplayed()));
+        } finally {
+            scene.onActivity(a->a.setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED));
+        }
+    }
+
+    @Test public void newSourceUsesCertificateVerification() throws Exception {
+        openMore();
+        onView(withText("媒体库管理")).inRoot(isDialog()).perform(click());
+        onView(withText("添加网络库")).inRoot(isDialog()).perform(click());
+        assertProtectedSheet("连接协议");
+        onView(withText("WebDAV")).inRoot(isDialog()).perform(click());
         onView(withText(R.string.skip_tls_verification)).inRoot(isDialog()).check(matches(isNotChecked()));
+        onView(withText("NFS")).inRoot(isDialog()).perform(click());
+        onView(withText(R.string.skip_tls_verification)).inRoot(isDialog()).check(matches(withEffectiveVisibility(Visibility.GONE)));
+        onView(withHint("用户名")).inRoot(isDialog()).check(matches(withEffectiveVisibility(Visibility.GONE)));
+        onView(withText("SMB")).inRoot(isDialog()).perform(click());
+        onView(withText("保存")).inRoot(isDialog()).perform(click());
+        onView(withText("请输入主机名或 IP")).inRoot(isDialog()).check(matches(isDisplayed()));
+        onView(withHint("主机或 IP")).inRoot(isDialog()).perform(replaceText("nas.local"),closeSoftKeyboard());
+        onView(withHint("SMB 共享名称")).inRoot(isDialog()).perform(replaceText("Films"),closeSoftKeyboard());
+        onView(withText("保存")).inRoot(isDialog()).perform(click());
+        inst.getUiAutomation().waitForIdle(400,4000);
+        onView(withText("测试共享不可用")).inRoot(isDialog()).check(matches(isDisplayed()));
+        onView(withHint("主机或 IP")).inRoot(isDialog()).check(matches(withText("nas.local")));
+        onView(withHint("SMB 共享名称")).inRoot(isDialog()).check(matches(withText("Films")));
+        assertProtectedSheet("连接协议");
         onView(withText("取消")).inRoot(isDialog()).perform(click());
     }
 
@@ -406,7 +451,8 @@ public class SpaceTest {
         SystemClock.sleep(500);
         onView(withText("测试投影")).inRoot(isDialog()).perform(click());
         assertTrue(casting.await(4,TimeUnit.SECONDS));
-        onView(withText("关闭")).inRoot(isDialog()).perform(click());
+        onView(withText("测试投影")).inRoot(isDialog()).check(matches(org.hamcrest.Matchers.not(isEnabled())));
+        onView(withContentDescription("关闭")).inRoot(isDialog()).perform(click());
         unblock.countDown();
         assertTrue(handedOff.await(3,TimeUnit.SECONDS));
     }
@@ -433,26 +479,75 @@ public class SpaceTest {
         }
     }
 
-    @Test public void unlockPhotoAndBackgroundLock() throws Exception {
-        onView(withContentDescription("更多")).perform(click());
-        onView(withText("隐私空间")).perform(click());
-        SystemClock.sleep(500);
+    private static void assertProtectedSheet(String title) {
+        onView(withText(title)).inRoot(isDialog()).check((v,error)->{
+            if (error!=null) throw error;
+            var params=(WindowManager.LayoutParams)v.getRootView().getLayoutParams();
+            assertTrue((params.flags & WindowManager.LayoutParams.FLAG_SECURE)!=0);
+        });
+    }
+
+    @Test public void playbackFeedbackStaysWithThePlayer() throws Exception {
+        scene.onActivity(a->a.play(a.server.films.get(0)));
+        assertTrue(requested.await(6,TimeUnit.SECONDS));
+        onView(withContentDescription("播放设置")).perform(click());
+        onView(withText("字幕时间调整")).inRoot(isDialog()).perform(click());
+        onView(withText("请先选择 Mac 提供的外挂字幕")).inRoot(isDialog()).check(matches(isDisplayed()));
+        onView(withContentDescription("返回")).perform(click());
+        onView(withText("请先选择 Mac 提供的外挂字幕")).check(doesNotExist());
+    }
+
+    @Test public void failedCredentialEditRequiresNewPasswordOnRetry() throws Exception {
+        openMore();
+        onView(withText("媒体库管理")).inRoot(isDialog()).perform(click());
+        onView(withText("家庭 · SMB")).inRoot(isDialog()).perform(click());
+        onView(withText("编辑连接")).inRoot(isDialog()).perform(click());
+        onView(withHint("主机或 IP")).perform(replaceText("changed.invalid"),closeSoftKeyboard());
+        onView(withHint("SMB 共享名称")).perform(replaceText("Mock"),closeSoftKeyboard());
+        onView(withHint("密码")).perform(replaceText("fixture"),closeSoftKeyboard());
+        onView(withText("保存")).perform(click());
+        inst.getUiAutomation().waitForIdle(400,4000);
+        onView(withText("测试库名无效")).check(matches(isDisplayed()));
+        onView(withText("保存")).perform(click());
+        onView(withHint("请重新输入密码")).check(matches(hasFocus()));
+        onView(withText("取消")).perform(click());
+    }
+
+    @Test public void lockImmediatelyRemovesPrivateNotice() throws Exception {
+        openMore();
+        onView(withText("隐私空间")).inRoot(isDialog()).perform(click());
+        assertProtectedSheet("解锁隐私空间");
         onView(withHint("4 位数字密码")).perform(replaceText("1234"),closeSoftKeyboard());
         onView(withText("解锁")).perform(click());
         awaitSpace(true);
-        onView(withText("收藏")).check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist());
+        scene.onActivity(a->a.toast("私密消息测试"));
+        onView(withText("私密消息测试")).check(matches(isDisplayed()));
+        onView(withText("锁定")).perform(click());
+        awaitSpace(false);
+        onView(withText("私密消息测试")).check(doesNotExist());
+    }
+
+    @Test public void unlockPhotoAndBackgroundLock() throws Exception {
+        openMore();
+        onView(withText("隐私空间")).inRoot(isDialog()).perform(click());
+        assertProtectedSheet("解锁隐私空间");
+        onView(withHint("4 位数字密码")).perform(replaceText("1234"),closeSoftKeyboard());
+        onView(withText("解锁")).perform(click());
+        awaitSpace(true);
+        onView(withText("收藏")).check(doesNotExist());
         onView(withText("媒体库")).perform(click());
-        onView(withText("稍后观看")).check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist());
+        onView(withText("稍后观看")).check(doesNotExist());
         androidx.test.espresso.Espresso.pressBack();
         onView(isAssignableFrom(GridView.class)).perform(ClientTest.clickOnFirst());
         if (wide) onView(withText("查看照片")).perform(click());
         SystemClock.sleep(700);
-        onView(withText("  1 / 1   私密相片")).check(matches(isDisplayed()));
+        onView(withText("私密相片")).inRoot(isDialog()).check(matches(isDisplayed()));
+        onView(withContentDescription("下一张")).inRoot(isDialog()).check(doesNotExist());
         scene.moveToState(androidx.lifecycle.Lifecycle.State.CREATED);
         assertTrue(revoked.await(6,TimeUnit.SECONDS));
         scene.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED);
         awaitSpace(false);
-        onView(withText("Mac   /   1 部视频")).check(matches(isDisplayed()));
+        onView(withText("Mac  ·  1 部视频")).check(matches(isDisplayed()));
     }
 
     private void download() {
@@ -469,6 +564,7 @@ public class SpaceTest {
         if (folder.isDirectory()) Collections.addAll(old,folder.listFiles());
         slow = true;
         download();
+        onView(withText("正在下载")).inRoot(isDialog()).check(matches(isDisplayed()));
         assertTrue(requested.await(5,TimeUnit.SECONDS));
         onView(withText("取消")).inRoot(isDialog()).perform(click());
         SystemClock.sleep(700);

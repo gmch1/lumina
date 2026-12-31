@@ -1,7 +1,5 @@
 package io.lumina.client;
 
-import android.app.AlertDialog;
-import android.widget.ProgressBar;
 import okhttp3.Request;
 import org.json.JSONObject;
 import java.io.*;
@@ -43,13 +41,15 @@ final class Offline {
             return;
         }
         var call = server.http.newCall(new Request.Builder().url(server.api + "direct/" + item.id + ".mp4").build());
-        var bar = new ProgressBar(host,null,android.R.attr.progressBarStyleHorizontal);
+        var bar=host.ui.progress();
         bar.setKeepScreenOn(true);
-        var dialog = new AlertDialog.Builder(host).setTitle("下载原画 · " + item.title)
-                .setMessage("请保持应用在前台，离线播放需要设备支持原片格式。")
-                .setView(bar).setNegativeButton("取消",(d,w) -> call.cancel()).create();
+        var sheet=new Sheet(host,"正在下载");
+        sheet.note(item.title+"\n请保持应用在前台。离线播放需要设备支持原片格式。");
+        sheet.add(bar,8);
+        sheet.cancel("取消");
+        var dialog=sheet.dialog;
         dialog.setOnCancelListener(d -> call.cancel());
-        if (!host.present(dialog)) return;
+        if (!sheet.show()) return;
         if (dialog.getWindow() != null)
             dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         download = call;
@@ -145,25 +145,27 @@ final class Offline {
             }
             host.runOnUiThread(() -> {
                 if (host.isDestroyed() || host.server != current || host.isFinishing() || !host.started) return;
-                if (names.isEmpty()) { host.toast("长按普通视频可下载原画"); return; }
-                host.present(new AlertDialog.Builder(host).setTitle("离线视频")
-                        .setItems(names.toArray(new String[0]),(d,i) -> actions(entries.get(i)))
-                        .setNegativeButton("关闭",null).create());
+                if (names.isEmpty()) {
+                    var sheet=new Sheet(host,"离线视频");
+                    sheet.note("还没有离线视频。连接 Mac 后，长按影片并选择「下载原画」，就能在这里离线观看。");
+                    sheet.show();
+                    return;
+                }
+                Sheet.choose(host,"离线视频",names,-1,i->actions(entries.get(i)));
             });
         });
     }
 
     private void actions(Server.Film film) {
-        host.present(new AlertDialog.Builder(host).setTitle(film.title)
-                .setItems(new String[]{"离线播放","删除本机副本"},(d,i) -> {
-                    if (i == 0) host.play(film);
-                    else host.present(new AlertDialog.Builder(host).setMessage("删除本机副本？Mac 原文件将保留。")
-                            .setPositiveButton("删除",(dialog,w) -> {
-                                if (film.local.delete()) {
-                                    new File(folder,film.local.getName().replace(".video",".json")).delete();
-                                    host.toast("本机副本已删除");
-                                } else host.toast("删除失败");
-                            }).setNegativeButton("取消",null).create());
-                }).create());
+        var sheet=new Sheet(host,film.title);
+        sheet.action(R.drawable.ic_circle_play,"离线播放",null,()->host.play(film));
+        sheet.danger(R.drawable.ic_trash_2,"删除本机副本",()->Sheet.confirm(host,"删除本机副本",
+                "仅删除这台设备上的「"+film.title+"」，Mac 上的原文件会保留。","删除",()->{
+                    if (film.local.delete()) {
+                        new File(folder,film.local.getName().replace(".video",".json")).delete();
+                        host.toast("本机副本已删除");
+                    } else host.toast("删除失败");
+                }));
+        sheet.show();
     }
 }

@@ -1,6 +1,10 @@
 package io.lumina.client;
 
-import android.app.AlertDialog;
+import android.app.Dialog;
+import android.view.View;
+import com.google.android.material.slider.Slider;
+import com.google.android.material.materialswitch.MaterialSwitch;
+import com.google.android.material.progressindicator.LinearProgressIndicator;
 import android.widget.*;
 import org.json.*;
 import static io.lumina.client.Ui.*;
@@ -10,30 +14,33 @@ final class Cast {
     private final Server.Film item;
     private final long ms;
     private final Runnable onCast;
-    private final AlertDialog dialog;
+    private final Sheet sheet;
+    private final Dialog dialog;
+    private final LinearProgressIndicator loading;
     private final LinearLayout list;
-    private final CheckBox compat;
+    private final MaterialSwitch compat;
     private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
     private int requestSeq;
+    private boolean sending;
 
     Cast(MainActivity host, Server.Film item, long ms, Runnable onCast) {
         this.host = host;
         this.item = item;
         this.ms = ms;
         this.onCast = onCast;
-        var scroll = new ScrollView(host);
-        list = host.ui.stack(true);
-        compat = new CheckBox(host);
-        compat.setText("兼容模式");
-        int pad = host.ui.dp(16);
-        list.setPadding(pad,pad/2,pad,pad/2);
-        scroll.addView(list);
-        dialog = new AlertDialog.Builder(host).setTitle(item==null?"投屏遥控器":"投屏").setView(scroll)
-                .setNegativeButton("关闭",null).create();
+        sheet=new Sheet(host,item==null?"投屏遥控器":"投屏");
+        dialog=sheet.dialog;
+        compat=host.ui.toggle("兼容模式",false);
+        loading=host.ui.progress();
+        loading.setIndeterminate(true);
+        sheet.add(loading,0);
+        list=host.ui.stack(true);
+        sheet.add(list,6);
     }
 
     void show() {
-        if (!host.present(dialog)) return;
+        if (!sheet.show()) return;
+        list.addView(host.ui.caption(item==null?"正在获取投屏状态…":"正在搜索设备…"));
         send(item==null?"list":"refresh","");
     }
 
@@ -42,13 +49,15 @@ final class Cast {
     }
 
     private void send(String action, String device, double seconds) {
+        if (sending || !dialog.isShowing()) return;
         int seq = ++requestSeq;
         handler.removeCallbacksAndMessages(null);
         boolean silent = "list".equals(action);
         if (!silent) {
-            lastLayout = null;
-            list.removeAllViews();
-            list.addView(host.ui.label("refresh".equals(action) ? "正在搜索设备…" : "正在连接…",15,DIM));
+            sending=true;
+            setEnabled(list,false);
+            lastLayout=null;
+            loading.setVisibility(View.VISIBLE);
         }
         boolean transcode = compat.isChecked();
         Server server = host.server;
@@ -67,8 +76,11 @@ final class Cast {
                 JSONObject data = result;
                 host.runOnUiThread(() -> {
                     if (seq != requestSeq || host.server != server || host.isDestroyed()) return;
+                    sending=false;
                     if ("cast".equals(action)) onCast.run();
                     if (!dialog.isShowing()) return;
+                    setEnabled(list,true);
+                    loading.setVisibility(View.INVISIBLE);
                     render(data);
                     if (!data.optString("active").isEmpty() || ("refresh".equals(action)
                             && data.optJSONArray("devices")!=null && data.optJSONArray("devices").length()==0)) {
@@ -79,7 +91,10 @@ final class Cast {
                 });
             } catch (Exception e) {
                 host.runOnUiThread(() -> {
-                    if (seq != requestSeq || !dialog.isShowing()) return;
+                    if (seq != requestSeq || host.server != server || !dialog.isShowing()) return;
+                    sending=false;
+                    setEnabled(list,true);
+                    loading.setVisibility(View.INVISIBLE);
                     lastLayout = null;
                     list.removeAllViews();
                     String msg = e instanceof Server.Failure && e.getMessage() != null && !e.getMessage().isEmpty()
@@ -94,20 +109,28 @@ final class Cast {
         });
     }
 
+    // Keep controls stable while a command is in flight. The close button lives
+    // outside this list and the successful cast still hands playback to the TV.
+    private static void setEnabled(View view,boolean enabled) {
+        view.setEnabled(enabled);
+        if (view instanceof LinearLayout row)
+            for (int i=0;i<row.getChildCount();i++) setEnabled(row.getChildAt(i),enabled);
+    }
+
     private LinearLayout.LayoutParams rowParams() {
         var p = new LinearLayout.LayoutParams(FULL, WRAP);
         p.topMargin = host.ui.dp(8);
         return p;
     }
 
-    private void refresh() { list.addView(host.ui.button("重新搜索",false,() -> send("refresh","")), rowParams()); }
+    private void refresh() { list.addView(host.ui.button(R.drawable.ic_refresh_cw,"重新搜索",false,() -> send("refresh","")), rowParams()); }
     private void heading(String title) {
         var text = host.ui.label(title,14,ACCENT);
         text.setPadding(0,host.ui.dp(12),0,host.ui.dp(6));
         list.addView(text,FULL,WRAP);
     }
 
-    private SeekBar progress;
+    private Slider progress;
     private String lastLayout;
 
     private static boolean shared(JSONArray sources, Server.Film film) {
@@ -125,17 +148,18 @@ final class Cast {
         if (films.isEmpty()) { host.toast("已共享的媒体库中没有可投屏的视频"); return; }
         dialog.dismiss();
         var column = host.ui.stack(true);
-        int pad = host.ui.dp(16);
-        column.setPadding(pad,pad,pad,0);
+        int pad = host.ui.dp(8);
         var input = host.ui.input("搜索影片或剧集");
         column.addView(input,FULL,WRAP);
-        var rows = new ListView(host);
+        var rows = Sheet.list(host);
+        rows.setPadding(0,pad,0,0);
         column.addView(rows,FULL,WRAP);
         var empty = host.ui.label("没有找到可投屏的影片",14,DIM);
         column.addView(empty,FULL,host.ui.dp(56));
         rows.setEmptyView(empty);
-        var picker = new AlertDialog.Builder(host).setTitle("选择影片投屏").setView(column)
-                .setNegativeButton("取消",null).create();
+        var selection=new Sheet(host,"选择影片投屏");
+        selection.content(column);
+        var picker=selection.dialog;
         var matches = new java.util.ArrayList<Server.Film>();
         var adapter = new BaseAdapter() {
             public int getCount() { return matches.size(); }
@@ -174,7 +198,7 @@ final class Cast {
             }
         });
         filter.accept("");
-        host.present(picker);
+        selection.show();
     }
 
     private void render(JSONObject data) {
@@ -182,7 +206,7 @@ final class Cast {
         data.remove("position");
         String layout = data.toString();
         if (layout.equals(lastLayout)) {
-            if (progress != null) progress.setProgress(position);
+            if (progress!=null) progress.setValue(Math.max(0,Math.min(position,progress.getValueTo())));
             return;
         }
         lastLayout = layout;
@@ -196,20 +220,32 @@ final class Cast {
             list.addView(title,FULL,WRAP);
             int duration = data.optInt("duration");
             if (duration > 0) {
-                SeekBar slider = new SeekBar(host);
-                slider.setContentDescription("投屏进度");
-                slider.setMax(duration);
+                var slider = host.ui.slider("投屏进度",duration,position);
                 progress = slider;
-                slider.setProgress(position);
-                var clock = host.ui.label("",14,DIM);
-                slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                    public void onStartTrackingTouch(SeekBar bar) {requestSeq++;handler.removeCallbacksAndMessages(null);}
-                    public void onProgressChanged(SeekBar bar,int value,boolean fromUser) {
-                        clock.setText(time(value*1000L) + " / " + time(duration*1000L));
+                var clock = host.ui.label(time(position*1000L)+" / "+time(duration*1000L),14,DIM);
+                boolean[] touching={false};
+                slider.addOnSliderTouchListener(new Slider.OnSliderTouchListener() {
+                    @Override public void onStartTrackingTouch(Slider bar) {
+                        touching[0]=true;
+                        requestSeq++;
+                        handler.removeCallbacksAndMessages(null);
                     }
-                    public void onStopTrackingTouch(SeekBar bar) { send("seek",active,bar.getProgress()); }
+                    @Override public void onStopTrackingTouch(Slider bar) {
+                        touching[0]=false;
+                        send("seek",active,Math.round(bar.getValue()));
+                    }
                 });
-                clock.setText(time(slider.getProgress()*1000L) + " / " + time(duration*1000L));
+                slider.addOnChangeListener((bar,value,fromUser)->{
+                    String positionText=time(Math.round(value)*1000L)+" / "+time(duration*1000L);
+                    clock.setText(positionText);
+                    if (fromUser && !touching[0]) {
+                        requestSeq++;
+                        handler.removeCallbacksAndMessages(null);
+                        handler.postDelayed(()->{
+                            if (dialog.isShowing()) send("seek",active,Math.round(value));
+                        },220);
+                    }
+                });
                 list.addView(clock);
                 list.addView(slider,FULL,host.ui.dp(48));
             }
@@ -219,8 +255,11 @@ final class Cast {
                     String[] labels=new String[subs.length()+1];
                     labels[0]="关闭字幕";
                     for(int i=0;i<subs.length();i++)labels[i+1]=subs.optJSONObject(i).optString("label");
-                    host.present(new AlertDialog.Builder(host).setTitle("投屏字幕").setItems(labels,
-                        (d,i)->send("subtitle",active,i==0?-1:subs.optJSONObject(i-1).optInt("index"))).create());
+                    int selected=0;
+                    for (int i=1;i<labels.length;i++)
+                        if(subs.optJSONObject(i-1).optInt("index")==data.optInt("subtitle",-1)) selected=i;
+                    Sheet.choose(host,"投屏字幕",java.util.Arrays.asList(labels),selected,
+                            i->send("subtitle",active,i==0?-1:subs.optJSONObject(i-1).optInt("index")));
                 }),rowParams());
             }
             if (!data.optString("nextTitle").isEmpty()) {
@@ -228,10 +267,7 @@ final class Cast {
                 var nextBtn = new LinearLayout.LayoutParams(0, WRAP, 1);
                 nextBtn.setMarginEnd(host.ui.dp(10));
                 nextRow.addView(host.ui.button("下一集",false,()->send("next",active)),nextBtn);
-                var auto = new CheckBox(host);
-                auto.setText("自动连播");
-                auto.setChecked(data.optBoolean("autoNext"));
-                host.ui.focusStyle(auto);
+                var auto = host.ui.toggle("自动连播",data.optBoolean("autoNext"));
                 auto.setOnClickListener(v->send(auto.isChecked()?"autoOn":"autoOff",active));
                 nextRow.addView(auto,flex());
                 list.addView(nextRow,rowParams());
@@ -248,7 +284,12 @@ final class Cast {
         JSONArray sharedSources = data.optJSONArray("sources");
         if(item==null){
             if(active.isEmpty()) {
-                list.addView(host.ui.label("当前没有投屏",15,DIM));
+                var icon=host.ui.glyph(R.drawable.ic_cast,ACCENT,44);
+                icon.setPadding(0,host.ui.dp(12),0,host.ui.dp(12));
+                list.addView(icon,FULL,host.ui.dp(68));
+                var message=host.ui.label("当前没有投屏",18,TEXT);
+                message.setGravity(android.view.Gravity.CENTER);
+                list.addView(message,FULL,host.ui.dp(44));
                 if (sharedSources != null && sharedSources.length()==0) {
                     var hint = host.ui.label("请先在 Mac「设置 → 投屏」中选择要共享的媒体库",14,DIM);
                     hint.setMaxLines(3);
@@ -258,9 +299,15 @@ final class Cast {
             list.addView(host.ui.button("刷新状态",false,()->send("list","")),rowParams());
             return;
         }
+        if (active.isEmpty() || !item.id.equals(data.optString("activeItem"))) {
+            var film=new MediaRow(host);
+            film.setBackground(host.ui.box(PANEL,14));
+            host.server.cover(item,film.cover);
+            film.title.setText(item.title);
+            film.caption.setText(ms>0?"从 "+time(ms)+" 开始":item.details.isEmpty()?item.source:item.details);
+            list.addView(film,FULL,WRAP);
+        }
         heading(active.isEmpty()?"选择设备":"切换设备");
-        if (active.isEmpty() || !item.id.equals(data.optString("activeItem")))
-            list.addView(host.ui.label(item.title,15,TEXT),FULL,WRAP);
         boolean unshared = !shared(sharedSources,item);
         JSONArray devices = data.optJSONArray("devices");
         if (unshared) {
@@ -275,23 +322,16 @@ final class Cast {
             var device = devices.optJSONObject(i);
             if (device == null) continue;
             String id=device.optString("id");
-            var row=host.ui.stack(false);
             boolean playing=id.equals(active);
-            row.setBackground(host.ui.box(playing?0xff153833:PANEL,14));
-            var name=host.ui.button(device.optString("name"),false,()->send("cast",id));
-            name.setGravity(android.view.Gravity.START|android.view.Gravity.CENTER_VERTICAL);
-            name.setBackgroundColor(0);
-            row.addView(name,flex());
-            var tag=host.ui.label(playing?"投屏中":id.equals(data.optString("recentDevice"))?"上次使用":"投屏  ›",13,ACCENT);
-            tag.setPadding(0,0,host.ui.dp(14),0);
-            row.addView(tag);
-            row.setOnClickListener(v->name.performClick());
+            String detail=playing?"正在投屏":id.equals(data.optString("recentDevice"))?"上次使用":null;
+            var row=host.ui.row(R.drawable.ic_tv,device.optString("name"),detail,false,()->send("cast",id));
+            row.setBackground(host.ui.box(playing?TINT:PANEL,14));
             list.addView(row,rowParams());
         }
         refresh();
         if (!unshared && devices != null && devices.length()>0) {
             list.addView(compat,rowParams());
-            list.addView(host.ui.label("黑屏或没有声音时，开启后重新投屏",13,DIM));
+            list.addView(host.ui.caption("如果黑屏或没有声音，请开启兼容模式后重新投屏。"));
         }
     }
 }

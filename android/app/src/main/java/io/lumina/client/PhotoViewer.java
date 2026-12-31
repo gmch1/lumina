@@ -24,7 +24,7 @@ final class PhotoViewer extends Dialog {
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     PhotoViewer(MainActivity activity, List<Server.Film> list, Server.Film first) {
-        super(activity, android.R.style.Theme_Material_NoActionBar);
+        super(activity, R.style.LuminaViewer);
         host = activity;
         server = host.server;
         photos = list;
@@ -32,26 +32,12 @@ final class PhotoViewer extends Dialog {
         var ui = host.ui;
         var column = ui.stack(true);
         column.setBackgroundColor(Color.BLACK);
-        column.setOnApplyWindowInsetsListener((v,i) -> {
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                var pad = i.getInsets(android.view.WindowInsets.Type.systemBars()
-                        | android.view.WindowInsets.Type.displayCutout());
-                v.setPadding(pad.left, pad.top, pad.right, pad.bottom);
-            } else if (android.os.Build.VERSION.SDK_INT >= 28) {
-                var cut = i.getDisplayCutout();
-                v.setPadding(Math.max(i.getSystemWindowInsetLeft(), cut == null ? 0 : cut.getSafeInsetLeft()),
-                        Math.max(i.getSystemWindowInsetTop(), cut == null ? 0 : cut.getSafeInsetTop()),
-                        Math.max(i.getSystemWindowInsetRight(), cut == null ? 0 : cut.getSafeInsetRight()),
-                        Math.max(i.getSystemWindowInsetBottom(), cut == null ? 0 : cut.getSafeInsetBottom()));
-            } else {
-                v.setPadding(i.getSystemWindowInsetLeft(), i.getSystemWindowInsetTop(),
-                        i.getSystemWindowInsetRight(), i.getSystemWindowInsetBottom());
-            }
-            return i;
-        });
+        Ui.padSystemBars(column,false);
         var top = ui.stack(false);
-        top.addView(ui.button("返回",false,this::dismiss));
-        caption = ui.label("",15,TEXT);
+        top.setPadding(ui.dp(6),ui.dp(4),ui.dp(16),ui.dp(4));
+        top.addView(ui.icon(R.drawable.ic_back,"返回",this::dismiss));
+        caption = ui.label("",16,TEXT);
+        caption.setPadding(ui.dp(6),0,0,0);
         top.addView(caption,flex());
         column.addView(top);
         image = new ImageView(host);
@@ -61,10 +47,15 @@ final class PhotoViewer extends Dialog {
         viewport.addView(image);
         column.addView(viewport,fill());
         var tools = ui.stack(false);
-        tools.addView(ui.button("上一张",false,() -> move(-1)),flex());
-        tools.addView(ui.button("还原",false,() -> zoom(1)),flex());
-        tools.addView(ui.button("下一张",false,() -> move(1)),flex());
-        column.addView(tools);
+        tools.setGravity(Gravity.CENTER);
+        tools.setPadding(0,ui.dp(6),0,ui.dp(10));
+        if (photos.size()>1) tools.addView(ui.icon(R.drawable.ic_chevron_left,"上一张",() -> move(-1)));
+        var reset=ui.button(R.drawable.ic_fit,"还原",false,()->zoom(1));
+        var resetParams=new LinearLayout.LayoutParams(ui.dp(110),ui.dp(CONTROL));
+        resetParams.setMargins(ui.dp(20),0,ui.dp(20),0);
+        tools.addView(reset,resetParams);
+        if (photos.size()>1) tools.addView(ui.icon(R.drawable.ic_chevron_right,"下一张",() -> move(1)));
+        column.addView(tools,FULL,WRAP);
         var scale = new ScaleGestureDetector(host,new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override public boolean onScale(ScaleGestureDetector detector) {
                 zoom(image.getScaleX()*detector.getScaleFactor());
@@ -144,14 +135,15 @@ final class PhotoViewer extends Dialog {
     }
 
     private void move(int delta) {
+        if (delta!=0 && photos.size()==1) return;
         int ticket = ++revision;
         cancelFetch();
         index = Math.floorMod(index + delta, photos.size());
         var film = photos.get(index);
         zoom(1);
         image.setImageDrawable(null);
-        caption.setText("  加载中…");
-        String title = "  " + (index+1) + " / " + photos.size() + "   " + film.title;
+        caption.setText("加载中…");
+        String title = photos.size()==1 ? film.title : (index+1) + " / " + photos.size() + "   " + film.title;
         // Register on the UI thread before starting the worker so a stale task
         // cannot replace the next photo's cancellation handle.
         var call = server.readCall("photo/" + film.id);
@@ -172,7 +164,7 @@ final class PhotoViewer extends Dialog {
                 });
             } catch (IOException | RuntimeException | OutOfMemoryError e) {
                 host.runOnUiThread(() -> {
-                    if (ticket == revision) caption.setText("  照片过大或无法读取");
+                    if (ticket == revision) caption.setText("照片过大或无法读取");
                 });
             }
         });

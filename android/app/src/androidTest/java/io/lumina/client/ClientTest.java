@@ -136,6 +136,14 @@ public class ClientTest {
         }
     }
 
+    @Test public void launcherUsesAdaptiveIcon() {
+        var context=InstrumentationRegistry.getInstrumentation().getTargetContext();
+        var drawable=context.getDrawable(R.mipmap.icon);
+        assertTrue(drawable instanceof android.graphics.drawable.AdaptiveIconDrawable);
+        if (android.os.Build.VERSION.SDK_INT>=33)
+            assertNotNull(((android.graphics.drawable.AdaptiveIconDrawable)drawable).getMonochrome());
+    }
+
     @Test public void restrictServerAddress() {
         assertEquals("http://192.168.1.2:8096",new Server("192.168.1.2").base);
         assertEquals("http://172.31.0.8:9000",new Server("http://172.31.0.8:9000/").base);
@@ -252,6 +260,8 @@ public class ClientTest {
             server.start(addr,0);
             String endpoint = "http://" + addr.getHostAddress() + ":" + server.getPort();
             try (var scene = ActivityScenario.launch(MainActivity.class)) {
+                onView(withHint("Mac 地址")).check(matches(withText("")));
+                GalleryTest.captureIfEnabled("connect");
                 // Exercise scan results without capturing real camera images.
                 scene.onActivity(a -> {
                     var result = new android.content.Intent().putExtra("SCAN_RESULT",endpoint);
@@ -278,23 +288,25 @@ public class ClientTest {
                     onView(withContentDescription("收藏")).perform(click());
                     onView(withText(org.hamcrest.Matchers.containsString("加入收藏"))).check(matches(isDisplayed()));
                 }
-                onView(withText(phone[0]?"媒体库":"媒体库 ▾")).perform(click());
+                onView(withText(phone[0]?"媒体库":"筛选")).perform(click());
                 if (phone[0]) onView(withText("书房")).perform(click());
                 else onView(withText(org.hamcrest.Matchers.startsWith("书房"))).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
-                onView(withText("书房   /   暂无匹配的视频")).check(matches(isDisplayed()));
-                onView(withText(phone[0]?"媒体库":"媒体库 ▾")).perform(click());
+                onView(withText((phone[0]?"Studio":"书房")+"  ·  暂无匹配的视频")).check(matches(isDisplayed()));
+                if (phone[0]) onView(withContentDescription("返回媒体库")).perform(click());
+                else onView(withText("筛选")).perform(click());
                 if (phone[0]) {
                     onView(withContentDescription("搜索")).perform(click());
                     onView(isAssignableFrom(EditText.class)).check(matches(hasFocus())).perform(closeSoftKeyboard());
                     androidx.test.espresso.Espresso.pressBack();
                     onView(withText("全部媒体库")).perform(scrollTo(),click());
                 } else onView(withText("全部媒体库")).perform(click());
-                onView(withText("最近添加  ▾")).perform(click());
+                onView(withText("最近添加")).perform(click());
                 onView(withText("未看优先")).perform(click());
-                onView(withText("剧集")).perform(click());
+                onView(org.hamcrest.Matchers.allOf(withText("剧集"),isDisplayed())).perform(click());
                 onView(withText("季节")).check(matches(isDisplayed()));
                 androidx.test.espresso.Espresso.onData(org.hamcrest.Matchers.anything())
                         .inAdapterView(isAssignableFrom(GridView.class)).atPosition(0).perform(click());
+                GalleryTest.captureIfEnabled("episodes");
                 onView(withText("第 2 季")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
                 onView(withText("第2集")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
                 onView(withContentDescription("播放设置")).perform(click());
@@ -314,11 +326,11 @@ public class ClientTest {
                 onView(withContentDescription("投屏：旅程")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
                 SystemClock.sleep(400);
                 onView(withText("客厅投影")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).check(matches(isDisplayed()));
-                onView(withText("关闭")).perform(click());
-                onView(withText("电影")).perform(click());
+                onView(withContentDescription("关闭")).perform(click());
+                onView(org.hamcrest.Matchers.allOf(withText("电影"),isDisplayed())).perform(click());
                 if (phone[0]) onView(withContentDescription("搜索")).perform(click());
                 onView(isAssignableFrom(EditText.class)).perform(replaceText("missing"),closeSoftKeyboard());
-                onView(withText("Studio   /   暂无匹配的视频")).check(matches(isDisplayed()));
+                onView(withText("Studio  ·  暂无匹配的视频")).check(matches(isDisplayed()));
                 onView(isAssignableFrom(EditText.class)).perform(replaceText("旅"),closeSoftKeyboard());
                 androidx.test.espresso.Espresso.onData(org.hamcrest.Matchers.anything())
                         .inAdapterView(isAssignableFrom(GridView.class)).atPosition(0).perform(click());
@@ -334,8 +346,10 @@ public class ClientTest {
                 SystemClock.sleep(android.view.ViewConfiguration.getDoubleTapTimeout()+150);
                 onView(withContentDescription("暂停")).perform(click());
                 checkTransportPosition();
+                GalleryTest.captureIfEnabled("playing");
                 onView(withContentDescription("播放设置")).perform(click());
                 onView(withText(org.hamcrest.Matchers.startsWith("首帧耗时"))).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).check(matches(isDisplayed()));
+                GalleryTest.captureIfEnabled("settings");
                 onView(withText("锁定触摸")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click());
                 onView(withContentDescription("解除触摸锁定")).perform(click());
                 onView(withContentDescription("全屏")).perform(click());
@@ -347,6 +361,9 @@ public class ClientTest {
                 SystemClock.sleep(500);
                 onView(withContentDescription("适应画面")).perform(click());
                 onView(withText("1×")).perform(click());
+                onView(withText("0.5×")).check(matches(isDisplayed()));
+                onView(withText("2×")).check(matches(isDisplayed()));
+                GalleryTest.captureIfEnabled("speed");
                 onView(withText("1.5×")).perform(click());
                 onView(withContentDescription("退出全屏")).perform(click());
                 SystemClock.sleep(900);
@@ -360,9 +377,14 @@ public class ClientTest {
                 assertTrue(body.getDouble("position") >= 2);
                 onView(withContentDescription("字幕")).perform(click());
                 SystemClock.sleep(400);
+                GalleryTest.captureIfEnabled("subtitles");
                 onView(withText("简体中文")).perform(click());
                 assertTrue(subtitles.await(5,TimeUnit.SECONDS));
                 onView(withContentDescription("字幕")).perform(click());
+                onView(withText("简体中文")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).check((v,error)->{
+                    if (error!=null) throw error;
+                    assertTrue("Selected external track must remain marked when reopened",v.isActivated());
+                });
                 onView(withText(org.hamcrest.Matchers.startsWith("内嵌字幕 1"))).perform(click());
                 onView(withContentDescription("字幕")).perform(click());
                 onView(withText("关闭字幕")).perform(click());
@@ -404,11 +426,11 @@ public class ClientTest {
                 onView(withContentDescription("投屏")).perform(click());
                 SystemClock.sleep(500);
                 onView(withText("客厅投影")).check(matches(isDisplayed()));
-                onView(withText("关闭")).perform(click());
+                onView(withContentDescription("关闭")).perform(click());
                 onView(withContentDescription("返回")).perform(click());
                 if (phone[0]) onView(withContentDescription("首页")).perform(click());
-                onView(withText("继续观看")).perform(click());
-                onView(withText("Studio   /   1 部视频")).check(matches(isDisplayed()));
+                onView(org.hamcrest.Matchers.allOf(withText("继续观看"),isDisplayed())).perform(click());
+                onView(withText("Studio  ·  1 部视频")).check(matches(isDisplayed()));
             }
         } finally {
             prefs.edit().putString("server",previous).commit();

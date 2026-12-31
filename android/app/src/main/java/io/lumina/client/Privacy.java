@@ -1,6 +1,5 @@
 package io.lumina.client;
 
-import android.app.AlertDialog;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputFilter;
@@ -48,25 +47,34 @@ final class Privacy {
     }
 
     private void prompt(Server current) {
-        var fields = host.ui.stack(true);
-        int pad = host.ui.dp(20);
-        fields.setPadding(pad,pad,pad,pad);
-        EditText pin = field("4 位数字密码");
-        fields.addView(pin);
-        AlertDialog dialog = new AlertDialog.Builder(host)
-                .setTitle("解锁隐私空间")
-                .setMessage(current.base + "\n密码和媒体通过明文 HTTP 传输，请确认地址并只在可信网络使用。")
-                .setView(fields).setPositiveButton("解锁",null)
-                .setNegativeButton("取消",null).create();
-        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        if (!host.present(dialog)) return;
-        var submit = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        var sheet = new Sheet(host,"解锁隐私空间");
+        sheet.secure();
+        sheet.note(current.name+"  ·  "+current.base+"\n密码和媒体通过明文 HTTP 传输，请确认地址并只在可信网络使用。");
+        var ui=host.ui;
+        EditText pin=field("4 位数字密码");
+        pin.setGravity(android.view.Gravity.CENTER);
+        pin.setTextSize(20);
+        pin.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE |
+                android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        sheet.add(pin,6);
+        var error=ui.caption("");
+        error.setTextColor(Ui.DANGER);
+        error.setVisibility(android.view.View.GONE);
+        sheet.add(error,6);
+        sheet.cancel("取消");
+        var dialog=sheet.dialog;
+        var submit=sheet.button("解锁",true,null);
+        dialog.setOnCancelListener(d->pin.setText(""));
+        if (!sheet.show()) return;
+        pin.setOnEditorActionListener((v,id,e)->submit.isEnabled() && submit.performClick());
         submit.setOnClickListener(v -> {
             String value = pin.getText().toString();
             if (!value.matches("[0-9]{4}")) {
-                host.toast("请输入 4 位数字");
+                error.setText("请输入 4 位数字");
+                error.setVisibility(android.view.View.VISIBLE);
                 return;
             }
+            error.setVisibility(android.view.View.GONE);
             pin.setText("");
             submit.setEnabled(false);
             submit.setText("正在连接…");
@@ -104,7 +112,8 @@ final class Privacy {
                         pending = null;
                         submit.setEnabled(true);
                         submit.setText("重试");
-                        host.toast(failure instanceof Server.Failure ? failure.getMessage() : "无法进入隐私空间");
+                        error.setText(failure instanceof Server.Failure ? failure.getMessage() : "无法进入隐私空间");
+                        error.setVisibility(android.view.View.VISIBLE);
                     });
                 }
             });

@@ -1,7 +1,6 @@
 package io.lumina.client;
 
-import android.app.AlertDialog;
-import android.widget.ArrayAdapter;
+import android.app.Dialog;
 import androidx.media3.common.C;
 import androidx.media3.common.Player;
 import androidx.media3.common.TrackSelectionOverride;
@@ -18,6 +17,7 @@ final class Captions {
     private final Server server;
     private final String path;
     private Subtitle track;
+    private int externalIndex=-1;
     private int delayMs;
     private java.util.List<androidx.media3.common.text.Cue> lastCues = Collections.emptyList();
     private boolean disabled;
@@ -31,12 +31,10 @@ final class Captions {
     }
 
     void chooseSize() {
-        host.present(new AlertDialog.Builder(host).setTitle("字幕字号")
-                .setSingleChoiceItems(new String[]{"小","标准","大","特大"},size,(d,i)->{
-                    applySize(i);
-                    if (remember()) prefs.edit().putInt("captionSize",size).apply();
-                    d.dismiss();
-                }).create());
+        Sheet.presets(host,"字幕字号",new String[]{"小","标准","大","特大"},size,i->{
+            applySize(i);
+            if (remember()) prefs.edit().putInt("captionSize",size).apply();
+        });
     }
 
     static String language(String raw) {
@@ -52,7 +50,7 @@ final class Captions {
 
     private int version;
     private volatile okhttp3.Call activeCall;
-    private AlertDialog picker;
+    private Dialog picker;
 
     Captions(MainActivity host, Server.Film item) {
         this.host = host;
@@ -97,7 +95,7 @@ final class Captions {
     void choose(Player player) {
         if (player == null) return;
         int ticket = ++version;
-        var labels = new ArrayAdapter<String>(host, android.R.layout.simple_list_item_1);
+        var labels = new ArrayList<String>();
         var actions = new ArrayList<Runnable>();
         labels.add("关闭字幕");
         actions.add(() -> {
@@ -114,6 +112,7 @@ final class Captions {
                     .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build());
         });
+        int selected=disabled?0:-1;
         int number = 0;
         for (var group : player.getCurrentTracks().getGroups()) {
             if (group.getType() != C.TRACK_TYPE_TEXT) continue;
@@ -121,6 +120,7 @@ final class Captions {
                 if (!group.isTrackSupported(i)) continue;
                 var format = group.getTrackFormat(i);
                 String name = format.label != null ? format.label : format.language;
+                if (!disabled && track==null && group.isTrackSelected(i)) selected=labels.size();
                 labels.add("内嵌字幕 " + (++number) + (name == null ? "" : " · " + name));
                 var override = new TrackSelectionOverride(group.getMediaTrackGroup(), i);
                 actions.add(() -> {
@@ -143,9 +143,10 @@ final class Captions {
                 });
             }
         }
-        picker = new AlertDialog.Builder(host).setTitle(server == null ? "字幕" : "字幕 · 正在查找外挂字幕…")
-                .setAdapter(labels,(d,i) -> actions.get(i).run()).create();
-        if (!host.present(picker) || server == null) return;
+        var sheet=new Sheet(host,server==null?"字幕":"正在查找字幕…");
+        picker=sheet.dialog;
+        sheet.choices(labels,selected,i->actions.get(i).run());
+        if (!sheet.show() || server==null) return;
         host.io.execute(() -> {
             try {
                 var subtitles = server.request(path,null).getJSONArray("subtitles");
@@ -168,12 +169,15 @@ final class Captions {
                         String lang=languages.get(i);
                         actions.add(()->select(id,lang,false));
                     }
+                    int active=track==null?-1:ids.indexOf(externalIndex);
+                    int offset=labels.size();
                     labels.addAll(names);
-                    picker.setTitle(ids.isEmpty() ? "未找到外挂字幕" : "字幕");
+                    sheet.updateChoices(active<0?-1:offset+active);
+                    sheet.title(labels.size()==1 ? "没有可用字幕" : "字幕");
                 });
             } catch (Exception e) {
                 host.runOnUiThread(() -> {
-                    if (ticket == version && picker.isShowing()) picker.setTitle("外挂字幕列表加载失败");
+                    if (ticket == version && picker.isShowing()) sheet.title("外挂字幕暂不可用");
                 });
             }
         });
@@ -205,6 +209,7 @@ final class Captions {
                         disabled = false;
                         clearCues();
                         track = parsed;
+                        externalIndex = index;
                         if (remember()) prefs.edit().putBoolean("subtitleOff",false)
                                 .putString("externalLanguage",lang.matches("[a-z]{2,3}") && !lang.equals("und") ? lang : "").apply();
                     }
@@ -232,24 +237,31 @@ final class Captions {
 
     void timing() {
         if(track==null){host.toast("请先选择 Mac 提供的外挂字幕");return;}
-        var column=host.ui.stack(true);
-        var label=host.ui.label("偏移 "+(delayMs/1000.0)+" 秒（正值延后）",16,Ui.TEXT);
-        label.setPadding(host.ui.dp(16),0,0,0);
-        var slider=new android.widget.SeekBar(host);
-        slider.setMax(120);
-        slider.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
-            public void onStartTrackingTouch(android.widget.SeekBar bar){}
-            public void onStopTrackingTouch(android.widget.SeekBar bar){}
-            public void onProgressChanged(android.widget.SeekBar bar,int value,boolean fromUser){
-                delayMs=(value-60)*500;
-                label.setText("偏移 "+(delayMs/1000.0)+" 秒（正值延后）");
-            }
-        });
-        slider.setProgress(delayMs/500+60);
-        column.addView(label);
-        column.addView(slider,Ui.FULL,host.ui.dp(54));
-        host.present(new AlertDialog.Builder(host).setTitle("外挂字幕时间").setView(column)
-                .setNeutralButton("重置",(d,i)->delayMs=0).setPositiveButton("完成",null).create());
+        var sheet=new Sheet(host,"字幕时间调整");
+        var ui=host.ui;
+        var label=ui.label("",24,Ui.ACCENT);
+        label.setGravity(android.view.Gravity.CENTER);
+        var slider=ui.slider("字幕时间偏移",120,delayMs/500+60);
+        slider.setStepSize(1);
+        slider.setTickVisible(false);
+        Runnable update=()->{
+            delayMs=(Math.round(slider.getValue())-60)*500;
+            String value=delayMs==0?"与画面同步":String.format(java.util.Locale.ROOT,
+                    "%s %.1f 秒",delayMs>0?"延后":"提前",Math.abs(delayMs)/1000f);
+            label.setText(value);
+        };
+        slider.addOnChangeListener((bar,value,fromUser)->update.run());
+        update.run();
+        sheet.add(label,6);
+        sheet.add(slider,12);
+        var buttons=ui.stack(false);
+        buttons.addView(ui.button("提前 0.5 秒",false,()->slider.setValue(Math.max(0,slider.getValue()-1))),Ui.flex());
+        buttons.addView(new android.view.View(host),ui.dp(8),1);
+        buttons.addView(ui.button("延后 0.5 秒",false,()->slider.setValue(Math.min(120,slider.getValue()+1))),Ui.flex());
+        sheet.add(buttons,4);
+        sheet.button("重置",false,()->slider.setValue(60));
+        sheet.button("完成",true,sheet.dialog::dismiss);
+        sheet.show();
     }
 
     void update(long positionMs) {

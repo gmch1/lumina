@@ -1,6 +1,5 @@
 package io.lumina.client;
 
-import android.app.AlertDialog;
 import android.widget.*;
 import java.util.*;
 import java.util.function.Consumer;
@@ -33,12 +32,14 @@ final class Episodes {
         var column = host.ui.stack(true);
         var tabs = host.ui.stack(false);
         var scroll = new HorizontalScrollView(host);
+        scroll.setHorizontalScrollBarEnabled(false);
+        tabs.setPadding(0,0,0,host.ui.dp(GAP));
         scroll.addView(tabs);
         column.addView(scroll,FULL,WRAP);
-        var episodes = new ListView(host);
+        var episodes = Sheet.list(host);
         column.addView(episodes,FULL,WRAP);
-        var dialog = new AlertDialog.Builder(host).setTitle(name(item)).setView(column)
-                .setNegativeButton("关闭",null).create();
+        var sheet=new Sheet(host,name(item));
+        sheet.content(column);
         Server.Film resume = host.server.resume.stream().filter(item.episodes::contains).findFirst().orElse(item);
         Server.Film current = resume;
         if (resume.position == 0) {
@@ -53,13 +54,17 @@ final class Episodes {
                     var button=(TextView)tabs.getChildAt(i);
                     host.ui.styleTab(button,Integer.valueOf(season).equals(button.getTag()));
                 }
-                episodes.setAdapter(new ArrayAdapter<Server.Film>(host,android.R.layout.simple_list_item_1,rows) {
+                episodes.setAdapter(new BaseAdapter() {
+                    public int getCount() {return rows.size();}
+                    public Server.Film getItem(int i) {return rows.get(i);}
+                    public long getItemId(int i) {return i;}
                     @Override public android.view.View getView(int pos,android.view.View recycled,android.view.ViewGroup parent) {
                         var film = rows.get(pos);
                         var line = recycled instanceof MediaRow row ? row : new MediaRow(host);
                         server.cover(film,line.cover);
                         line.title.setText(film.title);
                         line.title.setTextColor(film==next ? ACCENT : TEXT);
+                        line.setBackground(host.ui.box(film==next?TINT:0,CORNER));
                         String state=film==playing?"正在播放":film.downloading?"下载中":film.watched?"已看":film.position>0?"已看 "+time(film.position):"未看";
                         String caption = state+(film.duration>0?"  ·  "+time(film.duration):"");
                         line.caption.setText(caption);
@@ -70,7 +75,7 @@ final class Episodes {
                 episodes.setOnItemClickListener((parent,v,i,id)->{
                     var selected=rows.get(i);
                     if(selected.downloading){host.toast("下载尚未完成");return;}
-                    dialog.dismiss();
+                    sheet.dialog.dismiss();
                     play.accept(selected);
                 });
             });
@@ -79,7 +84,9 @@ final class Episodes {
             params.setMarginEnd(host.ui.dp(GAP));
             tabs.addView(tab,params);
         }
-        tabs.findViewWithTag(next.season).performClick();
-        host.present(dialog);
+        var chosen=tabs.findViewWithTag(next.season);
+        chosen.performClick();
+        scroll.post(()->scroll.scrollTo(Math.max(0,chosen.getLeft()-(scroll.getWidth()-chosen.getWidth())/2),0));
+        sheet.show();
     }
 }

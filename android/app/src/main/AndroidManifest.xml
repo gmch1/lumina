@@ -6,9 +6,9 @@
     <uses-feature android:name="android.hardware.faketouch" android:required="false"/>
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false"/>
-    <application android:label="Lumina" android:icon="@drawable/icon" android:banner="@drawable/tv_banner"
+    <application android:label="Lumina" android:icon="@mipmap/icon" android:banner="@drawable/tv_banner"
         android:usesCleartextTraffic="true" android:allowBackup="false"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@style/Theme.Lumina">
         <activity android:name=".MainActivity" android:exported="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation">
             <intent-filter>

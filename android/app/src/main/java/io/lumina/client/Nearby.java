@@ -4,7 +4,7 @@ import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
 import android.widget.LinearLayout;
-import android.widget.TextView;
+import android.view.View;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.util.ArrayDeque;
@@ -22,7 +22,7 @@ final class Nearby implements NsdManager.DiscoveryListener {
     }
     private static final class Entry {
         final int token;
-        TextView row;
+        View row;
         Entry(int token) { this.token = token; }
     }
 
@@ -116,11 +116,14 @@ final class Nearby implements NsdManager.DiscoveryListener {
                         Inet4Address ip = pickSiteLocalIPv4(info);
                         if (ip != null && info.getPort() >= 1024 && info.getPort() <= 65535) {
                             String address = ip.getHostAddress()+":"+info.getPort();
-                            var button = host.ui.button(name+"  ·  "+address,false,()->choose.accept(address));
+                            var button = host.ui.row(io.lumina.client.R.drawable.ic_wifi,name,address,false,()->choose.accept(address));
                             entry.row = button;
                             if (list.getChildCount() == 0)
                                 list.addView(host.ui.label("附近的 Mac",15,Ui.ACCENT),Ui.FULL,host.ui.dp(46));
-                            list.addView(button, Ui.FULL, Ui.WRAP);
+                            var rowParams=new LinearLayout.LayoutParams(Ui.FULL,Ui.WRAP);
+                            rowParams.bottomMargin=host.ui.dp(10);
+                            button.setBackground(host.ui.box(Ui.PANEL,14));
+                            list.addView(button,rowParams);
                         } else {
                             devices.remove(name);
                         }
