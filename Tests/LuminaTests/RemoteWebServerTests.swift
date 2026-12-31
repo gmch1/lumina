@@ -381,6 +381,35 @@ final class RemoteWebServerTests: XCTestCase {
             }
         }
 
+        func postPlayback(_ action: String, _ fields: [String: Any]) async throws -> [String: Any] {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/private/items/\(recordID)/\(action)")!)
+            request.httpMethod = "POST"
+            request.setValue(token, forHTTPHeaderField: "X-Lumina-Private-Token")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            var body = fields
+            body["fingerprint"] = fingerprint
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, response) = try await session.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        let firstSession = try await postPlayback("session", ["request": "first"])
+        let oldTicket = try XCTUnwrap(firstSession["ticket"] as? String)
+        let firstSave = try await postPlayback("progress", ["ticket": oldTicket, "sequence": 1, "position": 30])
+        XCTAssertEqual(firstSave["ok"] as? Bool, true)
+        let duplicate = try await postPlayback("progress", ["ticket": oldTicket, "sequence": 1, "position": 40])
+        XCTAssertEqual(duplicate["superseded"] as? Bool, false)
+        let nextSession = try await postPlayback("session", ["request": "next"])
+        XCTAssertEqual(nextSession["resume"] as? Double, 30)
+        let earlyExit = try await postPlayback("progress", ["request": "next", "sequence": 1, "position": 20])
+        XCTAssertEqual(earlyExit["ok"] as? Bool, true)
+        let stale = try await postPlayback("progress", ["ticket": oldTicket, "sequence": 2, "position": 60])
+        XCTAssertEqual(stale["superseded"] as? Bool, true)
+        let legacy = try await postPlayback("progress", ["position": 80])
+        XCTAssertEqual(legacy["superseded"] as? Bool, true)
+        let resume = try await postPlayback("session", ["request": "third"])
+        XCTAssertEqual(resume["resume"] as? Double, 20)
+
         XCTAssertNotNil(record["addedAt"] as? Double)
         var mark = URLRequest(url: URL(string: "http://127.0.0.1:\(testPort)/api/private/items/\(recordID)/watched")!)
         mark.httpMethod = "POST"

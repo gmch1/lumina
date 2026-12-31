@@ -56,7 +56,7 @@ final class Server {
             if (privateSpace) {
                 String url = req.url().toString();
                 boolean isLock = url.equals(api + "lock");
-                boolean isProgress = url.endsWith("/progress");
+                boolean isProgress = url.endsWith("/progress") || url.endsWith("/session");
                 if (!isLock && (revoked || (closed && !isProgress)))
                     throw new IOException("已锁定");
                 req = req.newBuilder().header("X-Lumina-Private-Token", token).build();
@@ -156,7 +156,7 @@ final class Server {
     }
 
     String name;
-    boolean canCast, canUnlock;
+    boolean canCast, canUnlock, progressSessions;
     JSONObject scanWarnings;
     JSONArray sources = new JSONArray();
     final List<Film> films = new ArrayList<>();
@@ -288,9 +288,11 @@ final class Server {
         for (Film item : films) if (!item.photo && item.position > 0) resume.add(item);
         sortResume(resume,library.continuing);
         var sourceList=library.sources;
+        boolean sessions=library.progressSessions;
         var next=tag==null ? null : new Index(tag,byId,settings,lists);
         return new Update(() -> {
             installInfo(info);
+            progressSessions=sessions;
             sources=sourceList;
             this.films.clear();
             this.films.addAll(films);
@@ -359,8 +361,39 @@ final class Server {
         });
     }
 
-    synchronized void save(Film film, long ms, Runnable failure) {
-        if (closed) return;
+    static final class ProgressSession {
+        final String requestID=UUID.randomUUID().toString();
+        String ticket;
+        int sequence;
+        volatile long resumeMs=-1;
+        volatile boolean superseded;
+    }
+
+    synchronized ProgressSession beginPlayback(Film film) {
+        if (!progressSessions || closed) return null;
+        var session=new ProgressSession();
+        writes.execute(()->{
+            try {
+                claim(film,session,false);
+            } catch (IOException | JSONException ignored) { /* Never write unowned progress. */ }
+        });
+        return session;
+    }
+
+    private void claim(Film film, ProgressSession session, boolean retry) throws IOException,JSONException {
+        var result=request("items/"+film.id+"/session",new JSONObject()
+                .put("fingerprint",film.fingerprint).put("request",session.requestID).put("retry",retry));
+        session.superseded=result.optBoolean("superseded");
+        if (!session.superseded) {
+            session.ticket=result.getString("ticket");
+            if (!retry && result.has("resume")) session.resumeMs=(long)(result.optDouble("resume",0)*1000);
+        }
+    }
+
+    void save(Film film,long ms,Runnable failure) { save(film,ms,null,failure); }
+
+    synchronized void save(Film film, long ms, ProgressSession session, Runnable failure) {
+        if (closed || (session!=null && session.superseded)) return;
         long duration = film.duration;
         film.lastPlayed = System.currentTimeMillis()/1000.0;
         film.watched = duration > 10000 && ms >= duration * .94;
@@ -368,11 +401,24 @@ final class Server {
         resume.remove(film);
         if (!film.watched) resume.add(0, film);
         writes.execute(() -> {
+            int sequence=session==null ? 0 : ++session.sequence;
+            boolean reacquired = false;
             for (int attempt = 0; ; attempt++) {
                 try {
-                    request("items/" + film.id + "/progress", new JSONObject()
+                    if (session!=null && session.ticket==null) claim(film,session,true);
+                    if (session!=null && session.superseded) { installed.set(null); return; }
+                    var result=request("items/" + film.id + "/progress", new JSONObject()
                             .put("position", ms / 1000.0).put("duration", duration / 1000.0)
-                            .put("fingerprint", film.fingerprint));
+                            .put("sequence",sequence).put("ticket",session==null?null:session.ticket).put("fingerprint", film.fingerprint));
+                    if (session!=null && result.optBoolean("expired")) {
+                        session.ticket=null;
+                        installed.set(null);
+                        if (!reacquired) { reacquired = true; continue; }
+                    }
+                    if (session!=null && result.optBoolean("superseded")) {
+                        session.superseded=true;
+                        installed.set(null);
+                    }
                     return;
                 } catch (Exception e) {
                     if (privateSpace || closed || attempt >= 2 || !(e instanceof IOException) || e instanceof Failure) {
@@ -392,11 +438,11 @@ final class Server {
     private void cancelNonWriteCalls() {
         for (Call c : http.dispatcher().queuedCalls()) {
             String url = c.request().url().toString();
-            if (!url.endsWith("/progress") && !url.endsWith("/lock")) c.cancel();
+            if (!url.endsWith("/progress") && !url.endsWith("/session") && !url.endsWith("/lock")) c.cancel();
         }
         for (Call c : http.dispatcher().runningCalls()) {
             String url = c.request().url().toString();
-            if (!url.endsWith("/progress") && !url.endsWith("/lock")) c.cancel();
+            if (!url.endsWith("/progress") && !url.endsWith("/session") && !url.endsWith("/lock")) c.cancel();
         }
     }
 

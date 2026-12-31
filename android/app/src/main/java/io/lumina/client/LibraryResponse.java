@@ -21,7 +21,7 @@ final class LibraryResponse {
     final Map<String,Server.Film> items = new LinkedHashMap<>();
     final JSONArray sources = new JSONArray();
     final List<String> recent = new ArrayList<>(), continuing = new ArrayList<>();
-    boolean delta;
+    boolean delta, progressSessions;
 
     static LibraryResponse read(ResponseBody body) throws IOException, JSONException {
         if (body.contentLength()>LIMIT) throw new IOException("媒体库响应过大");
@@ -61,6 +61,7 @@ final class LibraryResponse {
                     }
                     reader.endArray();
                 }
+                case "progressSessions" -> progressSessions=reader.nextBoolean();
                 case "sources" -> {
                     reader.beginArray();
                     while (reader.hasNext()) {

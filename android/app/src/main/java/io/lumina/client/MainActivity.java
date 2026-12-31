@@ -23,6 +23,7 @@ public final class MainActivity extends Activity {
     private final Set<Dialog> overlays = new HashSet<>();
     private Offline offline;
     private int attempt;
+    private int refreshing=-1;
     private Nearby nearby;
     private LinearLayout devices;
     private EditText connectionAddress;
@@ -110,6 +111,7 @@ public final class MainActivity extends Activity {
 
     private int windowMode() {
         int width = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
+        if (ui.tv) return 1;
         return width >= ui.dp(960) ? 2 : width >= ui.dp(640) ? 1 : 0;
     }
 
@@ -197,7 +199,7 @@ public final class MainActivity extends Activity {
         card.addView(help);
         devices = ui.stack(true);
         card.addView(devices,FULL,WRAP);
-        card.addView(ui.label("输入地址或扫码",14,DIM),FULL,ui.dp(44));
+        card.addView(ui.label(ui.tv?"选择附近的 Mac 或输入地址":"输入地址或扫码",14,DIM),FULL,ui.dp(44));
         EditText address = ui.input("例如 192.168.1.10:8096");
 
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
@@ -228,7 +230,7 @@ public final class MainActivity extends Activity {
         var manual = new LinearLayout.LayoutParams(0, WRAP, 1);
         manual.setMarginEnd(ui.dp(10));
         actions.addView(connect,manual);
-        actions.addView(ui.button("扫码连接", false, () -> {
+        if (!ui.tv) actions.addView(ui.button("扫码连接", false, () -> {
             attempt++;
             new IntentIntegrator(this).setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
                     .setPrompt("扫描 Lumina 网页服务二维码").setBeepEnabled(false)
@@ -330,6 +332,16 @@ public final class MainActivity extends Activity {
                 if (server != null && !isDestroyed()) {
                     if (windowMode() != layout) render(windowMode());
                     else filter(false);
+                    if (ui.tv && grid!=null) {
+                        var currentGrid=grid;
+                        int index=visible.indexOf(selected);
+                        currentGrid.post(()->{
+                            if (currentGrid!=grid || playback!=null || !currentGrid.isShown()) return;
+                            currentGrid.requestFocus();
+                            if (index>=0 && index<visible.size()) currentGrid.setSelection(index);
+                        });
+                    }
+                    if (started && server.progressSessions) refresh();
                 }
             }
         });
@@ -358,6 +370,7 @@ public final class MainActivity extends Activity {
 
     void refresh() {
         int token = ++attempt;
+        refreshing=token;
         Server current = server;
         current.afterWrites(() -> runOnUiThread(() -> {
             if (token != attempt || server != current || !started) return;
@@ -371,6 +384,7 @@ public final class MainActivity extends Activity {
                 var install = current.load();
                 runOnUiThread(() -> {
                     if (token != attempt || server != current || playback != null) return;
+                    refreshing=-1;
                     retryDelay = 2;
                     if (install==null) return;
                     install.run();
@@ -380,6 +394,7 @@ public final class MainActivity extends Activity {
             } catch (Exception error) {
                 runOnUiThread(() -> {
                     if (token != attempt || !started) return;
+                    refreshing=-1;
                     if (retryDelay == 2) toast("刷新失败，正在尝试重连");
                     if (!current.privateSpace) retry(token,this::refresh);
                 });
@@ -390,6 +405,14 @@ public final class MainActivity extends Activity {
     private void menu() {
         List<String> labels = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
+        if (!server.privateSpace && (ui.tv || layout>0)) {
+            labels.add(ui.tv?"退出电视布局":"切换到电视布局");
+            actions.add(()->{
+                getSharedPreferences("layout",0).edit().putBoolean("tv",!ui.tv).apply();
+                ui=new Ui(this);
+                render(windowMode());
+            });
+        }
         labels.add("媒体库管理"); actions.add(() -> new Sources(this).show());
         if (!server.privateSpace) {
             if (server.canUnlock) { labels.add("隐私空间"); actions.add(privacy::open); }
@@ -424,9 +447,10 @@ public final class MainActivity extends Activity {
             ScrollView rail = new ScrollView(this);
             rail.setBackgroundColor(0xff101822);
             rail.addView(nav);
-            row.addView(rail, ui.dp(144), FULL);
+            row.addView(rail, ui.dp(ui.tv ? 174 : 144), FULL);
         }
         row.addView(body, new LinearLayout.LayoutParams(0,FULL,1));
+        if (ui.tv) row.setPadding(ui.dp(22),ui.dp(12),ui.dp(22),ui.dp(12));
         int margin = ui.dp(mode==0 ? 16 : 20);
         if (mode>0) body.setPadding(margin,0,margin,0);
         LinearLayout header = ui.stack(false);
@@ -510,7 +534,7 @@ public final class MainActivity extends Activity {
         grid = new GridView(this) {
             int previousColumns;
             @Override protected void onMeasure(int w, int h) {
-                int columns = Math.max(1, (MeasureSpec.getSize(w) + ui.dp(12)) / ui.dp(150));
+                int columns = Math.max(1, (MeasureSpec.getSize(w) + ui.dp(12)) / ui.dp(ui.tv?232:150));
                 if (previousColumns != columns) {
                     previousColumns = columns;
                     setNumColumns(columns);
@@ -524,6 +548,49 @@ public final class MainActivity extends Activity {
         grid.setPadding(0,0,0,ui.dp(24));
         grid.setClipToPadding(false);
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+        if (ui.tv) {
+            grid.setSelector(ui.focusRing());
+            grid.setDrawSelectorOnTop(true);
+            final boolean[] longPressed = {false};
+            grid.setOnKeyListener((v,code,event)->{
+                int index=grid.getSelectedItemPosition();
+                if (code==KeyEvent.KEYCODE_DPAD_CENTER || code==KeyEvent.KEYCODE_ENTER || code==KeyEvent.KEYCODE_BUTTON_A) {
+                    if (event.getAction()==KeyEvent.ACTION_DOWN) {
+                        if (event.getRepeatCount()==0) {
+                            longPressed[0]=false;
+                        } else if (!longPressed[0]) {
+                            longPressed[0]=true;
+                            if (index<0) index=grid.getFirstVisiblePosition();
+                            if (index>=0 && index<visible.size()) {
+                                var item=visible.get(index);
+                                if (grouped(item)) Episodes.show(this,item,this::play);
+                                else actions(item);
+                            }
+                        }
+                        return true;
+                    }
+                    if (event.getAction()==KeyEvent.ACTION_UP) {
+                        boolean consumed=longPressed[0];
+                        longPressed[0]=false;
+                        if (!consumed && !event.isCanceled()) {
+                            if (index<0) index=grid.getFirstVisiblePosition();
+                            if (index>=0 && index<visible.size())
+                                grid.performItemClick(grid.getChildAt(index-grid.getFirstVisiblePosition()),index,index);
+                        }
+                        return true;
+                    }
+                    return true;
+                }
+                if (code!=KeyEvent.KEYCODE_MENU && code!=KeyEvent.KEYCODE_BUTTON_Y) return false;
+                if (event.getAction()==KeyEvent.ACTION_DOWN && event.getRepeatCount()==0 && index>=0 && index<visible.size()) {
+                    var item=visible.get(index);
+                    if (grouped(item)) Episodes.show(this,item,this::play);
+                    else actions(item);
+                }
+                return true;
+            });
+            grid.setOnFocusChangeListener((v,focused)->grid.setSelector(focused?ui.focusRing():ui.box(0,0)));
+        }
         grid.setAdapter(new Covers());
         grid.setOnItemClickListener((parent,v,i,id) -> {
             selected = visible.get(i);
@@ -550,6 +617,7 @@ public final class MainActivity extends Activity {
         tabs();
         filter(false);
         grid.setSelection(first);
+        if (ui.tv && category!=LIBRARY && !visible.isEmpty()) grid.requestFocus();
     }
 
     private void actions(Film film) {
@@ -652,6 +720,11 @@ public final class MainActivity extends Activity {
         } else getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(),0);
         filter(false);
         grid.setSelection(search ? 0 : positions.getOrDefault(positionKey(),0));
+        if (ui.tv && !search) {
+            if (category==LIBRARY) libraryPage.requestFocus(View.FOCUS_DOWN);
+            else if (!visible.isEmpty()) grid.requestFocus();
+            else nav.requestFocus(View.FOCUS_DOWN);
+        }
     }
 
     private void showLibrary() {
@@ -856,7 +929,7 @@ public final class MainActivity extends Activity {
         resumeSlot.removeAllViews();
         emptySlot.removeAllViews();
         int resultCount = visible.size();
-        if (!searching && layout != 2 && sourceId.isEmpty() && key.isEmpty() && category == 0 && tallLayout) {
+        if (!searching && !ui.tv && layout != 2 && sourceId.isEmpty() && key.isEmpty() && category == 0 && tallLayout) {
             var film = server.resume.stream().filter(f -> !f.downloading).findFirst().orElse(null);
             if (film == null && !upcoming.isEmpty()) film = Collections.max(upcoming,
                     Comparator.comparingDouble(ep -> ep.episodes.stream().mapToDouble(e -> e.lastPlayed).max().orElse(0)));
@@ -1036,7 +1109,7 @@ public final class MainActivity extends Activity {
             badge.setVisibility(tag.isEmpty() ? GONE : VISIBLE);
             progress.setVisibility(!watched && !grouped(f) && f.duration > 0 && f.position > 0 ? VISIBLE : GONE);
             progress.setProgress(f.duration > 0 ? (int)(100.0*f.position/f.duration) : 0);
-            more.setVisibility(f.photo || grouped(f) ? GONE : VISIBLE);
+            more.setVisibility(ui.tv || f.photo || grouped(f) ? GONE : VISIBLE);
             meta.setText(f.cardInfo.isEmpty() ? f.source : f.cardInfo);
         }
     }
@@ -1083,6 +1156,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStop() {
         started = false;
+        root.removeCallbacks(syncProgress);
         stopDiscovery();
         reconnect.removeCallbacksAndMessages(null);
         privacy.lock();
@@ -1091,9 +1165,18 @@ public final class MainActivity extends Activity {
         for (Dialog dialog : new ArrayList<>(overlays)) if (dialog != playback) dialog.dismiss();
         super.onStop();
     }
+    private final Runnable syncProgress = new Runnable() {
+        @Override public void run() {
+            if (!started) return;
+            if (server!=null && server.progressSessions && !server.privateSpace && playback==null
+                    && refreshing!=attempt && overlays.isEmpty() && retryDelay==2 && hasWindowFocus()) refresh();
+            root.postDelayed(this,15000);
+        }
+    };
     @Override protected void onStart() {
         super.onStart();
         started = true;
+        root.postDelayed(syncProgress,15000);
         if (playback != null) playback.restore();
         else if (server != null) refresh();
         else {

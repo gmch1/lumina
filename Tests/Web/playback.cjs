@@ -40,6 +40,7 @@ async function check(browser, privateSpace) {
       if (p.endsWith('/library'))
         return r.fulfill({
           json: {
+            progressSessions:true,
             sources: [{ id: 's', name: '电影' }],
             allItems: [item, { ...item, id: 'two', seasonNumber: 2, sourceId: 'other' }],
             movieIds: ['one'],
@@ -89,7 +90,10 @@ async function check(browser, privateSpace) {
           body: sample.subarray(from),
         })
       }
+      if (p.endsWith('/session')) return r.fulfill({json:{ticket:'current-owner'}})
       if (p.endsWith('/progress')) {
+        assert(req.postDataJSON().ticket==='current-owner' || req.postDataJSON().request)
+        assert(req.postDataJSON().sequence>0)
         writes.push(req.postDataJSON())
         if (!privateSpace && writes.length === 1)
           return r.fulfill({ status: 503, json: { error: 'unavailable' } })

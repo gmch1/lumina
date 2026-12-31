@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useLayoutEffect } from 'react'
 import { useEvent } from './api'
 import { fmtTime } from './catalog'
+import { normLang } from './subtitles'
 
 export default function Cast({ item, player, api, close, onStatus }) {
   const settling = useRef(0)
@@ -21,10 +22,11 @@ export default function Cast({ item, player, api, close, onStatus }) {
     const ticket = ++seq.current
     clearTimeout(timer.current)
     const silent = action === 'list'
+    const quiet = action === 'autoOn' || action === 'autoOff'
     if (action === 'seek') setPos(value)
     if (!silent) {
       setBusy(true)
-      setMessage(action === 'refresh' ? '正在搜索设备…' : '正在连接…')
+      if (!quiet) setMessage(action === 'refresh' ? '正在搜索设备…' : '正在连接…')
     }
     try {
       const body = {
@@ -92,7 +94,7 @@ export default function Cast({ item, player, api, close, onStatus }) {
           if (c.signal.aborted) return
           const list = (d.subtitles || []).filter((t) => t.dlnaSupported !== false)
           setTracks(list)
-          setTrack((list.find((t) => t.language === 'zh') || list[0])?.index ?? -1)
+          setTrack((list.find((t) => t.language === 'zh') || list.find((t) => normLang(t.language) === 'zh') || list[0])?.index ?? -1)
         })
         .catch(() => {})
     return () => c.abort()
@@ -183,6 +185,27 @@ export default function Cast({ item, player, api, close, onStatus }) {
           >
             {options(subtitles)}
           </select>
+        )}
+        {data.nextTitle && (
+          <div className="btn-row cast-next">
+            <button
+              className="btn-secondary"
+              title={data.nextTitle}
+              disabled={busy}
+              onClick={() => send('next')}
+            >
+              下一集
+            </button>
+            <label>
+              <input
+                type="checkbox"
+                checked={!!data.autoNext}
+                disabled={busy}
+                onChange={(e) => send(e.target.checked ? 'autoOn' : 'autoOff')}
+              />{' '}
+              自动连播
+            </label>
+          </div>
         )}
         <div className="btn-row">
           <button

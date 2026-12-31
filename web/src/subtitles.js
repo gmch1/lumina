@@ -1,4 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
+export function normLang(tag) {
+  const code = String(tag || '')
+    .toLowerCase()
+    .split(/[-_]/)[0]
+  return { chi: 'zh', zho: 'zh', chs: 'zh', cht: 'zh', eng: 'en', jpn: 'ja', kor: 'ko' }[code] || code
+}
 function parseVTTTimestampSec(token) {
   const clean = String(token || '')
     .trim()
@@ -109,10 +115,16 @@ export function useSubtitles({ api, item, video, sid, direct, offset, revision }
           language = 'zh'
         try {
           if (!api.token) language = localStorage.getItem('lumina.web.subLang') || 'zh'
-          off = localStorage.getItem('lumina.web.subOff') === '1'
+          off = !api.token && localStorage.getItem('lumina.web.subOff') === '1'
         } catch {}
         if (tracks.length && !off)
-          setSelected((tracks.find((t) => t.language === language) || tracks[0]).index)
+          setSelected(
+            (
+              tracks.find((t) => t.language === language) ||
+              tracks.find((t) => normLang(t.language) === normLang(language)) ||
+              tracks[0]
+            ).index,
+          )
       })
       .catch(() => {})
     return () => c.abort()
@@ -186,7 +198,7 @@ export function useSubtitles({ api, item, video, sid, direct, offset, revision }
       try {
         const language = list.find((t) => t.index === index)?.language
         if (language && language !== 'und' && !api.token) localStorage.setItem('lumina.web.subLang', language)
-        localStorage.setItem('lumina.web.subOff', index < 0 ? '1' : '0')
+        if (!api.token) localStorage.setItem('lumina.web.subOff', index < 0 ? '1' : '0')
       } catch {}
     },
     seeked() {

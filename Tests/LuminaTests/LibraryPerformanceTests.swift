@@ -160,6 +160,23 @@ final class LibraryPerformanceTests: XCTestCase {
         XCTAssertEqual(fast.files, MediaFolderListing.build(items: list.reversed(), currentPath: "Folder").files)
     }
 
+    func testCastContinuationStaysWithinSharedShow() {
+        let src = MediaSource(name: "Episodes", kind: .local)
+        let a = make(1, source: src, kind: .episode)
+        var b = make(2, source: src, kind: .episode)
+        let c = make(3, source: src, kind: .episode)
+        let other = make(2, source: MediaSource(name: "Other", kind: .local), kind: .episode)
+        XCTAssertEqual(CastContinuation.next(after: a, shared: [other,c,a,b])?.id, b.id)
+        XCTAssertEqual(CastContinuation.next(after: b, shared: [c,b])?.id, c.id)
+        b.probeStatus = .downloading
+        XCTAssertEqual(CastContinuation.next(after: a, shared: [other,b,c])?.id, c.id)
+        XCTAssertNil(CastContinuation.next(after: c, shared: [a,b,c]))
+        XCTAssertTrue(CastContinuation.ended(position: 997, duration: 1000, age: 4, paused: false))
+        XCTAssertFalse(CastContinuation.ended(position: 997, duration: 1000, age: 4, paused: true))
+        XCTAssertFalse(CastContinuation.ended(position: 997, duration: 1000, age: 20, paused: false))
+        XCTAssertFalse(CastContinuation.ended(position: 945, duration: 1000, age: 4, paused: false))
+    }
+
     func testWebProgressChangesEpisodeAndHeroWithoutMutatingPreviousSnapshot() throws {
         let src = MediaSource(name: "Episodes", kind: .local)
         let a = make(1, source: src, kind: .episode)

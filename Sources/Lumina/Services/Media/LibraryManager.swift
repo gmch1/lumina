@@ -145,8 +145,10 @@ final class LibraryManager: ObservableObject {
     func clearActivePlaybackHistory(includeLockedPrivate: Bool = false) {
         let db = activeDatabase
         DatabaseManager.progressWrites.sync {
+            PlaybackClaims.shared.resetHistory(isPrivate: db.isPrivate)
             StorageManager.clearPlaybackHistory(database: db)
             if includeLockedPrivate && !db.isPrivate {
+                PlaybackClaims.shared.resetHistory(isPrivate: true)
                 StorageManager.clearPrivatePlaybackHistoryEvenWhileLocked()
             }
         }
@@ -775,6 +777,11 @@ final class LibraryManager: ObservableObject {
         shelves.coverPathBySourceId[sourceId]
     }
 
+    func scheduleScan(_ source: MediaSource) {
+        guard !isPrivateMode, !isScanning, loadTask == nil, scanQueueTask == nil else { return }
+        enqueueScan(sources: [source], kind: .scan)
+    }
+
     func rescanAll() {
         enqueueScan(sources: sources, kind: .scan)
     }
@@ -1109,7 +1116,7 @@ final class LibraryManager: ObservableObject {
 
             // Only resolve stream targets when a probe slot opens.
             let total = pending.count
-            let maxConcurrency = LibraryProbeQueue.configureConcurrency()
+            let maxConcurrency = PlaybackClaims.shared.recentlyPlaying ? 1 : LibraryProbeQueue.configureConcurrency()
             let privateGen: UInt64? = capturedPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
             if capturedPrivate && privateGen == nil { return }
 
@@ -1309,8 +1316,22 @@ final class LibraryManager: ObservableObject {
 
     private var historyClearedAt = Date.distantPast
 
+    func beginPlayback(_ item: MediaItem) -> (ticket: UUID, resume: Double) {
+        let priv = isPrivateMode
+        let db = activeDatabase
+        let itemId = item.id
+        let fingerprint = item.fileFingerprint
+        let fallback = item.isInProgress ? item.playbackPosition : 0
+        return DatabaseManager.progressWrites.sync {
+            let ticket = PlaybackClaims.shared.begin(itemId, isPrivate: priv)
+            let resume = db.fetchResumePosition(itemId: itemId, fingerprint: fingerprint) ?? fallback
+            return (ticket, resume)
+        }
+    }
+
     func savePlaybackProgress(
         for item: MediaItem,
+        ticket: UUID,
         position: Double,
         duration: Double,
         refreshShelves: Bool = false,
@@ -1321,31 +1342,39 @@ final class LibraryManager: ObservableObject {
         guard position.isFinite, position >= 0 else { return }
         let watched = duration.isFinite && duration > 10 && (position / duration) >= 0.94
         let storedPos = watched ? 0 : position
-        let now = Date()
         let targetDB = activeDatabase
         let capturedPrivate = isPrivateMode
         let privateGen: UInt64? = capturedPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
         if capturedPrivate && privateGen == nil { return }
 
-        let writeDB: @Sendable () -> Bool = {
+        let bridge = !capturedPrivate && RemoteWebServer.shared.isRunning ? RemoteWebServer.shared : nil
+        let writeDB: @Sendable () -> Date? = {
             if let gen = privateGen, !PrivateSpaceManager.shared.isSessionValid(generation: gen) {
-                return false
+                return nil
             }
-            return targetDB.updatePlaybackProgress(
+            guard PlaybackClaims.shared.accepts(itemId, isPrivate: capturedPrivate, ticket: ticket) else { return nil }
+            let before = bridge == nil ? 0 : targetDB.currentDataVersion()
+            let now = PlaybackClaims.shared.nextTimestamp()
+            let saved = targetDB.updatePlaybackProgress(
                 itemId: itemId, fingerprint: fingerprint,
                 position: storedPos,
                 duration: duration > 1 ? duration : nil,
                 isWatched: watched,
                 playedAt: now
             )
+            guard saved else { return nil }
+            bridge?.patchLocalProgress(itemId: itemId, position: storedPos,
+                duration: duration > 1 ? duration : nil, watched: watched, playedAt: now,
+                before: before, after: targetDB.currentDataVersion())
+            return now
         }
         if synchronousDB {
-            guard DatabaseManager.progressWrites.sync(execute: writeDB), refreshShelves else { return }
+            guard let now = DatabaseManager.progressWrites.sync(execute: writeDB), refreshShelves else { return }
             applyExternalPlaybackProgress(itemId: itemId, fingerprint: fingerprint, position: storedPos,
                                           duration: duration, isWatched: watched, playedAt: now)
         } else {
             DatabaseManager.progressWrites.async { [weak self] in
-                guard writeDB(), refreshShelves else { return }
+                guard let now = writeDB(), refreshShelves else { return }
                 Task { @MainActor [weak self] in
                     guard let self, self.activeDatabase === targetDB else { return }
                     self.applyExternalPlaybackProgress(itemId: itemId, fingerprint: fingerprint, position: storedPos,
@@ -1363,7 +1392,7 @@ final class LibraryManager: ObservableObject {
     }
 
     func applyExternalPlaybackProgress(itemId: UUID, fingerprint: String, position: Double, duration: Double?, isWatched: Bool, playedAt: Date) {
-        guard playedAt >= historyClearedAt else { return }
+        guard playedAt >= historyClearedAt, playedAt >= (item(id: itemId)?.lastPlayedAt ?? .distantPast) else { return }
         patch(itemId, fingerprint: fingerprint) { edits in
             edits.recordProgress(position: position, duration: duration, watched: isWatched, date: playedAt)
         }
@@ -1379,12 +1408,18 @@ final class LibraryManager: ObservableObject {
 
     private func setWatched(_ watched: Bool, position: Double, item: MediaItem) {
         let db = activeDatabase
-        let now = Date()
-        let saved = DatabaseManager.progressWrites.sync {
-            db.updatePlaybackProgress(itemId: item.id, fingerprint: item.fileFingerprint,
-                                      position: position, duration: nil, isWatched: watched, playedAt: now)
+        let bridge = !db.isPrivate && RemoteWebServer.shared.isRunning ? RemoteWebServer.shared : nil
+        let writtenAt: Date? = DatabaseManager.progressWrites.sync {
+            let before = bridge == nil ? 0 : db.currentDataVersion()
+            let now = PlaybackClaims.shared.nextTimestamp()
+            PlaybackClaims.shared.invalidate(item.id, isPrivate: db.isPrivate)
+            guard db.updatePlaybackProgress(itemId: item.id, fingerprint: item.fileFingerprint,
+                                            position: position, duration: nil, isWatched: watched, playedAt: now) else { return nil }
+            bridge?.patchLocalProgress(itemId: item.id, position: position, duration: nil,
+                watched: watched, playedAt: now, before: before, after: db.currentDataVersion())
+            return now
         }
-        guard saved else { return }
+        guard let now = writtenAt else { return }
         applyExternalPlaybackProgress(itemId: item.id, fingerprint: item.fileFingerprint,
                                       position: position, duration: nil, isWatched: watched, playedAt: now)
     }

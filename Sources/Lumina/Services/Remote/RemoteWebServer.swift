@@ -1140,6 +1140,13 @@ final class RemoteWebServer: ObservableObject {
         }
     }
 
+    nonisolated func patchLocalProgress(itemId: UUID, position: Double, duration: Double?, watched: Bool,
+                                         playedAt: Date, before: Int64, after: Int64) {
+        apiState.patchProgressOrInvalidate(isPrivate: false, privateGen: nil, itemId: itemId,
+            position: position, duration: duration, isWatched: watched, playedAt: playedAt,
+            verBefore: before, verAfter: after)
+    }
+
     nonisolated func invalidateSnapshotCache(isPrivate isPriv: Bool) {
         apiState.invalidateSnapshotCache(isPrivate: isPriv)
     }
@@ -1377,7 +1384,10 @@ final class RemoteWebServer: ObservableObject {
         if method == "POST" && segments == ["clear-progress"] {
             do {
                 try apiState.withSourceSession(sourceSession) {
-                    DatabaseManager.progressWrites.sync { StorageManager.clearPlaybackHistory(database: db) }
+                    DatabaseManager.progressWrites.sync {
+                        PlaybackClaims.shared.resetHistory(isPrivate: isPriv)
+                        StorageManager.clearPlaybackHistory(database: db)
+                    }
                 }
             } catch {
                 sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私会话已失效"])
@@ -1899,7 +1909,7 @@ final class RemoteWebServer: ObservableObject {
         }
 
         if method == "POST", segments.count == 3, segments[0] == "items",
-           ["progress", "watched", "reset-progress"].contains(segments[2]) {
+           ["session", "progress", "watched", "reset-progress"].contains(segments[2]) {
             guard let itemId = UUID(uuidString: segments[1]), let item = snap.item(id: itemId) else {
                 sendJSON(connection, status: "404 Not Found", payload: ["error": "媒体已移除，请刷新媒体库"])
                 return
@@ -1907,6 +1917,28 @@ final class RemoteWebServer: ObservableObject {
             guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                   let fingerprint = json["fingerprint"] as? String, fingerprint == item.fileFingerprint else {
                 sendJSON(connection, status: "409 Conflict", payload: ["error": "文件已变更，请刷新页面后重试"])
+                return
+            }
+            if segments[2] == "session" {
+                do {
+                    let requestKey = (json["request"] as? String).flatMap { $0.isEmpty ? nil : String($0.prefix(80)) }
+                    let result: (ticket: UUID, resume: Double)? = try apiState.withSourceSession(sourceSession) {
+                        DatabaseManager.progressWrites.sync {
+                            guard let ticket = PlaybackClaims.shared.resumeOrBegin(itemId, isPrivate: isPriv,
+                                request: requestKey,
+                                retry: json["retry"] as? Bool == true) else { return nil }
+                            let resume = db.fetchResumePosition(itemId: itemId, fingerprint: fingerprint)
+                                ?? (item.isInProgress ? item.playbackPosition : 0)
+                            return (ticket, resume)
+                        }
+                    }
+                    guard let result else {
+                        sendJSON(connection, status: "200 OK", payload: ["superseded": true])
+                        return
+                    }
+                    sendJSON(connection, status: "200 OK", payload: ["ticket": result.ticket.uuidString,
+                        "resume": result.resume])
+                } catch { sendPlain(connection, status: "401 Unauthorized", body: "Locked") }
                 return
             }
             let position: Double
@@ -1931,14 +1963,47 @@ final class RemoteWebServer: ObservableObject {
                 position = 0
                 duration = nil
             }
-            let now = Date()
-            let verBefore = db.currentDataVersion()
+            let hasTicket = json["ticket"] != nil && !(json["ticket"] is NSNull)
+            let supplied = (json["ticket"] as? String).flatMap(UUID.init(uuidString:))
+            let sequence = json["sequence"] as? Int
+            var decision = PlaybackClaims.Decision.write
+            var writtenAt = Date()
             do {
                 let saved = try apiState.withSourceSession(sourceSession) {
                     DatabaseManager.progressWrites.sync {
-                        db.updatePlaybackProgress(itemId: itemId, fingerprint: fingerprint, position: position,
-                                                  duration: duration, isWatched: watched, playedAt: now)
+                        let claims = PlaybackClaims.shared
+                        var ticket = supplied
+                        if segments[2] == "progress" {
+                            // pagehide cannot await an outstanding session response. Resolve the
+                            // same client request atomically without displacing a newer player.
+                            if !hasTicket, let raw = json["request"] as? String, !raw.isEmpty {
+                                ticket = claims.resumeOrBegin(itemId, isPrivate: isPriv,
+                                    request: String(raw.prefix(80)), retry: true)
+                                if ticket == nil { decision = .superseded; return false }
+                            }
+                            decision = hasTicket && ticket == nil ? .superseded :
+                                claims.decision(itemId, isPrivate: isPriv, ticket: ticket, sequence: sequence)
+                            guard decision == .write else { return false }
+                        }
+                        let verBefore = db.currentDataVersion()
+                        let now = claims.nextTimestamp()
+                        guard db.updatePlaybackProgress(itemId: itemId, fingerprint: fingerprint, position: position,
+                                                        duration: duration, isWatched: watched, playedAt: now) else { return false }
+                        writtenAt = now
+                        if segments[2] != "progress" { claims.invalidate(itemId, isPrivate: isPriv) }
+                        else if let ticket { _ = claims.accepts(itemId, isPrivate: isPriv, ticket: ticket, sequence: sequence) }
+                        else { claims.notePlayback() }
+                        apiState.patchProgressOrInvalidate(
+                            isPrivate: isPriv, privateGen: context.privateGen, itemId: itemId, position: position,
+                            duration: duration, isWatched: watched, playedAt: now,
+                            verBefore: verBefore, verAfter: db.currentDataVersion()
+                        )
+                        return true
                     }
+                }
+                if decision != .write {
+                    sendJSON(connection, status: "200 OK", payload: ["ok": true, "superseded": decision == .superseded, "expired": decision == .expired])
+                    return
                 }
                 guard saved else {
                     sendJSON(connection, status: "409 Conflict", payload: ["error": "进度未保存，请刷新媒体库后重试"])
@@ -1948,15 +2013,11 @@ final class RemoteWebServer: ObservableObject {
                 sendJSON(connection, status: "401 Unauthorized", payload: ["error": "隐私会话已失效"])
                 return
             }
-            apiState.patchProgressOrInvalidate(
-                isPrivate: isPriv, privateGen: context.privateGen, itemId: itemId, position: position,
-                duration: duration, isWatched: watched, playedAt: now,
-                verBefore: verBefore, verAfter: db.currentDataVersion()
-            )
+            let appliedAt = writtenAt
             await MainActor.run {
                 if let library, library.isPrivateMode == isPriv, self.apiState.isCurrent(sourceSession) {
                     library.applyExternalPlaybackProgress(itemId: itemId, fingerprint: fingerprint,
-                        position: position, duration: duration, isWatched: watched, playedAt: now)
+                        position: position, duration: duration, isWatched: watched, playedAt: appliedAt)
                 }
             }
             sendJSON(connection, status: "200 OK", payload: ["ok": true, "isWatched": watched])
@@ -2880,6 +2941,7 @@ final class RemoteWebServer: ObservableObject {
         // Deduplicated library payload: serialize every MediaItem strictly ONCE in `allItems`,
         // and send lightweight UUID index lists for sections & series (~70% smaller JSON!).
         var root: [String: Any] = [
+            "progressSessions": true,
             "sources": serializedSources,
             "continueWatchingIds": snap.continueWatchingItems.map { $0.id.uuidString },
             "recentlyAddedIds": snap.recentlyAddedIds.map(\.uuidString),
@@ -4297,17 +4359,18 @@ extension RemoteWebServer {
     }
 
     @MainActor
-    func recordDLNAPlaybackProgress(itemId: UUID, fingerprint: String, position: Double, duration: Double) {
+    func recordDLNAPlaybackProgress(itemId: UUID, ticket: UUID, fingerprint: String, position: Double, duration: Double) {
         guard position.isFinite, position > 5 else { return }
         let validDur: Double? = (duration.isFinite && duration > 1) ? duration : nil
         let watched = (validDur ?? 0) > 10 && (position / (validDur ?? 1)) >= 0.94
         let storedPos = watched ? 0 : position
-        let now = Date()
         let db = DatabaseManager.shared
         let apiState = self.apiState
         DatabaseManager.progressWrites.async { [weak self] in
             let verBefore = db.currentDataVersion()
-            guard db.updatePlaybackProgress(itemId: itemId, fingerprint: fingerprint, position: storedPos,
+            let now = PlaybackClaims.shared.nextTimestamp()
+            guard PlaybackClaims.shared.accepts(itemId, isPrivate: false, ticket: ticket),
+                  db.updatePlaybackProgress(itemId: itemId, fingerprint: fingerprint, position: storedPos,
                                             duration: validDur, isWatched: watched, playedAt: now) else { return }
             apiState.patchProgressOrInvalidate(
                 isPrivate: false, privateGen: nil, itemId: itemId, position: storedPos,
@@ -4355,6 +4418,7 @@ extension RemoteWebServer {
                         "activeItem": host.activeItemID?.uuidString ?? "", "activeDeviceName": host.activeDeviceName, "recentDevice": host.lastDeviceID ?? "",
                         "title": host.playingTitle, "duration": host.duration, "compatible": host.compatible,
                         "paused": host.paused, "reconnecting": host.reconnecting, "position": host.position,
+                        "nextTitle": host.nextEpisode?.title ?? "", "autoNext": host.autoNext,
                         "subtitles": host.activeSubtitles.map { ["index": $0.id, "label": $0.label, "language": $0.language ?? ""] },
                         "subtitle": host.activeSubtitleIndex ?? -1]
             }

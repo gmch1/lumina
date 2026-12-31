@@ -2,10 +2,47 @@ import SwiftUI
 
 enum SidebarDestination: Hashable {
     case home
+    case collection(LibraryCollection)
     case source(UUID)
 }
 
+enum LibraryCollection: String, CaseIterable, Identifiable {
+    case watching = "继续观看"
+    case upcoming = "继续追剧"
+    case movies = "电影"
+    case favorites = "收藏"
+    case later = "稍后观看"
+
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .watching: return "play.circle"
+        case .upcoming: return "forward.end"
+        case .movies: return "film"
+        case .favorites: return "heart"
+        case .later: return "clock"
+        }
+    }
+    var savedKey: String? {
+        switch self {
+        case .favorites: return "favorites"
+        case .later: return "later"
+        default: return nil
+        }
+    }
+    var hint: String {
+        switch self {
+        case .watching: return "没看完的影片会出现在这里"
+        case .upcoming: return "看完一集后，在这里继续下一集"
+        case .movies: return "还没有电影，试试添加媒体库"
+        case .favorites: return "右键点影片，选择「加入收藏」"
+        case .later: return "右键点影片，选择「加入稍后观看」"
+        }
+    }
+}
+
 struct MainContentView: View {
+    @ObservedObject private var saved = SavedVideos.shared
     @EnvironmentObject private var library: LibraryManager
     @ObservedObject private var remoteServer = RemoteWebServer.shared
     @ObservedObject private var dlnaHost = DLNAHost.shared
@@ -247,6 +284,12 @@ struct MainContentView: View {
 
             sidebarRow("首页", icon: "house")
                 .tag(SidebarDestination.home)
+            ForEach(LibraryCollection.allCases) { section in
+                if !library.isPrivateMode || section.savedKey == nil {
+                    sidebarRow(section.rawValue, icon: section.icon)
+                        .tag(SidebarDestination.collection(section))
+                }
+            }
 
             Section {
                 ForEach(library.sources) { src in
@@ -683,6 +726,7 @@ struct MainContentView: View {
             switch selection ?? .home {
             case .home:
                 HomeView(
+                    onCollection: { selection = .collection($0) },
                     onAddSource: { showAddSourceSheet = true },
                     onOpenSource: { selection = .source($0.id) },
                     onPlay: { item, fromStart in startPlayback(item, fromStart: fromStart) },
@@ -694,6 +738,14 @@ struct MainContentView: View {
                     }
                 )
 
+            case .collection(let section):
+                let items = collectionItems(section)
+                if items.isEmpty {
+                    emptySectionView(message: section.hint)
+                } else {
+                    searchResultsView(videos: items, photos: [], heading: section.rawValue)
+                        .id(section)
+                }
             case .source(let srcId):
                 if let src = library.sources.first(where: { $0.id == srcId }) {
                     if src.contentType == .homeMedia {
@@ -723,7 +775,18 @@ struct MainContentView: View {
         }
     }
 
-    private func searchResultsView(videos: [MediaItem], photos: [MediaItem]) -> some View {
+    private func collectionItems(_ section: LibraryCollection) -> [MediaItem] {
+        switch section {
+        case .watching: return library.continueWatchingItems
+        case .upcoming: return library.seriesGroups.compactMap(\.followUp).sorted { $0.date > $1.date }.map(\.episode)
+        case .movies: return library.movieItems
+        case .favorites, .later:
+            guard !library.isPrivateMode, let key = section.savedKey else { return [] }
+            return (saved.lists[key] ?? []).compactMap { UUID(uuidString: $0).flatMap { library.item(id: $0) } }
+        }
+    }
+
+    private func searchResultsView(videos: [MediaItem], photos: [MediaItem], heading: String = "视频") -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 if videos.isEmpty && photos.isEmpty {
@@ -731,7 +794,7 @@ struct MainContentView: View {
                 } else {
                     if !videos.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
-                            Text("视频 (\(videos.count))")
+                            Text("\(heading) · \(videos.count)")
                                 .font(LuminaUI.Font.sectionTitle)
                                 .padding(.horizontal, 28)
                             LazyVGrid(
@@ -817,6 +880,7 @@ struct MainContentView: View {
     private var currentPageTitle: String {
         switch selection ?? .home {
         case .home: return "首页"
+        case .collection(let section): return section.rawValue
         case .source(let id):
             return library.sources.first(where: { $0.id == id })?.name ?? "媒体库"
         }

@@ -531,14 +531,14 @@ struct SettingsSheet: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 28)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("定时自动检测媒体库")
+                        Text("自动扫描")
                             .font(.callout.weight(.medium))
-                        Text("接通电源时自动查找新增文件，并检查下载是否完成。")
+                        Text("接电且空闲时逐个检查普通媒体库，更新新文件和已完成的下载。离线的媒体库稍后重试。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Picker("定时自动检测媒体库", selection: $taskCenter.autoScanInterval) {
+                    Picker("自动扫描", selection: $taskCenter.autoScanInterval) {
                         ForEach(AutoScanInterval.allCases) { opt in
                             Text(opt.label).tag(opt)
                         }

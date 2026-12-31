@@ -3,6 +3,7 @@ import Darwin
 
 enum AutoScanInterval: Int, CaseIterable, Identifiable {
     case off = 0
+    case every5Min = 5
     case every15Min = 15
     case every30Min = 30
     case every60Min = 60
@@ -12,6 +13,7 @@ enum AutoScanInterval: Int, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .off: return "关闭"
+        case .every5Min: return "每 5 分钟"
         case .every15Min: return "每 15 分钟"
         case .every30Min: return "每 30 分钟"
         case .every60Min: return "每小时"
@@ -136,11 +138,13 @@ final class BackgroundTaskCenter: ObservableObject {
     @Published private(set) var scanWarnings: [String: String] = [:]
 
     func clearScanWarning(sourceID: UUID) {
+        schedule.remove(sourceID)
         let key = sourceID.uuidString
         if scanWarnings[key] != nil { scanWarnings[key] = nil }
     }
 
     func recordScan(_ source: MediaSource, error: Error?) {
+        schedule.record(source.id, failed: error != nil)
         guard source.kind != .local else { return }
         let key = source.id.uuidString
         guard let error else {
@@ -186,6 +190,7 @@ final class BackgroundTaskCenter: ObservableObject {
     }
 
     private var cancelHandlers: [UUID: () -> Void] = [:]
+    private var schedule = ScanSchedule()
     private var autoScanTimer: Timer?
     private weak var attachedLibrary: LibraryManager?
 
@@ -382,12 +387,13 @@ final class BackgroundTaskCenter: ObservableObject {
         autoScanTimer?.invalidate()
         autoScanTimer = nil
         guard autoScanInterval != .off else { return }
-        let seconds = TimeInterval(autoScanInterval.rawValue * 60)
-        autoScanTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.triggerScheduledIncrementalScanIfEligible()
             }
         }
+        timer.tolerance = 10
+        autoScanTimer = timer
     }
 
     private func triggerScheduledIncrementalScanIfEligible() {
@@ -400,7 +406,12 @@ final class BackgroundTaskCenter: ObservableObject {
         guard let lib = attachedLibrary, !lib.isPrivateMode, !lib.sources.isEmpty, !hasActiveTasks(isPrivate: false) else {
             return
         }
-        lib.rescanAll()
+        guard !PlaybackClaims.shared.recentlyPlaying, DLNAHost.shared.activeID == nil,
+              !lib.isScanning, let source = lib.sources.filter({
+                  schedule.due($0.id, lastScan: $0.lastScannedAt, minutes: autoScanInterval.rawValue)
+              }).min(by: { schedule.lastChecked($0.id, lastScan: $0.lastScannedAt) < schedule.lastChecked($1.id, lastScan: $1.lastScannedAt) })
+        else { return }
+        lib.scheduleScan(source)
     }
 
     private func mutateList(isPrivate: Bool, _ mutate: (inout [LuminaTaskRecord]) -> Void) {

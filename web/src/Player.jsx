@@ -2,7 +2,7 @@ import { useRef, useLayoutEffect, useMemo, useState } from 'react'
 import { useEvent, useKey, tabId } from './api'
 import { fmtTime } from './catalog'
 import { itemSupportsDirectPlay, browserSupportsHEVCFor, diagnostics, copyTextReliable } from './media'
-import { useSubtitles } from './subtitles'
+import { useSubtitles, normLang } from './subtitles'
 import Timeline from './Timeline'
 import Icon from './Icon'
 const retryDelays = [700, 1600, 3200]
@@ -117,16 +117,9 @@ function Session({
         setAudioTracks(tracks)
         setAudioFailed(false)
         const pref = preferredAudio.current.toLowerCase()
-        const normLang = (l) => {
-          const s = String(l || '').toLowerCase()
-          if (['chi', 'zho', 'zh', 'chs', 'cht'].includes(s)) return 'zh'
-          if (['eng', 'en'].includes(s)) return 'en'
-          if (['jpn', 'ja'].includes(s)) return 'ja'
-          if (['kor', 'ko'].includes(s)) return 'ko'
-          return s
-        }
         const match = pref && tracks.find((t) => t.language && normLang(t.language) === normLang(pref))
-        if (match && match.index > 0) restart(currentPos(), { audioIndex: match.index })
+        if (match && match.index > 0 && !interacted.current)
+          restart(currentPos(), { audioIndex: match.index }, true)
       })
       .catch(() => {
         if (!controller.signal.aborted) {
@@ -177,24 +170,129 @@ function Session({
   }
   function restart(target, changes = {}, automatic = false) {
     cancelRecovery()
-    if (!automatic) retries.current = 0
+    if (!automatic) {
+      retries.current = 0
+      if (superseded.current) acquireProgress()
+    }
     const autoplay = !automatic || wantsPlay.current
     clearTimeout(timers.current.seek)
     pending.current = null
     setStream((old) => ({ ...old, from: target, ...changes, autoplay, revision: old.revision + 1 }))
   }
-  const last = useRef(-1)
-  const report = useEvent((keepalive = false) => {
-    const pos = position()
-    if (!Number.isFinite(pos) || pos < 2 || Math.abs(last.current - pos) < 0.2) return
-    last.current = pos
-    api.playback(item, 'progress', { position: pos, duration }, keepalive).catch(() => {
-      if (last.current === pos) last.current = -1
-      toast('观看进度未同步，请检查 Mac 连接', true)
+  const claim = useRef(null),
+    claimID = useRef(sid),
+    sessionAbort = useRef(null),
+    mounted = useRef(true)
+  const sequence = useRef(0)
+  const superseded = useRef(false)
+  function acquireProgress(retry = false) {
+    superseded.current = false
+    if (!lib.progressSessions) return
+    if (!retry) {
+      claimID.current = tabId()
+      last.current = -1
+      flushed.current = -1
+    }
+    sessionAbort.current?.abort()
+    const c = new AbortController()
+    sessionAbort.current = c
+    const timeout = setTimeout(() => c.abort(), 6000)
+    const result = api
+      .request(
+        '/items/' + item.id + '/session',
+        {
+          fingerprint: item.fingerprint,
+          request: claimID.current,
+          retry,
+        },
+        c.signal,
+      )
+      .catch(() => {
+        if (claim.current === result) claim.current = null
+        return null
+      })
+      .finally(() => {
+        clearTimeout(timeout)
+      })
+    claim.current = result
+    return result
+  }
+  const interacted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    let active = true
+    acquireProgress()?.then((owner) => {
+      if (
+        !active ||
+        !wantsPlay.current ||
+        !Number.isFinite(owner?.resume) ||
+        start != null ||
+        interacted.current ||
+        pending.current !== null ||
+        Math.abs(owner.resume - from) < 2 ||
+        Math.abs(currentPos() - from) > 3
+      )
+        return
+      restart(owner.resume, {}, true)
     })
+    return () => {
+      active = false
+      mounted.current = false
+      sessionAbort.current?.abort()
+    }
+  }, [])
+  const last = useRef(-1),
+    acknowledged = useRef(0),
+    flushed = useRef(-1)
+  const report = useEvent((keepalive = false, retried = false) => {
+    const pos = position()
+    if (!Number.isFinite(pos) || pos < 2) return
+    if (superseded.current) return
+    if (
+      Math.abs(last.current - pos) < 0.2 &&
+      !(
+        keepalive &&
+        lib.progressSessions &&
+        acknowledged.current < sequence.current &&
+        Math.abs(flushed.current - pos) >= 0.2
+      )
+    )
+      return
+    if (keepalive) flushed.current = pos
+    last.current = pos
+    if (!keepalive && lib.progressSessions && !claim.current) acquireProgress(true)
+    const number = ++sequence.current
+    const session = claim.current
+    const instant = keepalive && lib.progressSessions
+    api
+      .playback(
+        item,
+        'progress',
+        { position: pos, duration, sequence: number, request: instant ? claimID.current : undefined },
+        keepalive,
+        instant ? null : session,
+      )
+      .then((result) => {
+        acknowledged.current = Math.max(acknowledged.current, number)
+        if (result.expired && claim.current === session) {
+          claim.current = null
+          last.current = -1
+          if (!keepalive && !retried && mounted.current) report(false, true)
+          return
+        }
+        if (result.superseded && claim.current === session && !superseded.current) {
+          superseded.current = true
+          if (mounted.current) toast('其他设备已接管进度，本次播放不再覆盖记录')
+        }
+      })
+      .catch(() => {
+        if (last.current === pos) last.current = -1
+        if (mounted.current) toast('观看进度未同步，请检查 Mac 连接', true)
+      })
   })
-  const resume = useEvent(() => {
+  const resume = useEvent((userInitiated = false) => {
     const v = video.current
+    if (userInitiated && superseded.current) acquireProgress()
     wantsPlay.current = true
     v.play().catch((e) => {
       if (e.name === 'NotAllowedError' && v.isConnected) setStatus('autoplay')
@@ -208,6 +306,7 @@ function Session({
       flush: report,
       handoff() {
         wantsPlay.current = false
+        superseded.current = true
         cancelRecovery()
         clearTimeout(timers.current.seek)
         pending.current = null
@@ -264,7 +363,7 @@ function Session({
     window.addEventListener('pagehide', save)
     const timer = setInterval(() => {
       if (!v.paused) report()
-    }, 25000)
+    }, 10000)
     return () => {
       if (!api.controller.signal.aborted) save()
       clearInterval(timer)
@@ -283,6 +382,7 @@ function Session({
     buffer(ranges.length ? offset + ranges.end(ranges.length - 1) : 0)
   }
   function seek(value, immediate = false, preview = '') {
+    interacted.current = true
     const target = Math.max(0, Math.min(value, duration ? duration - 0.5 : value))
     const v = video.current,
       relative = target - offset
@@ -316,13 +416,15 @@ function Session({
     notify(n > 0 ? '快进 10 秒' : '快退 10 秒')
   }
   function toggle() {
+    interacted.current = true
     if (video.current.error) {
       if (status === 'retry') {
         wantsPlay.current = !wantsPlay.current
         pause(!wantsPlay.current)
       } else restart(currentPos())
-    } else if (video.current.paused) resume()
-    else {
+    } else if (video.current.paused) {
+      resume(true)
+    } else {
       wantsPlay.current = false
       video.current.pause()
     }
@@ -554,6 +656,12 @@ function Session({
   return (
     <div
       ref={stage}
+      onPointerDownCapture={() => {
+        interacted.current = true
+      }}
+      onChangeCapture={() => {
+        interacted.current = true
+      }}
       id="playerStage"
       className={'player-stage' + (!hud && !paused && !menu && !panel ? ' hud-hidden' : '')}
       onMouseMove={reveal}
@@ -575,6 +683,9 @@ function Session({
         preload="auto"
         playsInline
         crossOrigin="anonymous"
+        onPlay={() => {
+          if (!wantsPlay.current && superseded.current) acquireProgress()
+        }}
         onPlaying={() => {
           wantsPlay.current = true
           if (retries.current)
@@ -594,7 +705,10 @@ function Session({
         onCanPlay={() => setStatus((s) => (s === 'loading' ? '' : s))}
         onPause={() => {
           clearTimeout(timers.current.stable)
-          if (!video.current.error && video.current.readyState > 0) wantsPlay.current = false
+          if (!video.current.error && video.current.readyState > 0) {
+            wantsPlay.current = false
+            interacted.current = true
+          }
           pause(true)
           update()
           report()
@@ -637,7 +751,11 @@ function Session({
         </div>
       )}
       {status === 'autoplay' && (
-        <div className="autoplay-gate show" onClick={resume}>
+        <div
+          className="autoplay-gate show"
+          onPointerDownCapture={(e) => e.stopPropagation()}
+          onClick={() => resume(true)}
+        >
           <button className="autoplay-play-btn">▶ 开始播放</button>
         </div>
       )}

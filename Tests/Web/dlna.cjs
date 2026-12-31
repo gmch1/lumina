@@ -7,7 +7,7 @@ const web = path.resolve(__dirname, '../../Sources/Lumina/Resources/Web');
 async function check(browser, width, privateSpace) {
   const page = await browser.newPage({ viewport: { width, height: 820 } });
   const errors = [], actions = [];
-  let active = '', compatible = false, paused = false, heldRefresh = null, heldList = null, delayRefresh = false;
+  let active = '', compatible = false, paused = false, autoNext = false, heldRefresh = null, heldList = null, delayRefresh = false;
   page.on('pageerror', error => errors.push(error.message));
   page.setDefaultTimeout(4000);
   if (privateSpace) await page.addInitScript(() => sessionStorage.setItem('lumina.web.private.token', 'private'));
@@ -30,15 +30,17 @@ async function check(browser, width, privateSpace) {
       const request = route.request().postDataJSON();
       if (delayRefresh && request.action === 'refresh') { heldRefresh = route; return; }
       actions.push(request);
-      if (request.action === 'cast') { active = request.device; compatible = request.mode === 'compat'; paused = false; }
+      if (request.action === 'cast') { active = request.device; compatible = request.mode === 'compat'; paused = false; autoNext = false; }
+      if (request.action === 'autoOn') autoNext = true;
+      if (request.action === 'autoOff') autoNext = false;
       if (request.action === 'pause') paused = true;
       if (request.action === 'play') paused = false;
-      if (request.action === 'stop') { active = ''; paused = false; }
+      if (request.action === 'stop') { active = ''; paused = false; autoNext = false; }
       return route.fulfill({ json: {
         devices: [{ id: 'device', name: '客厅电视 <4K>', address: '192.168.1.45' }],
         active, activeItem: active ? movie.id : '', recentDevice: 'device', activeDeviceName: active ? '客厅电视 <4K>' : '', compatible, paused,
         title: active ? '旅行' : '', duration: 600, position: request.action === 'seek' ? request.seconds : 0,
-        sources: ['library']
+        nextTitle: active ? '旅行 第二集' : '', autoNext, sources: ['library']
       } });
     }
     if (url.startsWith('/api/')) return route.fulfill({ json: {} });
@@ -61,6 +63,9 @@ async function check(browser, width, privateSpace) {
     await page.locator('#castControls').waitFor();
     assert.equal(await page.locator('#castTitle').count(),0);
     assert(await page.locator('#webCastPill').isVisible());
+    await page.locator('.cast-next input').click();
+    await page.waitForFunction(()=>document.querySelector('.cast-next input')?.checked);
+    await page.locator('.cast-next button').click();
     await page.locator('[data-transport=pause]').click();
     await page.locator('[data-transport=play]').click();
     await page.locator('#castSeek').fill('72');
@@ -78,10 +83,10 @@ async function check(browser, width, privateSpace) {
     await page.locator('[data-transport=stop]').click();
     await page.locator('#castControls').waitFor({state:'hidden'});
     assert(!await page.locator('#webCastPill').isVisible());
-    assert.deepEqual(actions.map(a => a.action), ['refresh','cast','pause','play','seek','stop']);
+    assert.deepEqual(actions.map(a => a.action), ['refresh','cast','autoOn','next','pause','play','seek','stop']);
     assert.equal(actions[1].item, movie.id);
     assert.equal(actions[1].fingerprint, movie.fingerprint);
-    assert.equal(actions[4].seconds, 72);
+    assert.equal(actions[6].seconds, 72);
     await page.locator('#castMode').selectOption('compat');
     await device.click();
     await page.locator('#castControls').waitFor();

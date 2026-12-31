@@ -2415,3 +2415,7 @@ background:rgba(16,22,34,.97);border-radius:16px;border:1px solid var(--border);
   .detail-primary,.info-grid + .btn-row {margin-top:16px}
   .detail-primary .btn-primary {flex:1}
   .info-title {overflow-wrap:anywhere}
+
+.cast-next { align-items:center; justify-content:space-between; margin-block:10px }
+.cast-next label {display:flex;align-items:center;gap:8px;min-height:var(--control);cursor:pointer}
+.cast-next input {accent-color:var(--accent)}

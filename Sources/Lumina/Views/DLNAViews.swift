@@ -564,6 +564,18 @@ struct DLNATransportView: View {
                 }
             }
 
+            if let next = host.nextEpisode {
+                HStack(spacing: 10) {
+                    Button { send("next") } label: {
+                        Label("下一集", systemImage: "forward.end.fill")
+                    }.buttonStyle(.bordered).help(next.title).pointingHandCursor()
+                    Spacer()
+                    Toggle("自动连播", isOn: Binding(get: { host.autoNext },
+                        set: { send($0 ? "autoOn" : "autoOff") })).toggleStyle(.switch)
+                }
+                .disabled(host.busy)
+            }
+
             HStack(spacing: 8) {
                 Button {
                     send(host.paused ? "play" : "pause")

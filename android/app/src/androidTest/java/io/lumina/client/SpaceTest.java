@@ -280,6 +280,66 @@ public class SpaceTest {
         assertNull(streams.poll(1200,TimeUnit.MILLISECONDS));
     }
 
+    @Test public void televisionRemotePlaysAndPauses() throws Exception {
+        var layout=inst.getTargetContext().getSharedPreferences("layout",0);
+        var previous=layout.getAll().get("tv");
+        try {
+            scene.onActivity(a->a.setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE));
+            for (int i=0;i<40;i++) {
+                if (inst.getTargetContext().getResources().getConfiguration().orientation==
+                        android.content.res.Configuration.ORIENTATION_LANDSCAPE) break;
+                SystemClock.sleep(100);
+            }
+            SystemClock.sleep(500);
+            boolean[] alreadyTv = {false}, canToggle = {false};
+            scene.onActivity(a->{
+                alreadyTv[0] = a.ui.tv;
+                int contentDp = Math.round((a.root.getWidth() - a.root.getPaddingLeft() - a.root.getPaddingRight())
+                        / a.getResources().getDisplayMetrics().density);
+                canToggle[0] = alreadyTv[0] || contentDp >= 640;
+            });
+            org.junit.Assume.assumeTrue("TV layout requires >=640dp landscape or TV device", canToggle[0]);
+            if (!alreadyTv[0]) {
+                onView(withContentDescription("更多")).perform(click());
+                onView(withText("切换到电视布局")).perform(click());
+            }
+            scene.onActivity(a->assertTrue(a.ui.tv));
+            // Switch out of touch mode and send real remote keys to the focused grid.
+            inst.setInTouchMode(false);
+            onView(isAssignableFrom(GridView.class)).perform(new androidx.test.espresso.ViewAction() {
+                public org.hamcrest.Matcher<android.view.View> getConstraints(){return isDisplayed();}
+                public String getDescription(){return "focus the first TV poster";}
+                public void perform(androidx.test.espresso.UiController c,android.view.View view){
+                    assertTrue(view.requestFocus());
+                    ((GridView)view).setSelection(0);
+                }
+            });
+            inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+            assertTrue(requested.await(4,TimeUnit.SECONDS));
+            SystemClock.sleep(800);
+            inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+            onView(withContentDescription("播放")).check(matches(isDisplayed()));
+            inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_UP);
+            onView(withContentDescription("播放设置")).check(matches(hasFocus()));
+            inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+            SystemClock.sleep(350);
+            onView(withText("字幕字号")).inRoot(isDialog()).check(matches(isDisplayed()));
+            androidx.test.espresso.Espresso.pressBack();
+            inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+            inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+            onView(withContentDescription("暂停")).check(matches(isDisplayed()));
+            androidx.test.espresso.Espresso.pressBack();
+            androidx.test.espresso.Espresso.pressBack();
+            onView(isAssignableFrom(GridView.class)).check(matches(hasFocus()));
+        } finally {
+            unblock.countDown();
+            if(previous==null)layout.edit().remove("tv").commit();
+            else layout.edit().putBoolean("tv",(Boolean)previous).commit();
+            inst.setInTouchMode(true);
+            scene.onActivity(a->a.setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED));
+        }
+    }
+
     @Test public void browseSingleSourceAndReturn() {
         onView(withText("媒体库")).perform(click());
         onView(withText("家庭")).perform(click());

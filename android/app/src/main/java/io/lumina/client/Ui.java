@@ -14,7 +14,27 @@ class Ui {
     // Shared sizes in dp. Layouts decide spacing, controls own their hit targets.
     static final int CONTROL = 48, GLYPH = 24, TRANSPORT = 56, GAP = 8, CORNER = 12;
     final Context context;
-    Ui(Context context) { this.context = context; }
+    final boolean tv;
+    Ui(Context context) {
+        this.context=context;
+        int mode=context.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_TYPE_MASK;
+        tv=context.getSharedPreferences("layout",0).getBoolean("tv",
+                mode==android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+                context.getPackageManager().hasSystemFeature("android.software.leanback"));
+    }
+    GradientDrawable focusRing() {
+        var outline=box(0x1255e6cb,CORNER);
+        outline.setStroke(dp(3),ACCENT);
+        return outline;
+    }
+    void focusStyle(View v) {
+        if (!tv) return;
+        var states=new android.graphics.drawable.StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused},focusRing());
+        if(v.getForeground()!=null) states.addState(new int[]{},v.getForeground());
+        v.setForeground(states);
+        v.setFocusable(true);
+    }
     int dp(int value) { return Math.round(value * context.getResources().getDisplayMetrics().density); }
 
     LinearLayout stack(boolean vertical) {
@@ -34,7 +54,7 @@ class Ui {
     TextView label(String text, int size, int color) {
         var label = new TextView(context);
         label.setText(text);
-        label.setTextSize(size);
+        label.setTextSize(tv ? size+2 : size);
         label.setTextColor(color);
         label.setGravity(Gravity.CENTER_VERTICAL);
         label.setEllipsize(TextUtils.TruncateAt.END);
@@ -61,6 +81,7 @@ class Ui {
         var typed = context.obtainStyledAttributes(new int[]{android.R.attr.selectableItemBackground});
         button.setForeground(typed.getDrawable(0));
         typed.recycle();
+        focusStyle(button);
     }
 
     ImageButton icon(int resource, String description, Runnable action) {
@@ -75,6 +96,7 @@ class Ui {
         button.setBackground(new android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(0x48ffffff), null, box(TEXT,32)));
         button.setOnClickListener(v -> action.run());
+        focusStyle(button);
         return button;
     }
 
@@ -175,6 +197,7 @@ class Ui {
         input.setPadding(dp(16), 0, dp(16), 0);
         input.setMinHeight(dp(CONTROL));
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        focusStyle(input);
         return input;
     }
 

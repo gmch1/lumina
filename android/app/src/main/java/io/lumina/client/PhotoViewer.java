@@ -56,6 +56,7 @@ final class PhotoViewer extends Dialog {
         column.addView(top);
         image = new ImageView(host);
         image.setContentDescription("照片");
+        if(host.ui.tv) image.setFocusable(true);
         var viewport = new FrameLayout(host);
         viewport.addView(image);
         column.addView(viewport,fill());
@@ -124,6 +125,7 @@ final class PhotoViewer extends Dialog {
         super.onStart();
         getWindow().setLayout(FULL,FULL);
         move(0);
+        if(host.ui.tv) image.requestFocus();
     }
 
     private void cancelFetch() {
@@ -131,6 +133,14 @@ final class PhotoViewer extends Dialog {
         activeCall = null;
         if (call != null) call.cancel();
         if (fetch != null) fetch.cancel(true);
+    }
+
+    @Override public boolean onKeyDown(int code, android.view.KeyEvent event) {
+        if (host.ui.tv && (getCurrentFocus()==null || image.hasFocus())) {
+            if (code==android.view.KeyEvent.KEYCODE_DPAD_LEFT) { move(-1); return true; }
+            if (code==android.view.KeyEvent.KEYCODE_DPAD_RIGHT) { move(1); return true; }
+        }
+        return super.onKeyDown(code,event);
     }
 
     private void move(int delta) {

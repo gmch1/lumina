@@ -106,6 +106,36 @@ public class ClientTest {
         }
     }
 
+    @Test public void preferredLanguagesAndProgressTicketRetry() throws Exception {
+        assertEquals("zh",Captions.language("zh-Hans"));
+        assertEquals("zh",Captions.language("CHI"));
+        assertEquals("ja",Captions.language("jpn"));
+        var item = new Server.Film(new JSONObject().put("id",java.util.UUID.randomUUID().toString())
+                .put("fingerprint","fp").put("mediaKind","movie").put("duration",200));
+        try(var mac=new MockWebServer()) {
+            var ip=lan();
+            mac.start(ip,0);
+            var server=new Server("http://"+ip.getHostAddress()+":"+mac.getPort());
+            try {
+                server.progressSessions=true;
+                mac.enqueue(new MockResponse().setResponseCode(503));
+                mac.enqueue(new MockResponse().setBody("{\"ticket\":\"owner\"}"));
+                mac.enqueue(new MockResponse().setBody("{\"superseded\":true}"));
+                var ticket=server.beginPlayback(item);
+                var done=new CountDownLatch(1);
+                server.save(item,12000,ticket,()->{});
+                server.afterWrites(done::countDown);
+                assertTrue(done.await(5,TimeUnit.SECONDS));
+                assertTrue(ticket.superseded);
+                var first=new JSONObject(mac.takeRequest().getBody().readUtf8());
+                var retry=new JSONObject(mac.takeRequest().getBody().readUtf8());
+                assertTrue(retry.getBoolean("retry"));
+                assertEquals(first.getString("request"),retry.getString("request"));
+                assertEquals("owner",new JSONObject(mac.takeRequest().getBody().readUtf8()).getString("ticket"));
+            } finally { server.close(); }
+        }
+    }
+
     @Test public void restrictServerAddress() {
         assertEquals("http://192.168.1.2:8096",new Server("192.168.1.2").base);
         assertEquals("http://172.31.0.8:9000",new Server("http://172.31.0.8:9000/").base);
@@ -170,7 +200,7 @@ public class ClientTest {
         var prefs = inst.getTargetContext().getSharedPreferences("connection",0);
         var playbackPrefs = inst.getTargetContext().getSharedPreferences("player",0);
         var previousPlayer = playbackPrefs.getAll();
-        playbackPrefs.edit().remove("speed").remove("crop").remove("subtitleLanguage").remove("audioLanguage").commit();
+        playbackPrefs.edit().remove("speed").remove("crop").remove("subtitleLanguage").remove("audioLanguage").remove("subtitleOff").remove("externalLanguage").commit();
         String previous = prefs.getString("server",null);
         prefs.edit().remove("server").commit();
         String id = "AABBCCDD-0102-0304-0506-010203040506";
@@ -382,11 +412,13 @@ public class ClientTest {
             }
         } finally {
             prefs.edit().putString("server",previous).commit();
-            var restore = playbackPrefs.edit().remove("speed").remove("crop").remove("subtitleLanguage").remove("audioLanguage");
+            var restore = playbackPrefs.edit().remove("speed").remove("crop").remove("subtitleLanguage").remove("audioLanguage").remove("subtitleOff").remove("externalLanguage");
             if (previousPlayer.containsKey("speed")) restore.putFloat("speed",(Float)previousPlayer.get("speed"));
             if (previousPlayer.containsKey("crop")) restore.putBoolean("crop",(Boolean)previousPlayer.get("crop"));
             if (previousPlayer.containsKey("subtitleLanguage")) restore.putString("subtitleLanguage",(String)previousPlayer.get("subtitleLanguage"));
             if (previousPlayer.containsKey("audioLanguage")) restore.putString("audioLanguage",(String)previousPlayer.get("audioLanguage"));
+            if(previousPlayer.containsKey("subtitleOff")) restore.putBoolean("subtitleOff",(Boolean)previousPlayer.get("subtitleOff"));
+            if(previousPlayer.containsKey("externalLanguage")) restore.putString("externalLanguage",(String)previousPlayer.get("externalLanguage"));
             restore.commit();
         }
     }

@@ -619,6 +619,7 @@ final class MPVPlayerController: ObservableObject {
         let audioLanguage = defaults.string(forKey: "lumina.player.audioLanguage").flatMap { $0.lowercased() == "und" ? nil : $0 }
         setOption("slang", [subLanguage, "zh,chi,zho,chs,cht,sc,tc,en,eng"].compactMap { $0 }.joined(separator: ","))
         setOption("alang", [audioLanguage, "zh,chi,zho,en,eng,ja,jpn"].compactMap { $0 }.joined(separator: ","))
+        setOption("sid", defaults.bool(forKey: "lumina.player.subtitlesOff") ? "no" : "auto")
         setOption("sub-auto", "fuzzy")
         setOption("sub-font", "PingFang SC")
         setOption("sub-font-size", "\(subFontSize)")
@@ -729,7 +730,7 @@ final class MPVPlayerController: ObservableObject {
 
             if let url = urlToLoad {
                 mpvQueue.async { [weak self] in
-                    self?.loadMediaInternal(url: url, startPosition: startPos, externalSubtitles: subsToLoad)
+                    self?.loadMediaInternal(url: url, startPosition: startPos, externalSubtitles: subsToLoad, resetTracks: true)
                 }
             }
         } else {
@@ -856,7 +857,7 @@ final class MPVPlayerController: ObservableObject {
         if resetTracks {
             // Reset manual numeric track pins when transitioning to a new episode/item so saved alang/slang applies.
             setProperty("aid", "auto")
-            setProperty("sid", "auto")
+            setProperty("sid", UserDefaults.standard.bool(forKey: "lumina.player.subtitlesOff") ? "no" : "auto")
         }
         pendingResumeAfterLoad = startPosition
         if isTranscodedStream {
@@ -1084,7 +1085,11 @@ final class MPVPlayerController: ObservableObject {
     }
 
     func setSubDelay(_ seconds: Double) {
-        DispatchQueue.main.async { self.subDelay = seconds }
+        if Thread.isMainThread {
+            self.subDelay = seconds
+        } else {
+            DispatchQueue.main.async { self.subDelay = seconds }
+        }
         mpvQueue.async { [weak self] in
             guard let mpv = self?.activeMPVHandle() else { return }
             var val = seconds
@@ -1409,12 +1414,12 @@ final class MPVPlayerController: ObservableObject {
         uiStateLock.unlock()
 
         // When user is immersed in playback (HUD hidden, stats closed, not buffering),
-        // skip all 18 libmpv property polls & SwiftUI redraws; only check 25s progress flush every 2.5s!
+        // skip all 18 libmpv property polls & SwiftUI redraws; only check 10s progress flush every 2.5s!
         if !forceImmediate && !statsVisible && !hudVisible && !isBuffering {
             idlePollTickCounter += 1
             if idlePollTickCounter >= 5 {
                 idlePollTickCounter = 0
-                if duration > 5 && abs(currentTime - lastSavedTime) >= 25 {
+                if duration > 5 && abs(currentTime - lastSavedTime) >= 10 {
                     lastSavedTime = currentTime
                     progressSaveCallback?(currentTime, duration, false)
                 }
@@ -1543,7 +1548,7 @@ final class MPVPlayerController: ObservableObject {
                 let newTcSpeed = self.isTranscodedStream ? effectiveTranscodeSpeed : ""
                 if t.transcodeSpeed != newTcSpeed { t.transcodeSpeed = newTcSpeed }
                 let livePos = self.currentTime
-                if self.duration > 5 && abs(livePos - self.lastSavedTime) >= 25 {
+                if self.duration > 5 && abs(livePos - self.lastSavedTime) >= 10 {
                     self.lastSavedTime = livePos
                     self.progressSaveCallback?(livePos, self.duration, false)
                 }

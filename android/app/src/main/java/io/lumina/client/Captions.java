@@ -21,6 +21,35 @@ final class Captions {
     private int delayMs;
     private java.util.List<androidx.media3.common.text.Cue> lastCues = Collections.emptyList();
     private boolean disabled;
+    private int size;
+    private final android.content.SharedPreferences prefs;
+    private boolean remember() { return server==null || !server.privateSpace; }
+    private void applySize(int index) {
+        size=Math.max(0,Math.min(index,3));
+        int sp=new int[]{16,19,23,28}[size]+(host.ui.tv?4:0);
+        view.setFixedTextSize(android.util.TypedValue.COMPLEX_UNIT_SP,sp);
+    }
+
+    void chooseSize() {
+        host.present(new AlertDialog.Builder(host).setTitle("字幕字号")
+                .setSingleChoiceItems(new String[]{"小","标准","大","特大"},size,(d,i)->{
+                    applySize(i);
+                    if (remember()) prefs.edit().putInt("captionSize",size).apply();
+                    d.dismiss();
+                }).create());
+    }
+
+    static String language(String raw) {
+        String code=raw.toLowerCase(java.util.Locale.ROOT).split("[-_]",2)[0];
+        return switch(code) {
+            case "chi","zho","chs","cht" -> "zh";
+            case "eng" -> "en";
+            case "jpn" -> "ja";
+            case "kor" -> "ko";
+            default -> code;
+        };
+    }
+
     private int version;
     private volatile okhttp3.Call activeCall;
     private AlertDialog picker;
@@ -30,7 +59,39 @@ final class Captions {
         server = item.local == null ? host.server : null;
         path = "subtitles/" + item.id;
         view = new SubtitleView(host);
-        view.setFixedTextSize(android.util.TypedValue.COMPLEX_UNIT_SP,19);
+        prefs=host.getSharedPreferences("player",0);
+        disabled=remember() && prefs.getBoolean("subtitleOff",false);
+        applySize(remember()?prefs.getInt("captionSize",1):1);
+        if (server!=null && !server.privateSpace && !disabled) {
+            String wanted=prefs.getString("externalLanguage","");
+            if (!wanted.isEmpty()) restoreExternal(wanted);
+        }
+    }
+
+    private void restoreExternal(String wanted) {
+        int ticket=version;
+        var call=server.readCall(path);
+        activeCall=call;
+        host.io.execute(()->{
+            try {
+                byte[] body=server.bytes(call,1 << 20);
+                var subs=new org.json.JSONObject(new String(body,java.nio.charset.StandardCharsets.UTF_8)).getJSONArray("subtitles");
+                for(int i=0;i<subs.length();i++) {
+                    var entry=subs.getJSONObject(i);
+                    if (entry.optBoolean("embedded") || !language(entry.optString("language")).equals(wanted)) continue;
+                    int index=entry.getInt("index");
+                    host.runOnUiThread(()->{
+                        if (activeCall==call) activeCall=null;
+                        if (version==ticket && host.server==server && !server.isClosed()) select(index,wanted,true);
+                    });
+                    return;
+                }
+                if (activeCall==call) activeCall=null;
+            } catch(Exception ignored) {
+                if (activeCall==call) activeCall=null;
+                /* Native tracks remain available. */
+            }
+        });
     }
 
     void choose(Player player) {
@@ -46,7 +107,7 @@ final class Captions {
             track = null;
             clearCues();
             if (server == null || !server.privateSpace) {
-                host.getSharedPreferences("player",0).edit().remove("subtitleLanguage").apply();
+                prefs.edit().putBoolean("subtitleOff",true).remove("externalLanguage").apply();
             }
             player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
                     .setPreferredTextLanguage(null)
@@ -68,12 +129,13 @@ final class Captions {
                     disabled = false;
                     track = null;
                     clearCues();
+                    if (remember()) prefs.edit().putBoolean("subtitleOff",false).remove("externalLanguage").apply();
                     var params = player.getTrackSelectionParameters().buildUpon()
                             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).setOverrideForType(override);
                     if (format.language != null && !format.language.isEmpty()
                             && !C.LANGUAGE_UNDETERMINED.equalsIgnoreCase(format.language)
                             && (server == null || !server.privateSpace)) {
-                        host.getSharedPreferences("player",0).edit().putString("subtitleLanguage",format.language).apply();
+                        prefs.edit().putString("subtitleLanguage",format.language).apply();
                         params.setPreferredTextLanguage(format.language);
                     }
                     player.setTrackSelectionParameters(params.build());
@@ -89,6 +151,7 @@ final class Captions {
                 var subtitles = server.request(path,null).getJSONArray("subtitles");
                 var names = new ArrayList<String>();
                 var ids = new ArrayList<Integer>();
+                var languages = new ArrayList<String>();
                 for (int i = 0; i < subtitles.length(); i++) {
                     var sub = subtitles.getJSONObject(i);
                     // Embedded MKV tracks are already exposed natively by ExoPlayer; fetching them over HTTP
@@ -96,10 +159,15 @@ final class Captions {
                     if (sub.optBoolean("embedded", false)) continue;
                     names.add(sub.getString("label"));
                     ids.add(sub.getInt("index"));
+                    languages.add(language(sub.optString("language")));
                 }
                 host.runOnUiThread(() -> {
                     if (ticket != version || server != host.server || !picker.isShowing()) return;
-                    for (int id : ids) actions.add(() -> select(id));
+                    for (int i=0; i<ids.size(); i++) {
+                        int id=ids.get(i);
+                        String lang=languages.get(i);
+                        actions.add(()->select(id,lang,false));
+                    }
                     labels.addAll(names);
                     picker.setTitle(ids.isEmpty() ? "未找到外挂字幕" : "字幕");
                 });
@@ -122,7 +190,7 @@ final class Captions {
         if (call != null) call.cancel();
     }
 
-    private void select(int index) {
+    private void select(int index,String lang,boolean silent) {
         int ticket = ++version;
         cancelCall();
         var call = server.readCall(path + "/" + index + ".vtt");
@@ -137,11 +205,13 @@ final class Captions {
                         disabled = false;
                         clearCues();
                         track = parsed;
+                        if (remember()) prefs.edit().putBoolean("subtitleOff",false)
+                                .putString("externalLanguage",lang.matches("[a-z]{2,3}") && !lang.equals("und") ? lang : "").apply();
                     }
                 });
             } catch (Exception e) {
                 if (activeCall == call) activeCall = null;
-                if (!call.isCanceled()) fail(ticket);
+                if (!silent && !call.isCanceled()) fail(ticket);
             }
         });
     }

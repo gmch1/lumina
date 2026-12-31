@@ -275,6 +275,7 @@ final class PrivateSpaceManager: ObservableObject {
         shredTempSubtitlesUnsafe()
         lockObj.unlock()
 
+        DatabaseManager.progressWrites.async { PlaybackClaims.shared.clear(isPrivate: true) }
         PrivateThumbnailCache.shared.clear()
         SeekThumbnailService.shared.purgePrivateCache()
         SubtitleService.purgePrivateCache()
@@ -292,6 +293,7 @@ final class PrivateSpaceManager: ObservableObject {
         try? FileManager.default.removeItem(at: privateRootDirectory)
         lockObj.unlock()
 
+        DatabaseManager.progressWrites.async { PlaybackClaims.shared.clear(isPrivate: true) }
         PrivateThumbnailCache.shared.clear()
         SeekThumbnailService.shared.purgePrivateCache()
         SubtitleService.purgePrivateCache()

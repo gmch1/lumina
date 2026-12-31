@@ -4,6 +4,7 @@ struct HomeView: View {
     @EnvironmentObject private var library: LibraryManager
 
     @ObservedObject private var saved = SavedVideos.shared
+    let onCollection: (LibraryCollection) -> Void
     let onAddSource: () -> Void
     let onOpenSource: (MediaSource) -> Void
     let onPlay: (MediaItem, Bool) -> Void
@@ -16,9 +17,10 @@ struct HomeView: View {
             onboardingView
         } else {
             ScrollView {
-                VStack(alignment: .leading, spacing: 32) {
+                LazyVStack(alignment: .leading, spacing: 28) {
                     let queue = library.continueWatchingItems
                     let resume = queue.first { !$0.isIncompleteDownload }
+                        ?? library.heroItem.flatMap { !$0.isIncompleteDownload && !$0.isWatched ? $0 : nil }
                     let resumeID = resume?.id
                     if let item = resume {
                         mediaCard(item, featured: true)
@@ -27,12 +29,12 @@ struct HomeView: View {
                     }
                     let remaining = queue.filter { $0.id != resumeID }
                     if !remaining.isEmpty {
-                        horizontalMediaShelf(title: "继续观看", items: remaining)
+                        horizontalMediaShelf(title: "继续观看", items: remaining, section: .watching)
                     }
 
                     let upcoming = library.seriesGroups.compactMap { $0.followUp }.sorted { $0.date > $1.date }
                     if !upcoming.isEmpty {
-                        horizontalMediaShelf(title: "继续追剧", items: upcoming.map { $0.episode })
+                        horizontalMediaShelf(title: "继续追剧", items: upcoming.map { $0.episode }, section: .upcoming)
                     }
                     if !library.isPrivateMode {
                         ForEach(SavedVideos.labels, id: \.0) { entry in
@@ -40,7 +42,7 @@ struct HomeView: View {
                                 UUID(uuidString: raw).flatMap { library.item(id: $0) }
                             }
                             if !items.isEmpty {
-                                horizontalMediaShelf(title: entry.1, items: items)
+                                horizontalMediaShelf(title: entry.1, items: items, section: entry.0 == "favorites" ? .favorites : .later)
                             }
                         }
                     }
@@ -80,7 +82,7 @@ struct HomeView: View {
                     let movies = library.movieItems
                     let featuredMovie = resume?.mediaKind == .episode ? nil : resumeID
                     if movies.count > (featuredMovie == nil ? 0 : 1) {
-                        horizontalMediaShelf(title: "电影", items: movies, excluding: featuredMovie)
+                        horizontalMediaShelf(title: "电影", items: movies, excluding: featuredMovie, section: .movies)
                     }
 
                     let recent = library.recentlyAddedItems.prefix(17).filter { $0.id != resumeID }
@@ -145,7 +147,7 @@ struct HomeView: View {
 
     // MARK: - Horizontal Shelves
 
-    private func horizontalMediaShelf(title: String, items: [MediaItem], excluding: UUID? = nil) -> some View {
+    private func horizontalMediaShelf(title: String, items: [MediaItem], excluding: UUID? = nil, section: LibraryCollection? = nil) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(title)
@@ -154,7 +156,21 @@ struct HomeView: View {
                 Text("\(items.count - (excluding == nil ? 0 : 1))")
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.white.opacity(0.65))
-                Spacer()
+                if let section {
+                    Spacer()
+                    Button { onCollection(section) } label: {
+                        HStack(spacing: 5) {
+                            Text("查看全部")
+                            Image(systemName: "chevron.right").font(.caption.bold())
+                        }
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 12)
+                        .frame(height: LuminaUI.Control.topBarButton)
+                        .background(accent.opacity(0.10), in: Capsule())
+                        .contentShape(Capsule())
+                    }.buttonStyle(.plain).pointingHandCursor()
+                } else { Spacer() }
+
             }
             .padding(.horizontal, 28)
 

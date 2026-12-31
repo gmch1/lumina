@@ -96,27 +96,42 @@ export function useSession(token, expire) {
       async request(path, body, signal) {
         const lifetime = api.controller.signal
         lifetime.throwIfAborted()
+        signal?.throwIfAborted()
+        const controller = signal ? new AbortController() : null
+        const abort = controller ? () => controller.abort() : null
+        if (controller) {
+          lifetime.addEventListener('abort', abort)
+          signal.addEventListener('abort', abort)
+        }
         try {
           const options = body === undefined ? { headers } : post(body, headers)
           const url = path === '/library' ? (token ? '/api/private/library' : '/api/library') : prefix + path
-          const combinedSignal =
-            signal && typeof AbortSignal.any === 'function'
-              ? AbortSignal.any([signal, lifetime])
-              : signal || lifetime
-          const data = await json(url, { ...options, signal: combinedSignal, cache: 'no-store' })
+          const data = await json(url, { ...options, signal: controller ? controller.signal : lifetime, cache: 'no-store' })
           lifetime.throwIfAborted()
+          signal?.throwIfAborted()
           return data
         } catch (e) {
           lifetime.throwIfAborted()
           if (token && [401, 403].includes(e.status) && !(path === '/items/delete' && e.status === 403))
             expire()
           throw e
+        } finally {
+          if (controller) {
+            lifetime.removeEventListener('abort', abort)
+            signal.removeEventListener('abort', abort)
+          }
         }
       },
-      playback(item, action, fields = {}, keepalive = false) {
+      playback(item, action, fields = {}, keepalive = false, session = null) {
         const lifetime = api.controller.signal
         const send = async () => {
           lifetime.throwIfAborted()
+          if (session) {
+            const owner = await session
+            if (owner?.superseded) return owner
+            if (!owner?.ticket) throw new Error('播放会话未建立')
+            fields = { ...fields, ticket: owner.ticket }
+          }
           const retry = action === 'progress' && !keepalive && !token
           for (let attempt = 0; ; attempt++) {
             lifetime.throwIfAborted()

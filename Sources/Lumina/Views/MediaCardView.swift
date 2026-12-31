@@ -184,53 +184,64 @@ struct MediaCardView: View {
     private var accent: Color { LuminaUI.accent(isPrivate: library.isPrivateMode) }
 
     private var resumeBanner: some View {
-        ZStack(alignment: .leading) {
-            LuminaUI.canvas
-            LocalThumbnailImage(path: item.thumbnailPath)
-                .frame(maxWidth: .infinity)
-                .mask(LinearGradient(colors: [.clear, .white], startPoint: .leading, endPoint: .trailing))
-            LinearGradient(colors: [LuminaUI.canvas.opacity(0.96), LuminaUI.canvas.opacity(0.72), .clear],
-                           startPoint: .leading, endPoint: .trailing)
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    Label("上次播放", systemImage: "play.circle.fill")
-                        .foregroundStyle(accent)
-                    if let code = item.displayEpisodeCode { Text(code) }
-                    if let minutes = Int(exactly: ceil((item.duration - item.playbackPosition) / 60)), minutes > 0 {
-                        Text("还剩 \(minutes) 分钟")
-                    }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Label(item.isInProgress ? "上次播放" : "最近入库", systemImage: item.isInProgress ? "play.circle.fill" : "sparkles")
+                    .foregroundStyle(accent)
+                if let code = item.displayEpisodeCode { Text(code) }
+                if item.isInProgress, let minutes = Int(exactly: ceil((item.duration - item.playbackPosition) / 60)), minutes > 0 {
+                    Text("还剩 \(minutes) 分钟")
                 }
-                .font(.callout.weight(.medium))
-                Text(item.title)
-                    .font(.system(size: 28, weight: .bold))
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                    .help(item.title)
-                if item.progress > 0 {
-                    ProgressView(value: item.progress)
-                        .tint(accent)
-                        .frame(maxWidth: 260)
-                }
-                HStack(spacing: 12) {
-                    Button { onPlay() } label: {
-                        Label("继续播放", systemImage: "play.fill")
-                            .foregroundStyle(LuminaUI.canvas)
-                            .luminaActionLabel()
-                            .background(accent, in: Capsule())
-                    }
-                    Button { onInspect() } label: {
-                        Text("查看详情")
-                            .luminaActionLabel()
-                            .background(.white.opacity(0.13), in: Capsule())
-                    }
-                }
-                .buttonStyle(.plain)
-                .pointingHandCursor()
             }
-            .padding(26)
-            .frame(maxWidth: 540, alignment: .leading)
+            .font(.callout.weight(.medium))
+            Text(item.title)
+                .font(.system(size: 28, weight: .bold))
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .help(item.title)
+            HStack(spacing: 10) {
+                if let source = library.source(for: item) {
+                    Label(source.name, systemImage: source.kind.iconName).lineLimit(1)
+                }
+                if let resolution = item.resolutionBadge { Text(resolution) }
+                if item.duration > 1 { Text(item.formattedDuration).monospacedDigit() }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            if item.progress > 0 {
+                ProgressView(value: item.progress)
+                    .tint(accent)
+                    .frame(maxWidth: 260)
+            }
+            HStack(spacing: 12) {
+                Button { onPlay() } label: {
+                    Label(item.isInProgress ? "继续播放" : "立即播放", systemImage: "play.fill")
+                        .foregroundStyle(LuminaUI.canvas)
+                        .luminaActionLabel()
+                        .background(accent, in: Capsule())
+                }
+                Button { onInspect() } label: {
+                    Text("查看详情")
+                        .luminaActionLabel()
+                        .background(.white.opacity(0.13), in: Capsule())
+                }
+            }
+            .buttonStyle(.plain)
+            .pointingHandCursor()
         }
-        .frame(height: 230)
+        .padding(26)
+        .frame(maxWidth: 540, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 250, alignment: .leading)
+        .background {
+            ZStack {
+                LuminaUI.canvas
+                LocalThumbnailImage(path: item.thumbnailPath)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .mask(LinearGradient(colors: [.clear, .white], startPoint: .leading, endPoint: .trailing))
+                LinearGradient(colors: [LuminaUI.canvas.opacity(0.96), LuminaUI.canvas.opacity(0.72), .clear],
+                               startPoint: .leading, endPoint: .trailing)
+            }
+        }
         .clipShape(RoundedRectangle(cornerRadius: 20))
         .overlay(RoundedRectangle(cornerRadius: 20).stroke(.white.opacity(0.1)))
     }

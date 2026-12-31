@@ -218,6 +218,13 @@ function Space({ token, initial, unlock, lock }) {
     }
   }, [api, offline, token, lock, reload])
   useEffect(() => {
+    if (token || offline || playing || modal || photo || !lib?.progressSessions) return
+    const id = setInterval(() => {
+      if (!document.hidden && !pending.current) api.afterWrites(reload)
+    }, 15000)
+    return () => clearInterval(id)
+  }, [api, token, offline, playing, modal, photo, lib?.progressSessions, reload])
+  useEffect(() => {
     if (!token) return
     let checking = false
     const idleMs = idleMinutes * 60000

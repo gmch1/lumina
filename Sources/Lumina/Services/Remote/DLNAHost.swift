@@ -134,10 +134,14 @@ final class DLNAHost: ObservableObject {
     @Published private(set) var position = 0.0
     @Published private(set) var paused = false
     @Published private(set) var reconnecting = false
+    @Published private(set) var nextEpisode: MediaItem?
+    @Published private(set) var autoNext = false
+    private var webOrigin = false
     @Published private(set) var activeSubtitles: [DLNASubtitleOption] = []
     @Published private(set) var activeSubtitleIndex: Int?
     private var pendingItem: UUID?
     var activeItemID: UUID? { activeItem }
+    private var progressTicket = UUID()
     private var activeItem: UUID?
     private var activeItemSnapshot: MediaItem?
     private var activeFingerprint: String?
@@ -397,6 +401,7 @@ final class DLNAHost: ObservableObject {
     }
 
     func retireItems(_ ids: Set<UUID>) {
+        if let nextEpisode, ids.contains(nextEpisode.id) { self.nextEpisode = nil; autoNext = false }
         if let pendingItem, ids.contains(pendingItem) { transportTask?.cancel() }
         guard let activeItem, ids.contains(activeItem) else { return }
         transportTask?.cancel()
@@ -412,10 +417,10 @@ final class DLNAHost: ObservableObject {
 
     private func flushCastProgress(force: Bool = false) {
         guard let itemId = activeItem, let fp = activeFingerprint, let position = confirmedPosition, position > 5 else { return }
-        if !force && abs(position - lastPersistedPosition) < 15 { return }
+        if !force && abs(position - lastPersistedPosition) < 10 { return }
         lastPersistedPosition = position
         RemoteWebServer.shared.recordDLNAPlaybackProgress(
-            itemId: itemId, fingerprint: fp, position: position, duration: duration
+            itemId: itemId, ticket: progressTicket, fingerprint: fp, position: position, duration: duration
         )
     }
 
@@ -449,6 +454,9 @@ final class DLNAHost: ObservableObject {
         RemoteWebServer.shared.stopDLNATranscodes()
         activeItem = nil
         activeItemSnapshot = nil
+        nextEpisode = nil
+        autoNext = false
+        webOrigin = false
         activeFingerprint = nil
         confirmedPosition = nil
         lastReport = .distantPast
@@ -496,6 +504,7 @@ final class DLNAHost: ObservableObject {
                 let response = try? await renderer.transportState()
                 guard self.stillPolling(renderer, revision: revision) else { continue }
                 guard let state = response else {
+                    stoppedStrikes = 0
                     self.missedPolls += 1
                     if self.missedPolls >= 3 && !self.reconnecting { self.reconnecting = true }
                     continue
@@ -506,6 +515,25 @@ final class DLNAHost: ObservableObject {
                     if Date() < self.seekSettleUntil { continue }
                     stoppedStrikes += 1
                     if stoppedStrikes >= 2 {
+                        // An explicit Stop already cancels this poll. Only advance from a
+                        // recent, renderer-confirmed position close to the end.
+                        let advance = self.autoNext && self.nextEpisode != nil &&
+                            CastContinuation.ended(position: self.confirmedPosition, duration: self.duration,
+                                age: Date().timeIntervalSince(self.lastReport), paused: self.paused)
+                        if advance {
+                            Task { @MainActor [weak self] in
+                                guard let self, self.controlRevision == revision, self.activeItem == itemId,
+                                      self.activeID == deviceID, !self.busy else { return }
+                                do { try await self.control(deviceID: deviceID, action: "next", fromWeb: self.webOrigin) }
+                                catch {
+                                    if self.activeItem == itemId && self.activeID == deviceID {
+                                        self.resetPlayback(persistProgress: true)
+                                    }
+                                }
+                            }
+                            stoppedStrikes = 0
+                            continue
+                        }
                         self.resetPlayback(persistProgress: true)
                         return
                     }
@@ -513,7 +541,10 @@ final class DLNAHost: ObservableObject {
                 }
                 stoppedStrikes = 0
                 if state == "PAUSED_PLAYBACK" {
-                    self.paused = true
+                    if !self.paused {
+                        self.paused = true
+                        self.flushCastProgress(force: true)
+                    }
                 } else if state == "PLAYING" {
                     self.paused = false
                 }
@@ -549,6 +580,37 @@ final class DLNAHost: ObservableObject {
         guard !busy else { throw DLNAError.busy }
         guard let renderer = devices.first(where: { $0.id == deviceID }) else { throw DLNAError.unavailable }
         guard seconds.isFinite, seconds >= 0, seconds <= 604800 else { throw DLNAError.invalid }
+        if action == "next" {
+            guard activeID == deviceID, let cached = nextEpisode else { throw DLNAError.unavailable }
+            let startGen = generation
+            let startRev = controlRevision
+            let previousItem = activeItem
+            let freshLibrary = await Task.detached { endpoint.library() }.value
+            guard startGen == generation, startRev == controlRevision, activeID == deviceID,
+                  activeItem == previousItem, !busy else { throw DLNAError.unavailable }
+            let enabled = autoNext
+            let target: MediaItem = {
+                if let catalog = freshLibrary?.catalog {
+                    if let updated = catalog.items[cached.id] { return updated }
+                    if let current = activeItem.flatMap({ catalog.items[$0] }),
+                       let recomputed = CastContinuation.next(after: current, shared: Array(catalog.items.values)) {
+                        return recomputed
+                    }
+                }
+                return cached
+            }()
+            try await control(deviceID: deviceID, action: "cast", itemID: target.id,
+                              fingerprint: target.fileFingerprint, mode: compatible ? "compat" : "auto",
+                              seconds: target.isInProgress ? target.playbackPosition : 0, fromWeb: fromWeb)
+            if activeItem == target.id { autoNext = enabled && self.nextEpisode != nil }
+            return
+        }
+        if action == "autoOn" || action == "autoOff" {
+            guard activeID == deviceID, nextEpisode != nil else { throw DLNAError.unavailable }
+            autoNext = action == "autoOn"
+            webOrigin = fromWeb
+            return
+        }
         let run = generation
         controlRevision &+= 1
         // Reserve the target while subtitle lookup and SOAP setup are in flight.
@@ -573,8 +635,9 @@ final class DLNAHost: ObservableObject {
                       let src = library?.sources[item.sourceId],
                       item.fileFingerprint == fingerprint, item.mediaKind != .photo else { throw DLNAError.forbidden }
                 let server = RemoteWebServer.shared
-                let subs = await Task.detached(priority: .utility) {
-                    server.discoverDLNASubtitles(item: item, source: src)
+                let (subs, following) = await Task.detached(priority: .utility) {
+                    (server.discoverDLNASubtitles(item: item, source: src),
+                     CastContinuation.next(after: item, shared: Array(catalog.items.values)))
                 }.value
                 try Task.checkCancellation()
                 var convert = mode == "compat"
@@ -614,7 +677,12 @@ final class DLNAHost: ObservableObject {
                     self.sortDevices()
                 }
                 self.markRendererAlive(renderer.id)
+                self.progressTicket = DatabaseManager.progressWrites.sync {
+                    PlaybackClaims.shared.begin(item.id, isPrivate: false)
+                }
                 self.activeID = renderer.id
+                self.nextEpisode = following
+                self.webOrigin = fromWeb
                 self.playingTitle = item.title
                 self.duration = item.duration
                 self.compatible = convert
@@ -708,7 +776,10 @@ final class DLNAHost: ObservableObject {
                 } else {
                     try await renderer.command(action, seconds: seconds)
                     try Task.checkCancellation()
-                    if action == "pause" || action == "play" { self.paused = action == "pause" }
+                    if action == "pause" || action == "play" {
+                        self.paused = action == "pause"
+                        if self.paused { self.flushCastProgress(force: true) }
+                    }
                 }
             }
         }

@@ -11,6 +11,7 @@ struct PlayerOverlayView: View {
     var onPlayerReady: ((MPVPlayerController) -> Void)? = nil
 
     @StateObject private var player = MPVPlayerController()
+    @State private var playbackTicket = UUID()
     @State private var selectedQuality: PlaybackQuality = .original
     @State private var detectedNeedsTimelineFix: Bool = false
     @State private var detectedTimelineIssue: String?
@@ -57,6 +58,19 @@ struct PlayerOverlayView: View {
     @State private var pendingSingleTapWork: DispatchWorkItem?
     @State private var keyMonitor: Any?
     @State private var mouseMonitor: Any?
+
+    private func adjustSubtitle(_ delta: Double) {
+        let target = max(-30, min(30, player.subDelay + delta))
+        player.setSubDelay(target)
+        showOSD(String(format: "字幕偏移 %+.1f 秒", target))
+    }
+
+    private func selectSubtitle(_ id: Int) {
+        if !library.isPrivateMode {
+            UserDefaults.standard.set(id == 0, forKey: "lumina.player.subtitlesOff")
+        }
+        player.selectSubtitleTrack(id)
+    }
 
     private func rememberLanguage(_ track: PlayerTrack, key: String) {
         guard !library.isPrivateMode, let raw = track.lang?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -181,12 +195,12 @@ struct PlayerOverlayView: View {
                     }
 
                     Menu("字幕") {
-                        Button("关闭字幕") { player.selectSubtitleTrack(0) }
+                        Button("关闭字幕") { selectSubtitle(0) }
                         if !player.subtitleTracks.isEmpty { Divider() }
                         ForEach(player.subtitleTracks) { track in
                             Button {
                                 rememberLanguage(track, key: "subtitle")
-                                player.selectSubtitleTrack(track.id)
+                                selectSubtitle(track.id)
                             } label: {
                                 HStack {
                                     Text(track.displayName)
@@ -403,7 +417,7 @@ struct PlayerOverlayView: View {
             guard previous.id != current.id else { return }
             let oldId = previous.id
             if player.activeItemId == oldId && player.currentTime > 2 && player.duration > 5 {
-                library.savePlaybackProgress(for: previous, position: player.currentTime, duration: player.duration, refreshShelves: true)
+                library.savePlaybackProgress(for: previous, ticket: playbackTicket, position: player.currentTime, duration: player.duration, refreshShelves: true)
             }
             SeekThumbnailService.shared.stopPrewarm(itemId: oldId, isPrivate: library.isPrivateMode)
             debouncedSeekWorkItem?.cancel()
@@ -447,6 +461,7 @@ struct PlayerOverlayView: View {
             NSCursor.setHiddenUntilMouseMoves(false)
             removeMonitors()
             player.shutdown()
+            playbackTicket = UUID()
         }
     }
 
@@ -632,7 +647,7 @@ struct PlayerOverlayView: View {
             Menu {
                 Button {
                     resetHUDHoverAndReveal()
-                    player.selectSubtitleTrack(0)
+                    selectSubtitle(0)
                 } label: {
                     HStack {
                         Text("关闭字幕")
@@ -646,7 +661,7 @@ struct PlayerOverlayView: View {
                     Button {
                         resetHUDHoverAndReveal()
                         rememberLanguage(track, key: "subtitle")
-                        player.selectSubtitleTrack(track.id)
+                        selectSubtitle(track.id)
                     } label: {
                         HStack {
                             Text(track.displayName)
@@ -672,13 +687,11 @@ struct PlayerOverlayView: View {
                 Menu("时间轴偏移（\(String(format: "%+.1fs", player.subDelay))）") {
                     Button("提前 0.5 秒 (Z)") {
                         resetHUDHoverAndReveal()
-                        player.adjustSubDelay(-0.5)
-                        showOSD(String(format: "字幕偏移 %+.1fs", player.subDelay))
+                        adjustSubtitle(-0.5)
                     }
                     Button("延后 0.5 秒 (X)") {
                         resetHUDHoverAndReveal()
-                        player.adjustSubDelay(0.5)
-                        showOSD(String(format: "字幕偏移 %+.1fs", player.subDelay))
+                        adjustSubtitle(0.5)
                     }
                     Button("重置偏移 (0s)") {
                         resetHUDHoverAndReveal()
@@ -937,8 +950,11 @@ struct PlayerOverlayView: View {
     // MARK: - Playback Lifecycle & Quality Switching
 
     private func startPlayback() {
-        let startPos = startFromZero ? 0 : (item.isInProgress ? item.playbackPosition : 0)
+        let session = library.beginPlayback(item)
+        playbackTicket = session.ticket
+        let startPos = startFromZero ? 0 : session.resume
         let currentItem = item
+        let startTicket = playbackTicket
         didFallbackToTranscode = false
         detectedNeedsTimelineFix = currentItem.needsTimelineFix
         detectedTimelineIssue = currentItem.timelineIssue
@@ -965,6 +981,7 @@ struct PlayerOverlayView: View {
                         isPrivate: isPriv
                     )
                 }.value
+                guard startTicket == playbackTicket else { return }
                 if check.needsFix {
                     detectedNeedsTimelineFix = true
                     detectedTimelineIssue = check.issue
@@ -974,6 +991,7 @@ struct PlayerOverlayView: View {
             }
 
             let subs = await library.findExternalSubtitles(for: currentItem)
+            guard startTicket == playbackTicket else { return }
             cachedExternalSubtitles = subs
             reloadStream(at: startPos, quality: selectedQuality)
             if let origInput {
@@ -1011,6 +1029,7 @@ struct PlayerOverlayView: View {
         }
 
         let currentItem = item
+        let ticket = playbackTicket
         player.load(
             itemId: currentItem.id,
             url: input,
@@ -1027,7 +1046,7 @@ struct PlayerOverlayView: View {
             if isTerminating && Thread.isMainThread {
                 MainActor.assumeIsolated {
                     library.savePlaybackProgress(
-                        for: currentItem,
+                        for: currentItem, ticket: ticket,
                         position: pos,
                         duration: dur,
                         refreshShelves: false,
@@ -1037,7 +1056,7 @@ struct PlayerOverlayView: View {
             } else {
                 Task { @MainActor in
                     library.savePlaybackProgress(
-                        for: currentItem,
+                        for: currentItem, ticket: ticket,
                         position: pos,
                         duration: dur,
                         refreshShelves: false,
@@ -1286,7 +1305,7 @@ struct PlayerOverlayView: View {
         SeekThumbnailService.shared.stopPrewarm(itemId: item.id, isPrivate: library.isPrivateMode)
         if player.activeItemId == item.id && player.currentTime > 2 && player.duration > 5 {
             library.savePlaybackProgress(
-                for: item,
+                for: item, ticket: playbackTicket,
                 position: player.currentTime,
                 duration: player.duration,
                 refreshShelves: true,
@@ -1432,12 +1451,10 @@ struct PlayerOverlayView: View {
                         showStats.toggle()
                         return nil
                     } else if ch == "z" {
-                        player.adjustSubDelay(-0.5)
-                        showOSD(String(format: "字幕偏移 %+.1fs", player.subDelay))
+                        adjustSubtitle(-0.5)
                         return nil
                     } else if ch == "x" {
-                        player.adjustSubDelay(0.5)
-                        showOSD(String(format: "字幕偏移 %+.1fs", player.subDelay))
+                        adjustSubtitle(0.5)
                         return nil
                     }
                 }

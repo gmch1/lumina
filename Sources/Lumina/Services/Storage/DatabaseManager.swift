@@ -1079,20 +1079,36 @@ final class DatabaseManager: @unchecked Sendable {
                     try saveSourceUnsafe(source)
                 }
                 let replacingRoot = source.map { expected?.hasSameLocation(as: $0) == false } ?? false
-                try reconcileUnsafe(sourceId: sourceId, items: items, skipped: skipped, obsoleteThumbnails: &obsoleteThumbnails,
-                                    replacingRoot: replacingRoot, retiredIDs: &retiredIDs,
-                                    forceRefresh: forceRefresh, retryFailed: retryFailed)
+                let changed = try reconcileUnsafe(sourceId: sourceId, items: items, skipped: skipped, obsoleteThumbnails: &obsoleteThumbnails,
+                                                  replacingRoot: replacingRoot, retiredIDs: &retiredIDs,
+                                                  forceRefresh: forceRefresh, retryFailed: retryFailed)
                 if let scannedAt {
-                    var stmt: OpaquePointer?
-                    defer { sqlite3_finalize(stmt) }
-                    let sql = "UPDATE media_sources SET last_scanned_at = ? WHERE id = ?"
-                    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                        throw CocoaError(.fileWriteUnknown)
+                    let shouldPersistScanTime: Bool = {
+                        if changed || source != nil || replacingRoot { return true }
+                        var checkStmt: OpaquePointer?
+                        defer { sqlite3_finalize(checkStmt) }
+                        guard sqlite3_prepare_v2(db, "SELECT last_scanned_at FROM media_sources WHERE id = ?;", -1, &checkStmt, nil) == SQLITE_OK else {
+                            return true
+                        }
+                        bindText(checkStmt, 1, sourceId.uuidString)
+                        guard sqlite3_step(checkStmt) == SQLITE_ROW,
+                              sqlite3_column_type(checkStmt, 0) != SQLITE_NULL else {
+                            return true
+                        }
+                        return scannedAt.timeIntervalSince1970 - sqlite3_column_double(checkStmt, 0) >= 3600
+                    }()
+                    if shouldPersistScanTime {
+                        var stmt: OpaquePointer?
+                        defer { sqlite3_finalize(stmt) }
+                        let sql = "UPDATE media_sources SET last_scanned_at = ? WHERE id = ?"
+                        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                            throw CocoaError(.fileWriteUnknown)
+                        }
+                        sqlite3_bind_double(stmt, 1, scannedAt.timeIntervalSince1970)
+                        bindText(stmt, 2, sourceId.uuidString)
+                        try stepWrite(stmt)
+                        guard sqlite3_changes(db) == 1 else { throw CocoaError(.fileWriteUnknown) }
                     }
-                    sqlite3_bind_double(stmt, 1, scannedAt.timeIntervalSince1970)
-                    bindText(stmt, 2, sourceId.uuidString)
-                    try stepWrite(stmt)
-                    guard sqlite3_changes(db) == 1 else { throw CocoaError(.fileWriteUnknown) }
                 }
             }
             if committed {
@@ -1107,7 +1123,8 @@ final class DatabaseManager: @unchecked Sendable {
     }
 
     private func reconcileUnsafe(sourceId: UUID, items: [MediaItem], skipped: Set<String>, obsoleteThumbnails: inout [String],
-                                 replacingRoot: Bool, retiredIDs: inout [UUID], forceRefresh: Bool, retryFailed: Bool) throws {
+                                 replacingRoot: Bool, retiredIDs: inout [UUID], forceRefresh: Bool, retryFailed: Bool) throws -> Bool {
+        var changed = false
         try Task.checkCancellation()
         let generation = isPrivate ? PrivateSpaceManager.shared.currentSessionGeneration() : nil
         guard !isPrivate || generation != nil else { throw CocoaError(.fileWriteUnknown) }
@@ -1147,6 +1164,7 @@ final class DatabaseManager: @unchecked Sendable {
             sqlite3_reset(stmt)
             bindText(stmt, 1, old.id.uuidString)
             try stepWrite(stmt)
+            changed = true
             retiredIDs.append(old.id)
             if let thumb = old.thumbnailPath { obsoleteThumbnails.append(thumb) }
         }
@@ -1233,11 +1251,13 @@ final class DatabaseManager: @unchecked Sendable {
                 item.thumbnailVersion = 0
             }
             try executeSaveItemUnsafe(item, stmt: saveStmt)
+            changed = true
         }
         try Task.checkCancellation()
         if isPrivate && generation != PrivateSpaceManager.shared.currentSessionGeneration() {
             throw CancellationError()
         }
+        return changed
     }
 
     /// Commits a batch of probe updates inside a single SQLite `BEGIN IMMEDIATE ... COMMIT` transaction
@@ -1401,6 +1421,27 @@ final class DatabaseManager: @unchecked Sendable {
                 }
             }
             return out
+        }
+    }
+
+    func fetchResumePosition(itemId: UUID, fingerprint: String) -> Double? {
+        queue.sync { () -> Double? in
+            let sql = "SELECT duration, playback_position, is_watched, encrypted_playback FROM media_items WHERE id = ? AND file_fingerprint = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, itemId.uuidString)
+            bindText(stmt, 2, fingerprint)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            let duration = sqlite3_column_double(stmt, 0)
+            var position = sqlite3_column_double(stmt, 1)
+            var isWatched = sqlite3_column_int(stmt, 2) != 0
+            if let encRaw = columnText(stmt, 3), let payload = decodeEncryptedPlayback(encRaw) {
+                position = payload.position
+                isWatched = payload.isWatched
+            }
+            let inProgress = position >= 10 && !isWatched && (duration <= 0 || (position / duration) < 0.94)
+            return inProgress ? position : 0
         }
     }
 

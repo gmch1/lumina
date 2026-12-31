@@ -20,6 +20,16 @@ final class Playback extends Dialog implements Player.Listener {
     private final Server server;
     private Captions captions;
     private Server.Film film;
+    private Server.ProgressSession progressSession;
+    private boolean allowResume, takeoverShown, suspended;
+    private long resumeDeadline;
+    private void startSession(boolean resumeAllowed) {
+        if (server==null) return;
+        progressSession=server.beginPlayback(film);
+        takeoverShown=false;
+        allowResume=resumeAllowed;
+        resumeDeadline=ready ? SystemClock.elapsedRealtime()+3000 : 0;
+    }
     private final TextView title;
     private final android.content.SharedPreferences preferences;
     private boolean autoNext;
@@ -29,7 +39,7 @@ final class Playback extends Dialog implements Player.Listener {
     private final FrameLayout stage;
     private final LinearLayout controls;
     private final TextView clock, mode, status, speed;
-    private final ImageButton play, fullscreen, fit;
+    private final ImageButton play, fullscreen, fit, settingsButton;
     private final int originalOrientation;
     private boolean expanded, crop, boosted, locked;
     private long swipeTarget=-1;
@@ -62,7 +72,7 @@ final class Playback extends Dialog implements Player.Listener {
     private void clearHint() {
         if (player != null && player.getPlaybackState() == Player.STATE_READY) status.setText("");
     }
-    private final Runnable hide = () -> hideControls();
+    private final Runnable hide = this::autoHide;
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     Playback(MainActivity activity, Server.Film item, long start) {
@@ -122,10 +132,11 @@ final class Playback extends Dialog implements Player.Listener {
         var top = ui.stack(false);
         top.setBackground(ui.fade(GradientDrawable.Orientation.TOP_BOTTOM,0xcf000000,0));
         top.setPadding(ui.dp(4),ui.dp(6),ui.dp(6),ui.dp(14));
-        top.addView(ui.icon(R.drawable.ic_back,"返回",this::back));
+        top.addView(ui.icon(R.drawable.ic_back,"返回",this::exit));
         title = ui.label("  " + film.title,16,TEXT);
         top.addView(title,flex());
-        top.addView(ui.icon(R.drawable.ic_more,"播放设置",this::options));
+        settingsButton=ui.icon(R.drawable.ic_more,"播放设置",this::options);
+        top.addView(settingsButton);
         top.addView(ui.icon(R.drawable.ic_subs,"字幕",() -> captions.choose(player)));
         if (server != null && server.canCast) top.addView(ui.icon(R.drawable.ic_cast,"投屏",() -> {
             ExoPlayer original = player;
@@ -148,10 +159,26 @@ final class Playback extends Dialog implements Player.Listener {
         controls.addView(upperSpace, fill());
         play = ui.icon(R.drawable.ic_pause,"暂停",() -> {
             if (player == null) return;
-            if (player.getPlayerError() != null) { handedOff=false; load(position(),true); }
-            else if (player.getPlaybackState() == Player.STATE_ENDED) load(0,true);
-            else if (player.getPlayWhenReady()) player.pause();
-            else { handedOff = false; player.play(); }
+            if (player.getPlayerError() != null) {
+                handedOff = false;
+                suspended = false;
+                if (server != null) startSession(false);
+                load(position(),true);
+            } else if (player.getPlaybackState() == Player.STATE_ENDED) {
+                handedOff = false;
+                suspended = false;
+                if (server != null) startSession(false);
+                load(0,true);
+            } else if (player.getPlayWhenReady()) {
+                player.pause();
+            } else {
+                boolean shouldSync = handedOff || suspended;
+                boolean reacquire = shouldSync || (progressSession != null && progressSession.superseded);
+                handedOff = false;
+                suspended = false;
+                if (server != null && reacquire) startSession(shouldSync);
+                player.play();
+            }
         });
         play.setBackground(ui.box(0xeeffffff,TRANSPORT/2));
         play.setColorFilter(BG);
@@ -181,13 +208,15 @@ final class Playback extends Dialog implements Player.Listener {
         if (server != null) row.addView(mode);
         fullscreen = ui.icon(R.drawable.ic_expand,"全屏",() -> setExpanded(!expanded));
         row.addView(fullscreen);
+        if (ui.tv) fullscreen.setVisibility(View.GONE);
         seek = new SeekBar(host);
         seek.setMax(10000);
         seek.setProgressTintList(ColorStateList.valueOf(ACCENT));
         seek.setThumbTintList(ColorStateList.valueOf(ACCENT));
         seek.setContentDescription("播放进度");
+        ui.focusStyle(seek);
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onStartTrackingTouch(SeekBar bar) { cancelSkip(); dragging = true; handler.removeCallbacks(hide); }
+            public void onStartTrackingTouch(SeekBar bar) { allowResume = false; cancelSkip(); dragging = true; handler.removeCallbacks(hide); }
             public void onProgressChanged(SeekBar bar,int value,boolean fromUser) {
                 if (fromUser) clock.setText(time(film.duration * value / 10000));
             }
@@ -401,6 +430,7 @@ final class Playback extends Dialog implements Player.Listener {
     }
 
     private void seekTo(long target) {
+        allowResume=false;
         cancelSkip();
         long ms = clampPosition(target);
         if (server!=null && (failureMessage!=null || player.getPlayerError()!=null || recovery!=null)) {
@@ -430,6 +460,7 @@ final class Playback extends Dialog implements Player.Listener {
             var auto = new CheckBox(host);
             auto.setText("自动连播下一集");
             auto.setChecked(autoNext);
+            host.ui.focusStyle(auto);
             auto.setOnCheckedChangeListener((v,value)->{
                 autoNext=value;
                 if (server == null || !server.privateSpace) preferences.edit().putBoolean("autoNext",value).apply();
@@ -437,8 +468,9 @@ final class Playback extends Dialog implements Player.Listener {
             options.addView(auto);
         }
         options.addView(host.ui.button("选择音轨",false,()->{dialog.dismiss();chooseAudio();}),FULL,WRAP);
+        options.addView(host.ui.button("字幕字号",false,()->{dialog.dismiss();captions.chooseSize();}),FULL,WRAP);
         options.addView(host.ui.button("字幕时间调整",false,()->{dialog.dismiss();captions.timing();}),FULL,WRAP);
-        options.addView(host.ui.button("锁定触摸",false,()->{
+        if (!host.ui.tv) options.addView(host.ui.button("锁定触摸",false,()->{
             dialog.dismiss();
             locked=true;
             hideControls();
@@ -538,7 +570,13 @@ final class Playback extends Dialog implements Player.Listener {
         captions.close();
         stage.removeView(captions.view);
         film=next;
+        // Numeric overrides belong to the previous media source only.
+        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO).clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT,(server==null || !server.privateSpace) && preferences.getBoolean("subtitleOff",false))
+                .build());
         checkpoint=next.position;
+        startSession(true);
         title.setText("  "+film.title);
         captions=new Captions(host,film);
         captions.view.setPadding(oldCaptionView.getPaddingLeft(),0,oldCaptionView.getPaddingRight(),oldCaptionView.getPaddingBottom());
@@ -580,9 +618,65 @@ final class Playback extends Dialog implements Player.Listener {
         showControls();
     }
 
-    private void back() {
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (!host.ui.tv) return super.dispatchKeyEvent(event);
+        int code=event.getKeyCode();
+        boolean down=event.getAction()==KeyEvent.ACTION_DOWN;
+        boolean first=down && event.getRepeatCount()==0;
+        switch(code) {
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> { if (first) play.performClick(); return true; }
+            case KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                if (first && player!=null && player.getPlayWhenReady()!=(code==KeyEvent.KEYCODE_MEDIA_PLAY))
+                    play.performClick();
+                return true;
+            }
+            case KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                var next=Episodes.next(film);
+                if (first && next!=null) switchTo(next);
+                return true;
+            }
+            case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                if (down) skip(code==KeyEvent.KEYCODE_MEDIA_FAST_FORWARD?10:-10);
+                return true;
+            }
+            case KeyEvent.KEYCODE_MENU -> { if (first) options(); return true; }
+            case KeyEvent.KEYCODE_CAPTIONS -> { if (first) captions.choose(player); return true; }
+            case KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                if (!controls.isShown() || play.hasFocus() || seek.hasFocus()) {
+                    if (down) {
+                        if (!controls.isShown()) { showControls(); play.requestFocus(); }
+                        skip(code==KeyEvent.KEYCODE_DPAD_RIGHT?10:-10);
+                    }
+                    return true;
+                }
+            }
+            case KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_BUTTON_A -> {
+                if (!controls.isShown() || play.hasFocus() || controls.findFocus() == null) {
+                    if (first) { play.performClick(); showControls(); play.requestFocus(); }
+                    return true;
+                }
+            }
+            case KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (down) {
+                    showControls();
+                    if (code==KeyEvent.KEYCODE_DPAD_UP && play.hasFocus()) { settingsButton.requestFocus(); return true; }
+                    if (code==KeyEvent.KEYCODE_DPAD_DOWN && settingsButton.hasFocus()) { play.requestFocus(); return true; }
+                    if (controls.findFocus()==null) { play.requestFocus(); return true; }
+                }
+            }
+        }
+        if (down && code!=KeyEvent.KEYCODE_BACK) showControls();
+        return super.dispatchKeyEvent(event);
+    }
+
+    private void exit() {
         if (expanded) setExpanded(false);
         else dismiss();
+    }
+
+    private void back() {
+        if (host.ui.tv && controls.isShown()) hideControls();
+        else exit();
     }
 
     // Older devices dispatch Back through Dialog, newer ones through the window.
@@ -598,6 +692,7 @@ final class Playback extends Dialog implements Player.Listener {
     }
 
     private void systemBars(boolean hideBars) {
+        if (host.ui.tv) hideBars=true;
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController bars = getWindow().getInsetsController();
             if (bars == null) return;
@@ -623,7 +718,9 @@ final class Playback extends Dialog implements Player.Listener {
         if (Build.VERSION.SDK_INT >= 33)
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0,this::back);
         host.root.setVisibility(View.INVISIBLE);
+        startSession(checkpoint == film.position);
         init(true);
+        if (host.ui.tv) play.requestFocus();
     }
 
     void restore() { if (player == null) init(false); }
@@ -636,7 +733,8 @@ final class Playback extends Dialog implements Player.Listener {
         else if (server==null || !server.privateSpace) {
             player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
                     .setPreferredAudioLanguage(preferences.getString("audioLanguage",null))
-                    .setPreferredTextLanguage(preferences.getString("subtitleLanguage",null)).build());
+                    .setPreferredTextLanguage(preferences.getString("subtitleLanguage",null))
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT,preferences.getBoolean("subtitleOff",false)).build());
         }
         player.setAudioAttributes(AudioAttributes.DEFAULT,true);
         player.setHandleAudioBecomingNoisy(true);
@@ -694,8 +792,14 @@ final class Playback extends Dialog implements Player.Listener {
         showControls();
     }
 
+    private void autoHide() {
+        if (host.ui.tv && controls.hasFocus() && !play.hasFocus()) return;
+        hideControls();
+    }
+
     private void hideControls() {
         if (player != null && !dragging) {
+            if (host.ui.tv) play.requestFocus();
             controls.setVisibility(View.INVISIBLE);
             systemBars(true);
         }
@@ -779,6 +883,7 @@ final class Playback extends Dialog implements Player.Listener {
         int state = p.getPlaybackState();
         if (state == Player.STATE_READY) {
             ready = true;
+            if (allowResume && resumeDeadline == 0) resumeDeadline = SystemClock.elapsedRealtime() + 3000;
             if (p.getDuration() > 0 && (!compat || film.duration <= 0)) film.duration = p.getDuration();
         }
         boolean failed = p.getPlayerError() != null;
@@ -804,6 +909,15 @@ final class Playback extends Dialog implements Player.Listener {
         public void run() {
             if (player == null) return;
             long ms = position();
+            if (allowResume && progressSession!=null && progressSession.resumeMs>=0 && ready && !dragging && pendingSkip<0) {
+                allowResume=false;
+                if ((resumeDeadline==0 || SystemClock.elapsedRealtime()<=resumeDeadline) && Math.abs(ms-progressSession.resumeMs)>3000)
+                    seekTo(progressSession.resumeMs);
+            }
+            if (!takeoverShown && progressSession!=null && progressSession.superseded) {
+                takeoverShown=true;
+                host.toast("其他设备已接管进度，本次播放不会覆盖记录");
+            }
             captions.update(ms);
             if (!dragging) {
                 if (pendingSkip >= 0) ms = pendingSkip;
@@ -811,7 +925,7 @@ final class Playback extends Dialog implements Player.Listener {
                 seek.setProgress(film.duration > 0 ? (int)(ms * 10000 / film.duration) : 0);
                 updateClock(ms);
             }
-            if (pendingSkip < 0 && player.isPlaying() && Math.abs(ms - lastSaved) >= 25000) save();
+            if (pendingSkip < 0 && player.isPlaying() && Math.abs(ms - lastSaved) >= 10000) save();
             handler.postDelayed(this,200);
         }
     };
@@ -820,7 +934,7 @@ final class Playback extends Dialog implements Player.Listener {
         long ms = position();
         if (server == null || failureMessage!=null || !ready || ms < 2000 || ms == lastSaved || handedOff) return;
         lastSaved = ms;
-        server.save(film,ms,() -> host.runOnUiThread(() -> {
+        server.save(film,ms,progressSession,() -> host.runOnUiThread(() -> {
             if (!warned && !host.isDestroyed() && !server.isClosed())
                 host.toast("进度同步失败，请检查网络或刷新媒体库");
             warned = true;
@@ -830,6 +944,7 @@ final class Playback extends Dialog implements Player.Listener {
     void suspend() {
         captions.dismissPicker();
         if (player == null) return;
+        suspended = true;
         dragging = false;
         multiTouch = false;
         boosted=false;

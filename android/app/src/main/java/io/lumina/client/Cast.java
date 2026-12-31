@@ -223,6 +223,19 @@ final class Cast {
                         (d,i)->send("subtitle",active,i==0?-1:subs.optJSONObject(i-1).optInt("index"))).create());
                 }),rowParams());
             }
+            if (!data.optString("nextTitle").isEmpty()) {
+                var nextRow = host.ui.stack(false);
+                var nextBtn = new LinearLayout.LayoutParams(0, WRAP, 1);
+                nextBtn.setMarginEnd(host.ui.dp(10));
+                nextRow.addView(host.ui.button("下一集",false,()->send("next",active)),nextBtn);
+                var auto = new CheckBox(host);
+                auto.setText("自动连播");
+                auto.setChecked(data.optBoolean("autoNext"));
+                host.ui.focusStyle(auto);
+                auto.setOnClickListener(v->send(auto.isChecked()?"autoOn":"autoOff",active));
+                nextRow.addView(auto,flex());
+                list.addView(nextRow,rowParams());
+            }
             boolean paused = data.optBoolean("paused");
             var controls = host.ui.stack(false);
             var primary = new LinearLayout.LayoutParams(0,WRAP,1);
